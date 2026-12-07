@@ -1,3 +1,89 @@
+# 4.1.0
+
+This minor release synchronizes the reviewed canonical sources since 4.0.0.
+Swift tools 6.2, Swift 6 language mode and the platform minimums (iOS and
+visionOS 26.0, macOS 15.0) are unchanged. The library products are those of
+4.0.0 plus one, `DicomSEG`. No public declaration is removed or renamed.
+
+## Highlights
+
+- `DicomSEG` is a product of its own: the Segmentation and Label Map
+  Segmentation model, `DicomSegmentationBuilder` and the new
+  `DicomSegmentationReader` (native, RLE Lossless and deflated frames),
+  without `DicomCore` or the image codecs. `description(contentsOf:)` gives
+  the segments, grid, references and per-frame planes without reading the
+  Pixel Data, and `DicomSegmentation.labelVolume()` assembles one
+  `DicomLabelVolume` of labels on sorted planes.
+- Encapsulated Uncompressed Explicit VR Little Endian
+  (1.2.840.10008.1.2.1.98) is read, written, transcoded to and from native,
+  served by the DICOMweb frame retrieval service and validated.
+- JPEG 2000 frames under YBR_FULL_422 with horizontally halved chroma are
+  decoded by the own decoder; `DicomDecodedFrameMetadata.isLossy`.
+- High Bit 0 and native Bits Allocated 12 are read, and the correction is
+  recorded (`pixelDataCorrections`, `dataCorrections`).
+- The tag dictionary follows DICOM 2026e (5,354 definitions), and the default
+  storage roster includes the three CT For Processing classes.
+- DIMSE: `DicomDIMSEStatusClass` classifies a Status; the Storage SCP ties a
+  C-STORE to its presentation context and bounds command sets and N-service
+  data sets.
+- De-identification that keeps private elements scrubs Siemens CSA headers
+  (`SiemensCSAScrubber`).
+- Series volumes compare orientation by angle, so direction cosines rounded
+  to three decimals load, and single-valued Pixel Spacing is read as
+  isotropic.
+- Hardening: several inputs that trapped or failed a whole data set are
+  refused typed or read (C-FIND response without Status, non-finite LUT
+  input, undefined-length OB after Pixel Data, unknown explicit VR codes,
+  nested private sequences in the header walk).
+
+## Source compatibility
+
+There is no breaking change. Three points for a caller to know:
+
+- Segmentation, encapsulated Pixel Data and frame geometry declarations moved
+  from `DicomCore` to `DicomSEG`, `DicomData` and `DicomObjects`. `DicomCore`
+  reexports the three modules, so code that imports `DicomCore` compiles
+  unchanged.
+- `DicomDataElement`, `DicomRealWorldValueMap`, `DicomKeyObjectReference` and
+  `DicomStorageSCPConfiguration` take one more initializer parameter each,
+  last and with a default. Three enums gain cases, so an exhaustive `switch`
+  without `default` needs them:
+  `DicomTransferSyntax.encapsulatedUncompressedExplicitVRLittleEndian`,
+  `DicomDataSetReadResult.Diagnostic.Reason.unknownVR`, and
+  `csaHeaderScrubbed` and `csaHeaderRemoved` of
+  `DicomDeidentificationReport.Finding.Kind`.
+- Behaviour: a DIMSE warning status (0001H, 0107H, 0116H, Bxxx) is returned
+  as a result instead of thrown, for C-STORE, MPPS, N-EVENT-REPORT and the
+  storage commitment N-ACTION. A Storage SCP answers 0122H to a C-STORE sent
+  outside the presentation context of its SOP class.
+
+## Tested scope
+
+Checked on the exported tree with Xcode 27.2 (Swift 6.4.2) on macOS 27.2,
+arm64: the target-boundary validator; builds of `DicomSEG`, `DicomWebClient`
+and `DicomCore`; `DicomSEGTests` (15 passed); `DicomWebClientTests` (192
+run, 2 skipped: the opt-in STOW benchmark and the case that needs a local
+Orthanc); a minimal consumer of `DicomWebClient` and one of `DicomSEG`, each
+in Debug and Release, with build outputs free of `DicomCore` and the image
+codecs; and the API comparison against 4.0.0 for the seventeen library
+products of that release. Each change was checked with its focused tests in
+the canonical source.
+
+Not run for this release: the complete test suite, the optional codec and
+runtime matrix, interoperability peers, and builds for iOS and visionOS.
+
+## Limits
+
+- `DicomSegmentationReader` decodes native, RLE Lossless and deflated
+  frames. A segmentation with JPEG-LS or JPEG 2000 family frames needs the
+  file decoder of `DicomCore`.
+- JPEG 2000 with subsampled chroma is decoded for 8-bit YBR_FULL_422 with
+  horizontally halved chroma only.
+- Optional runtime limits are stated in DISTRIBUTION.md; external codec,
+  oracle and peer tests skip when their environments are absent.
+
+See the changelog for the complete list.
+
 # 4.0.0
 
 This major release synchronizes the reviewed canonical sources since 3.3.0.

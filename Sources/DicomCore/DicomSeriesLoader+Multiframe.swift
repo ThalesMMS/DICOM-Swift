@@ -33,6 +33,13 @@ extension DicomSeriesLoaderError {
 }
 
 extension DicomSeriesLoader {
+    /// The slice interval of one frame's Pixel Measures: Spacing Between Slices, else Slice Thickness, else 1 mm.
+    /// A non-positive or non-finite value is no interval (issue #3325).
+    static func headerSliceInterval(_ measures: DicomPixelMeasures?) -> Double {
+        [measures?.spacingBetweenSlices, measures?.sliceThickness]
+            .compactMap { $0 }.first { $0.isFinite && $0 > 0 } ?? 1.0
+    }
+
     /// Assembles a volume from a single Enhanced CT/MR (or compatible)
     /// multiframe object. Geometry comes from the Shared/Per-Frame
     /// Functional Groups: Plane Position orders the frames along the
@@ -228,9 +235,9 @@ extension DicomSeriesLoader {
                 throw enhancedError(format, sopClassUID: sopClassUID,
                                     reason: "frame \(frame.index) has no Pixel Measures Functional Group with Pixel Spacing.")
             }
-            guard abs(simd_length(orientation.row) - 1) < 1e-4,
-                  abs(simd_length(orientation.column) - 1) < 1e-4,
-                  abs(simd_dot(orientation.row, orientation.column)) < 1e-4,
+            // Issue #3362: cosines rounded to three decimals are neither unit within 1e-4 nor equal from frame to
+            // frame within 1e-4; they are taken as the classic path takes them (issue #3324).
+            guard let unit = orientation.unitDirections,
                   position.imagePositionPatient.x.isFinite,
                   position.imagePositionPatient.y.isFinite,
                   position.imagePositionPatient.z.isFinite else {
@@ -242,16 +249,16 @@ extension DicomSeriesLoader {
             }
             if referenceSpacing == nil { referenceSpacing = spacing }
             if let reference = referenceOrientation {
-                guard simd_length(reference.row - orientation.row) < 1e-4,
-                      simd_length(reference.column - orientation.column) < 1e-4 else {
+                guard reference.hasSameDirections(as: unit) else {
                     throw DicomSeriesLoaderError.inconsistentOrientation
                 }
             } else {
-                referenceOrientation = orientation
+                referenceOrientation = unit
             }
+            // Every frame is projected with the normal of the first one, as the classic path projects its slices.
+            let normal = simd_normalize((referenceOrientation ?? unit).normal)
             if let referencePosition {
                 let displacement = position.imagePositionPatient - referencePosition
-                let normal = simd_normalize(orientation.normal)
                 guard simd_length(displacement - simd_dot(displacement, normal) * normal) <= 0.01 else {
                     throw enhancedError(format, sopClassUID: sopClassUID,
                                         reason: "the selected frame origins do not form a regular orthogonal stack.")
@@ -259,7 +266,7 @@ extension DicomSeriesLoader {
             } else {
                 referencePosition = position.imagePositionPatient
             }
-            positions.append(simd_dot(position.imagePositionPatient, orientation.normal))
+            positions.append(simd_dot(position.imagePositionPatient, normal))
         }
 
         guard let orientation = referenceOrientation,
@@ -272,9 +279,7 @@ extension DicomSeriesLoader {
 
         // Slice spacing from adjacent position deltas (ordering already
         // validated the projections); duplicates are ambiguous.
-        var zSpacing = firstFrame.functionalGroups.pixelMeasures?.spacingBetweenSlices
-            ?? firstFrame.functionalGroups.pixelMeasures?.sliceThickness
-            ?? 1.0
+        var zSpacing = Self.headerSliceInterval(firstFrame.functionalGroups.pixelMeasures)
         if positions.count >= 2 {
             let deltas = zip(positions.dropFirst(), positions).map(-)
             guard deltas.allSatisfy({ $0 > 1e-9 }) else {
@@ -471,7 +476,7 @@ extension DicomSeriesLoader {
         return DicomSeriesLoaderPixelFormat(
             bitsAllocated: decoder.bitDepth,
             bitsStored: bitsStored,
-            highBit: decoder.intValue(for: .highBit) ?? max(0, bitsStored - 1),
+            highBit: DicomHighBit.effective(declared: decoder.intValue(for: .highBit), bitsStored: bitsStored),
             pixelRepresentation: decoder.pixelRepresentationTagValue,
             samplesPerPixel: decoder.samplesPerPixel,
             photometricInterpretation: decoder.photometricInterpretation.isEmpty
@@ -480,7 +485,7 @@ extension DicomSeriesLoader {
             planarConfiguration: decoder.intValue(for: .planarConfiguration),
             numberOfFrames: decoder.nImages,
             transferSyntaxUID: transferSyntaxUID,
-            isCompressed: DicomTransferSyntax(uid: transferSyntaxUID)?.isCompressed ?? false
+            isCompressed: DicomTransferSyntax(uid: transferSyntaxUID).map { $0.isCompressed || $0.isEncapsulated } ?? false
         )
     }
 

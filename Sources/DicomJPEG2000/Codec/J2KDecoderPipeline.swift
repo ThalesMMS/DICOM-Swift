@@ -1715,6 +1715,10 @@ struct DecoderPipeline: Sendable {
             let resLevel = packet.res
             do {
                 let compIdx = packet.comp
+                // Issue #3328: packets of a subsampled component follow the geometry of its own sampling grid.
+                let (tileWidth, tileHeight, tileOriginX, tileOriginY) = Self.componentTile(
+                    metadata.components[compIdx], tileWidth: tileWidth, tileHeight: tileHeight,
+                    tileOriginX: tileOriginX, tileOriginY: tileOriginY)
                 let subbands: [J2KSubband] = resLevel == 0 ? [.ll] : [.hl, .lh, .hh]
 
                 // Determine the precinct grid extent at this resolution.
@@ -2021,6 +2025,10 @@ struct DecoderPipeline: Sendable {
                 let resLevel = packet.res
                 do {
                     let compIdx = packet.comp
+                    // Issue #3328: packets of a subsampled component follow the geometry of its own sampling grid.
+                    let (tileWidth, tileHeight, tileOriginX, tileOriginY) = Self.componentTile(
+                        metadata.components[compIdx], tileWidth: tileWidth, tileHeight: tileHeight,
+                        tileOriginX: tileOriginX, tileOriginY: tileOriginY)
                     let subbands: [J2KSubband] = resLevel == 0 ? [.ll] : [.hl, .lh, .hh]
                     // T.800 B.6: the precinct partition is anchored at the origin of the resolution grid; a
                     // resolution with an empty band still carries its packets, and empty precincts carry none.
@@ -2222,6 +2230,19 @@ struct DecoderPipeline: Sendable {
     /// d is the decomposition depth (= `levels` for LL, = `levels -
     /// resLevel + 1` for HL/LH/HH at resolution `resLevel`).
 
+    /// T.800 B.3: the rectangle of a tile on the sampling grid of one component, which SIZ XRsiz/YRsiz may make
+    /// coarser than the reference grid (tcx0 = ⌈tx0 / XRsiz⌉, tcx1 = ⌈tx1 / XRsiz⌉). A component on the reference
+    /// grid keeps the tile rectangle.
+    static func componentTile(
+        _ component: CodestreamMetadata.ComponentInfo, tileWidth: Int, tileHeight: Int, tileOriginX: Int, tileOriginY: Int
+    ) -> (width: Int, height: Int, originX: Int, originY: Int) {
+        let sx = component.subsamplingX, sy = component.subsamplingY
+        guard sx > 1 || sy > 1 else { return (tileWidth, tileHeight, tileOriginX, tileOriginY) }
+        let x0 = EncoderPipeline.ceilDivIntegerOrigin(tileOriginX, sx), y0 = EncoderPipeline.ceilDivIntegerOrigin(tileOriginY, sy)
+        return (EncoderPipeline.ceilDivIntegerOrigin(tileOriginX + tileWidth, sx) - x0,
+                EncoderPipeline.ceilDivIntegerOrigin(tileOriginY + tileHeight, sy) - y0, x0, y0)
+    }
+
     /// T.800 B.6 precinct partition of one resolution level of a tile-component: precinct count and the index of
     /// the first precinct on the resolution grid (anchored at 0), plus the precinct size in band coordinates
     /// (2^PPx at r = 0, 2^(PPx−1) above). Zero counts mean the resolution has no samples and hence no packets.
@@ -2248,85 +2269,109 @@ struct DecoderPipeline: Sendable {
     }
 
 
-    /// Packet sequence of one tile for the five Part 1 progression orders (T.800 B.12, no POC), with every component
-    /// on the same sampling grid. Position-driven orders (RPCL, PCRL, CPRL) walk the canvas with the smallest
-    /// precinct step and emit the packets of a precinct when its first sample is reached, as B.12.1.3–B.12.1.5.
+    /// Packet sequence of one tile for the five Part 1 progression orders (T.800 B.12, no POC). Each component has
+    /// the precinct grids of its own sampling grid (SIZ XRsiz/YRsiz, issue #3328). Position-driven orders (RPCL,
+    /// PCRL, CPRL) walk the reference grid with the smallest precinct step and emit the packets of a precinct when
+    /// its first sample is reached, as B.12.1.3–B.12.1.5.
     static func packetSequence(
         metadata: CodestreamMetadata, tileWidth: Int, tileHeight: Int, tileOriginX: Int, tileOriginY: Int, layers: Int
     ) -> [(layer: Int, res: Int, comp: Int, py: Int, px: Int)] {
         let levels = metadata.configuration.decompositionLevels
         let components = metadata.components.count
         let exps = metadata.configuration.precinctExponents
-        var grids: [(count: (x: Int, y: Int), first: (x: Int, y: Int), bandPrecinct: (w: Int, h: Int))] = []
-        var stepX: [Int] = [], stepY: [Int] = []
-        for res in 0...levels {
-            grids.append(resolutionPrecinctGrid(tileWidth: tileWidth, tileHeight: tileHeight, tileOriginX: tileOriginX,
-                                                tileOriginY: tileOriginY, levels: levels, resLevel: res, precinctExps: exps))
-            var ppx = 15, ppy = 15
-            if let exps, !exps.isEmpty { let pp = exps[min(res, exps.count - 1)]; ppx = pp.widthExp; ppy = pp.heightExp }
-            stepX.append(1 << min(60, ppx + levels - res))
-            stepY.append(1 << min(60, ppy + levels - res))
+        typealias Grid = (count: (x: Int, y: Int), first: (x: Int, y: Int), bandPrecinct: (w: Int, h: Int))
+        // Indexed by component, then by resolution; the steps are on the reference grid.
+        var grids: [[Grid]] = [], stepX: [[Int]] = [], stepY: [[Int]] = []
+        for component in metadata.components {
+            let tile = componentTile(component, tileWidth: tileWidth, tileHeight: tileHeight, tileOriginX: tileOriginX,
+                                     tileOriginY: tileOriginY)
+            var componentGrids: [Grid] = [], componentStepX: [Int] = [], componentStepY: [Int] = []
+            for res in 0...levels {
+                componentGrids.append(resolutionPrecinctGrid(
+                    tileWidth: tile.width, tileHeight: tile.height, tileOriginX: tile.originX, tileOriginY: tile.originY,
+                    levels: levels, resLevel: res, precinctExps: exps))
+                var ppx = 15, ppy = 15
+                if let exps, !exps.isEmpty { let pp = exps[min(res, exps.count - 1)]; ppx = pp.widthExp; ppy = pp.heightExp }
+                componentStepX.append(component.subsamplingX << min(50, ppx + levels - res))
+                componentStepY.append(component.subsamplingY << min(50, ppy + levels - res))
+            }
+            grids.append(componentGrids)
+            stepX.append(componentStepX)
+            stepY.append(componentStepY)
         }
         var sequence: [(layer: Int, res: Int, comp: Int, py: Int, px: Int)] = []
-        func rasterPrecincts(_ res: Int, _ body: (Int, Int) -> Void) {
-            let grid = grids[res]
+        func rasterPrecincts(_ comp: Int, _ res: Int, _ body: (Int, Int) -> Void) {
+            let grid = grids[comp][res]
             for py in 0..<grid.count.y { for px in 0..<grid.count.x { body(py, px) } }
         }
         let tx1 = tileOriginX + tileWidth, ty1 = tileOriginY + tileHeight
-        /// Precinct index of resolution `res` whose first sample is the canvas position (x, y), or nil when no precinct
-        /// starts there (B.12.1.3 conditions).
-        func precinctStarting(res: Int, x: Int, y: Int) -> (py: Int, px: Int)? {
-            let grid = grids[res]
+        /// Precinct index of resolution `res` of component `comp` whose first sample is the reference-grid position
+        /// (x, y), or nil when no precinct starts there (B.12.1.3 conditions).
+        func precinctStarting(comp: Int, res: Int, x: Int, y: Int) -> (py: Int, px: Int)? {
+            let grid = grids[comp][res]
             guard grid.count.x > 0, grid.count.y > 0 else { return nil }
             let scale = 1 << (levels - res)
-            let trx0 = EncoderPipeline.ceilDivIntegerOrigin(tileOriginX, scale)
-            let try0 = EncoderPipeline.ceilDivIntegerOrigin(tileOriginY, scale)
-            let startsY = y % stepY[res] == 0 || (y == tileOriginY && (try0 * scale) % stepY[res] != 0)
-            let startsX = x % stepX[res] == 0 || (x == tileOriginX && (trx0 * scale) % stepX[res] != 0)
+            let sx = metadata.components[comp].subsamplingX, sy = metadata.components[comp].subsamplingY
+            let trx0 = EncoderPipeline.ceilDivIntegerOrigin(EncoderPipeline.ceilDivIntegerOrigin(tileOriginX, sx), scale)
+            let try0 = EncoderPipeline.ceilDivIntegerOrigin(EncoderPipeline.ceilDivIntegerOrigin(tileOriginY, sy), scale)
+            let startsY = y % stepY[comp][res] == 0 || (y == tileOriginY && (try0 * scale * sy) % stepY[comp][res] != 0)
+            let startsX = x % stepX[comp][res] == 0 || (x == tileOriginX && (trx0 * scale * sx) % stepX[comp][res] != 0)
             guard startsX, startsY else { return nil }
             let ppxBand = grid.bandPrecinct.w << (res == 0 ? 0 : 1), ppyBand = grid.bandPrecinct.h << (res == 0 ? 0 : 1)
-            let px = EncoderPipeline.ceilDivIntegerOrigin(x, scale) / ppxBand - grid.first.x
-            let py = EncoderPipeline.ceilDivIntegerOrigin(y, scale) / ppyBand - grid.first.y
+            let px = EncoderPipeline.ceilDivIntegerOrigin(x, scale * sx) / ppxBand - grid.first.x
+            let py = EncoderPipeline.ceilDivIntegerOrigin(y, scale * sy) / ppyBand - grid.first.y
             guard px >= 0, py >= 0, px < grid.count.x, py < grid.count.y else { return nil }
             return (py, px)
         }
         func positions(_ steps: [Int], from origin: Int, to end: Int) -> [Int] {
-            let step = steps.min() ?? 1
+            // Every step is a candidate start, so the walk advances by their greatest common divisor.
+            func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
+            let step = max(1, steps.reduce(0, gcd))
             var out: [Int] = [origin]
             var value = origin - origin % step + step
             while value < end { out.append(value); value += step }
             return out
         }
+        let allComponents = Array(0..<components)
+        func steps(_ table: [[Int]], _ comps: [Int], _ resolutions: ClosedRange<Int>) -> [Int] {
+            comps.flatMap { comp in resolutions.map { table[comp][$0] } }
+        }
         switch metadata.configuration.progressionOrder {
         case .lrcp:
             for layer in 0..<layers { for res in 0...levels { for comp in 0..<components {
-                rasterPrecincts(res) { py, px in sequence.append((layer, res, comp, py, px)) }
+                rasterPrecincts(comp, res) { py, px in sequence.append((layer, res, comp, py, px)) }
             } } }
         case .rlcp:
             for res in 0...levels { for layer in 0..<layers { for comp in 0..<components {
-                rasterPrecincts(res) { py, px in sequence.append((layer, res, comp, py, px)) }
+                rasterPrecincts(comp, res) { py, px in sequence.append((layer, res, comp, py, px)) }
             } } }
         case .rpcl:
             for res in 0...levels {
-                for y in positions([stepY[res]], from: tileOriginY, to: ty1) { for x in positions([stepX[res]], from: tileOriginX, to: tx1) {
-                    for comp in 0..<components {
-                        if let p = precinctStarting(res: res, x: x, y: y) { for layer in 0..<layers { sequence.append((layer, res, comp, p.py, p.px)) } }
+                for y in positions(steps(stepY, allComponents, res...res), from: tileOriginY, to: ty1) {
+                    for x in positions(steps(stepX, allComponents, res...res), from: tileOriginX, to: tx1) {
+                        for comp in 0..<components {
+                            if let p = precinctStarting(comp: comp, res: res, x: x, y: y) { for layer in 0..<layers { sequence.append((layer, res, comp, p.py, p.px)) } }
+                        }
                     }
-                } }
+                }
             }
         case .pcrl:
-            for y in positions(stepY, from: tileOriginY, to: ty1) { for x in positions(stepX, from: tileOriginX, to: tx1) {
-                for comp in 0..<components { for res in 0...levels {
-                    if let p = precinctStarting(res: res, x: x, y: y) { for layer in 0..<layers { sequence.append((layer, res, comp, p.py, p.px)) } }
-                } }
-            } }
+            for y in positions(steps(stepY, allComponents, 0...levels), from: tileOriginY, to: ty1) {
+                for x in positions(steps(stepX, allComponents, 0...levels), from: tileOriginX, to: tx1) {
+                    for comp in 0..<components { for res in 0...levels {
+                        if let p = precinctStarting(comp: comp, res: res, x: x, y: y) { for layer in 0..<layers { sequence.append((layer, res, comp, p.py, p.px)) } }
+                    } }
+                }
+            }
         case .cprl:
             for comp in 0..<components {
-                for y in positions(stepY, from: tileOriginY, to: ty1) { for x in positions(stepX, from: tileOriginX, to: tx1) {
-                    for res in 0...levels {
-                        if let p = precinctStarting(res: res, x: x, y: y) { for layer in 0..<layers { sequence.append((layer, res, comp, p.py, p.px)) } }
+                for y in positions(steps(stepY, [comp], 0...levels), from: tileOriginY, to: ty1) {
+                    for x in positions(steps(stepX, [comp], 0...levels), from: tileOriginX, to: tx1) {
+                        for res in 0...levels {
+                            if let p = precinctStarting(comp: comp, res: res, x: x, y: y) { for layer in 0..<layers { sequence.append((layer, res, comp, p.py, p.px)) } }
+                        }
                     }
-                } }
+                }
             }
         }
         return sequence

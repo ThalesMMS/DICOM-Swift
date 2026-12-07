@@ -1,15 +1,15 @@
 //
 //  DicomEncapsulatedPixelFrameReader.swift
-//  DicomCore
+//  DicomData
 //
-//  Codec-agnostic encapsulated-frame primitive (issue #1226): returns single compressed frame
+//  Codec-agnostic encapsulated-frame primitive: returns single compressed frame
 //  payloads by index — Basic/Extended Offset Table mapping, empty-BOT fallback, and per-frame
 //  fragment assembly come from `DicomEncapsulatedPixelDataParser` — without ever decoding the
 //  JPEG/JPEG-LS/JPEG 2000/RLE payload bytes.
 //
-//  How this layer is consumed: - The codec resolver (decoded frame reader work, #1227+) asks this
+//  How this layer is consumed: - The codec resolver asks this
 //  reader for `frameData(at:)` and hands the bytes to the codec selected by the transfer-syntax
-//  support matrix. - `DicomSeriesLoader`'s compressed path (#1233) iterates `frames()` to feed
+//  support matrix. - `DicomSeriesLoader`'s compressed path iterates `frames()` to feed
 //  per-slice decoders without materializing the whole Pixel Data.
 //
 //  Thales Matheus Mendonça Santos — June 2026

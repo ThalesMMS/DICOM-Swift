@@ -12,12 +12,14 @@ MINIMUM = {
     "DicomData": set(),
     "DicomCodecs": set(),
     "DicomObjects": {"DicomData"},
+    "DicomSEG": {"DicomData", "DicomCodecs", "DicomObjects"},
     "DicomNetwork": {"DicomData"},
 }
 SYSTEM_IMPORTS = {
     "DicomData": {"Foundation", "OSLog", "zlib", "Dispatch", "Synchronization", "Darwin", "Glibc"},
     "DicomCodecs": {"Foundation"},
-    "DicomObjects": {"Foundation"},
+    "DicomObjects": {"Foundation", "simd"},
+    "DicomSEG": {"Foundation"},
     "DicomNetwork": {"Foundation"},
 }
 LEGACY_PRODUCTS = {"DicomCore", "DicomAppleMedia", "DicomSwiftUI", "dicomtool", "DicomSwiftUIExample"}

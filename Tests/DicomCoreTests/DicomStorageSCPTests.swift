@@ -500,6 +500,130 @@ final class DicomStorageSCPTests: XCTestCase {
         XCTAssertEqual(transport.writtenPDUTypes.last, .releaseResponse, file: file, line: line)
     }
 
+    /// Issue #3332 (DCMTK 0e2bd493e): an empty last PDV that ends a data set in the middle of a value. The element
+    /// announces eight bytes and two arrive; the instance is refused and the association goes on.
+    func test_storageSCP_emptyLastPDVEndingADataSetMidValue_refusesTheInstanceAndContinues() throws {
+        let storage = FailFirstStorage(failFirst: false)
+        let service = DicomStorageSCPService(
+            configuration: DicomStorageSCPConfiguration(aeTitle: "MTKDEMO", supportedStorageSOPClassUIDs: [storageSOPClassUID],
+                                                        transferSyntaxes: [.explicitVRLittleEndian]),
+            storage: storage
+        )
+        let truncated = rawTagData(0x0010_0010) + Data("PN".utf8) + littleEndianData(UInt16(8)) + Data("DO".utf8)
+        let transport = try StorageSCUTransport(inboundPDUs: [
+            associationRequestPDU(contexts: [
+                DicomPresentationContextRequest(id: 1, abstractSyntaxUID: storageSOPClassUID, transferSyntaxes: [.explicitVRLittleEndian])
+            ]),
+            commandPDU(cStoreRequest(messageID: 1, sopInstanceUID: "2.25.33320010"), contextID: 1),
+            try DicomPDUCodec.encode(.pData([
+                DicomPDV(presentationContextID: 1, isCommand: false, isLastFragment: false, data: truncated)
+            ])),
+            try DicomPDUCodec.encode(.pData([
+                DicomPDV(presentationContextID: 1, isCommand: false, isLastFragment: true, data: Data())
+            ])),
+            commandPDU(cStoreRequest(messageID: 2, sopInstanceUID: "2.25.33320011"), contextID: 1),
+            rawDataSetPDU(explicitStringElementData(tag: 0x0010_0010, vr: "PN", value: "OK"), contextID: 1),
+            try DicomPDUCodec.encode(.releaseRequest)
+        ])
+
+        let result = try service.handleAssociation(using: transport) { _ in }
+
+        XCTAssertEqual(transport.writtenCommands.map(\.status), [0xC000, 0])
+        XCTAssertEqual(result.storedInstances.map(\.sopInstanceUID), ["2.25.33320011"])
+        XCTAssertEqual(storage.receivedInstances.map(\.sopInstanceUID), ["2.25.33320011"])
+        XCTAssertEqual(transport.writtenPDUTypes.last, .releaseResponse)
+    }
+
+    /// Issue #3322: a C-STORE-RQ on the Verification context, or with its data set on another context, is not a
+    /// store the association negotiated.
+    func test_storageSCP_storeOutsideItsPresentationContext_isRefusedWith0122AndDrained() throws {
+        let storage = FailFirstStorage(failFirst: false)
+        let service = DicomStorageSCPService(
+            configuration: DicomStorageSCPConfiguration(
+                aeTitle: "MTKDEMO",
+                supportedStorageSOPClassUIDs: [storageSOPClassUID],
+                transferSyntaxes: [.explicitVRLittleEndian]
+            ),
+            storage: storage
+        )
+        let transport = try StorageSCUTransport(inboundPDUs: [
+            associationRequestPDU(contexts: [
+                DicomPresentationContextRequest(id: 1, abstractSyntaxUID: DicomNetworkUID.verificationSOPClass,
+                                                transferSyntaxes: [.explicitVRLittleEndian]),
+                DicomPresentationContextRequest(id: 3, abstractSyntaxUID: storageSOPClassUID,
+                                                transferSyntaxes: [.explicitVRLittleEndian])
+            ]),
+            // On the Verification context.
+            commandPDU(cStoreRequest(messageID: 1, sopInstanceUID: "2.25.3322.1"), contextID: 1),
+            dataSetPDU(storageDataSet(sopInstanceUID: "2.25.3322.1"), contextID: 1),
+            // The command on the storage context, its data set on another.
+            commandPDU(cStoreRequest(messageID: 2, sopInstanceUID: "2.25.3322.2"), contextID: 3),
+            dataSetPDU(storageDataSet(sopInstanceUID: "2.25.3322.2"), contextID: 1),
+            // A store that belongs to its context still goes through afterwards.
+            commandPDU(cStoreRequest(messageID: 3, sopInstanceUID: "2.25.3322.3"), contextID: 3),
+            dataSetPDU(storageDataSet(sopInstanceUID: "2.25.3322.3"), contextID: 3),
+            try DicomPDUCodec.encode(.releaseRequest)
+        ])
+
+        let result = try service.handleAssociation(using: transport)
+
+        XCTAssertEqual(transport.writtenCommands.map(\.status), [0x0122, 0x0122, 0])
+        XCTAssertEqual(result.storedInstances.map(\.sopInstanceUID), ["2.25.3322.3"])
+        XCTAssertEqual(storage.receivedInstances.map(\.sopInstanceUID), ["2.25.3322.3"])
+        XCTAssertEqual(transport.writtenPDUTypes.last, .releaseResponse)
+    }
+
+    /// Issue #3323: a peer that keeps sending command fragments without the last-fragment bit.
+    func test_storageSCP_endlessCommandSet_abortsAtTheCommandLimit() throws {
+        let service = DicomStorageSCPService(
+            configuration: DicomStorageSCPConfiguration(aeTitle: "MTKDEMO", supportedStorageSOPClassUIDs: [storageSOPClassUID],
+                                                        transferSyntaxes: [.explicitVRLittleEndian]),
+            storage: FailFirstStorage(failFirst: false)
+        )
+        let fragment = try DicomPDUCodec.encode(.pData([DicomPDV(presentationContextID: 1, isCommand: true,
+                                                                 isLastFragment: false, data: Data(count: 65_536))]))
+        let limit = DicomDIMSEMessageReader.maximumCommandSetLength
+        XCTAssertEqual(limit, 4 * 1_024 * 1_024)
+        let transport = try StorageSCUTransport(inboundPDUs: [
+            associationRequestPDU(contexts: [
+                DicomPresentationContextRequest(id: 1, abstractSyntaxUID: storageSOPClassUID,
+                                                transferSyntaxes: [.explicitVRLittleEndian])
+            ])
+        ] + Array(repeating: fragment, count: 200))
+
+        XCTAssertThrowsError(try service.handleAssociation(using: transport)) {
+            XCTAssertEqual($0 as? DicomStorageSCPAdmissionError, .messageTooLarge(limit: limit))
+        }
+        XCTAssertEqual(transport.writtenPDUTypes.last, .abort)
+        XCTAssertEqual(transport.readCount, 1 + Int(limit / 65_536) + 1, "nothing is read past the limit")
+    }
+
+    /// Issue #3323: the data set of an N-service request has its own cap.
+    func test_storageSCP_oversizedCommitmentDataSet_abortsTheAssociation() throws {
+        let service = DicomStorageSCPService(
+            configuration: DicomStorageSCPConfiguration(aeTitle: "MTKDEMO", supportedStorageSOPClassUIDs: [storageSOPClassUID],
+                                                        transferSyntaxes: [.explicitVRLittleEndian],
+                                                        maximumNormalizedDataSetBytes: 64),
+            storage: FailFirstStorage(failFirst: false)
+        )
+        let transport = try StorageSCUTransport(inboundPDUs: [
+            associationRequestPDU(contexts: [
+                DicomPresentationContextRequest(id: 3, abstractSyntaxUID: DicomNetworkUID.storageCommitmentPushModelSOPClass,
+                                                transferSyntaxes: [.explicitVRLittleEndian])
+            ]),
+            commandPDU(storageCommitmentAction(), contextID: 3),
+            rawDataSetPDU(explicitStringElementData(tag: 0x0008_1195, vr: "UI", value: String(repeating: "1", count: 64)),
+                          contextID: 3),
+            try DicomPDUCodec.encode(.releaseRequest)
+        ])
+
+        XCTAssertThrowsError(try service.handleAssociation(using: transport)) {
+            XCTAssertEqual($0 as? DicomStorageSCPAdmissionError, .messageTooLarge(limit: 64))
+        }
+        XCTAssertEqual(transport.writtenPDUTypes.last, .abort)
+        XCTAssertTrue(transport.writtenCommands.isEmpty)
+    }
+
     func test_storageSCP_refusesObjectAboveAssociationCountAndContinuesToRelease() throws {
         let storage = FailFirstStorage(failFirst: false)
         let service = DicomStorageSCPService(
@@ -1093,6 +1217,7 @@ private final class DicomStorageSCPProgressRecorder: @unchecked Sendable {
 
 private final class StorageSCUTransport: DicomAssociationTransport {
     private var inboundPDUs: [Data]
+    private(set) var readCount = 0
     private(set) var writtenCommands: [DicomDIMSECommandSet] = []
     private(set) var writtenPDUTypes: [DicomPDUType] = []
     private(set) var writtenAssociationAccepts: [DicomAssociationAccept] = []
@@ -1120,6 +1245,7 @@ private final class StorageSCUTransport: DicomAssociationTransport {
         guard !inboundPDUs.isEmpty else {
             throw DicomNetworkError.networkTimeout("test Storage SCP read")
         }
+        readCount += 1
         return inboundPDUs.removeFirst()
     }
 }

@@ -216,6 +216,29 @@ final class DicomDIMSEServerPrintTests: XCTestCase {
         }
     }
 
+    /// Issue #3345: SV and UV have the 12-byte explicit header; read with 8 bytes, the scanner lost its place.
+    func test_explicitVRDataSetWithUVAndSVBeforeTheDimensions_keepsItsPlace() throws {
+        let image = try DicomImageBox(bitmap: .init(width: 2, height: 2, rgbData: Data(repeating: 1, count: 12)))
+        var dataSet = image.dataSet
+        dataSet.set(.init(tag: 0x0009_0010, vr: .LO, value: .strings(["ISIS"])))
+        dataSet.set(.init(tag: 0x0009_1001, vr: .UV, value: .unsignedIntegers([0x0102_0304_0506_0708])))
+        dataSet.set(.init(tag: 0x0009_1002, vr: .SV, value: .signedIntegers([-2])))
+        let bytes = try DicomDataSetWriter.dataSetData(from: dataSet, transferSyntax: .explicitVRLittleEndian)
+        XCTAssertNotNil(bytes.range(of: Data("UV".utf8) + Data([0, 0, 8, 0, 0, 0])), "UV written with the long header")
+        var admission = DicomPrintPixelAdmission(allowance: .init(raw: 4, resident: 12), explicitVR: true)
+        admission.consume(bytes, final: true)
+        XCTAssertNil(admission.failure)
+        XCTAssertEqual(admission.pixelBytesSeen, 4, "Rows and Columns were read after the UV and SV elements")
+    }
+
+    func test_longVRPredicate_knowsEveryVRWithA32BitLength() {
+        let long: Set<String> = ["OB", "OD", "OF", "OL", "OV", "OW", "SQ", "SV", "UC", "UN", "UR", "UT", "UV"]
+        let short = ["AE", "AS", "AT", "CS", "DA", "DS", "DT", "FD", "FL", "IS", "LO", "LT", "PN", "SH", "SL", "SS", "ST",
+                     "TM", "UI", "UL", "US"]
+        for code in long { XCTAssertTrue(DicomVR.explicitHeaderUses32BitLength(code: code), code) }
+        for code in short + ["??", "XZ", "", "OBX"] { XCTAssertFalse(DicomVR.explicitHeaderUses32BitLength(code: code), code) }
+    }
+
     func test_declaredPixelSize_andResidentLimit_stopBeforePixels() throws {
         let image = try DicomImageBox(bitmap: .init(width: 2, height: 2, rgbData: Data(repeating: 1, count: 12)))
         let bytes = try DicomDataSetWriter.dataSetData(from: image.dataSet)

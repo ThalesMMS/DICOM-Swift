@@ -12,6 +12,25 @@ import Foundation
 
 /// Internal single-frame codec input. Source UIDs are retained, so this is not a derived clinical object.
 enum DicomSingleFramePart10Writer {
+    /// The `bitCount` bits of a frame that starts `shift` bits into `bytes`, moved to start at bit 0, with the bits
+    /// of the last byte beyond the frame cleared: packed frames (1-bit samples, and 12-bit samples since issue
+    /// #3362) follow one another without byte alignment, least significant bit first.
+    static func alignedPackedBits(_ bytes: Data, shift: Int, bitCount: Int) throws -> Data {
+        let count = bitCount / 8 + (bitCount % 8 == 0 ? 0 : 1)
+        guard shift >= 0, shift < 8, bytes.count >= count else { throw DicomSourceFrameIndex.Failure.invalidLayout }
+        var aligned = Data(count: count)
+        for byte in 0..<count {
+            let first = bytes[bytes.startIndex + byte] >> shift
+            let next: UInt8 = shift > 0 && byte + 1 < bytes.count
+                ? bytes[bytes.startIndex + byte + 1] << (8 - shift) : 0
+            aligned[byte] = first | next
+        }
+        if bitCount % 8 != 0 {
+            aligned[count - 1] &= UInt8((1 << (bitCount % 8)) - 1)
+        }
+        return aligned
+    }
+
     /// Writes a Part 10 object holding `rawFrame` (one frame, or the `selectedFrames` of one Part 2 collection) under
     /// `transferSyntax`, with frame count, offset tables and per-frame groups rewritten to match.
     static func data(
@@ -57,19 +76,7 @@ enum DicomSingleFramePart10Writer {
                 bytes = restored.subdata(in: start..<end)
             }
             if nativeLayout.bitsAllocated == 1 {
-                let shift = packedBitOffset
-                let count = nativeLayout.bitsPerFrame / 8 + (nativeLayout.bitsPerFrame % 8 == 0 ? 0 : 1)
-                var aligned = Data(count: count)
-                for byte in 0..<count {
-                    let first = bytes[bytes.startIndex + byte] >> shift
-                    let next: UInt8 = shift > 0 && byte + 1 < bytes.count
-                        ? bytes[bytes.startIndex + byte + 1] << (8 - shift) : 0
-                    aligned[byte] = first | next
-                }
-                if nativeLayout.bitsPerFrame % 8 != 0 {
-                    aligned[count - 1] &= UInt8((1 << (nativeLayout.bitsPerFrame % 8)) - 1)
-                }
-                bytes = aligned
+                bytes = try alignedPackedBits(bytes, shift: packedBitOffset, bitCount: nativeLayout.bitsPerFrame)
             }
             let tag = pixelDataTag ?? DicomTag.pixelData.rawValue
             let vr: DicomVR = tag == 0x7FE00008 ? .OF : (tag == 0x7FE00009 ? .OD : (nativeLayout.bitsAllocated <= 8 ? .OB : .OW))

@@ -398,6 +398,17 @@ public final class DCMDecoder: DicomDecoderProtocol, @unchecked Sendable {
 
     // MARK: - Public properties
 
+    /// The pixel attributes this decoder read differently from how the file declares them, as GDCM does
+    /// (issue #3342). Each is also logged as "Corrected data".
+    private var _pixelDataCorrections: [DicomPixelDataCorrection] = []
+    public internal(set) var pixelDataCorrections: [DicomPixelDataCorrection] {
+        get { synchronized { _pixelDataCorrections } }
+        set { synchronized { _pixelDataCorrections = newValue } }
+    }
+
+    /// Why the last header parse refused the file, when the refusal has a reason of its own.
+    var loadFailureReason: String?
+
     /// Bit depth of the decoded pixels (8 or 16).  Defaults to
     /// 16 until parsed from the header.  Read‑only outside the
     /// class.

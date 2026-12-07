@@ -355,7 +355,9 @@ extension DCMDecoder {
     private func throwIfLoadFailed() throws {
         guard !fileReadSucceeded else { return }
         let reason: String
-        if !dicomFound {
+        if let loadFailureReason {
+            reason = loadFailureReason
+        } else if !dicomFound {
             reason = "Missing DICM signature or invalid DICOM header"
         } else if width <= 0 || height <= 0 {
             reason = "Invalid image dimensions (width: \(width), height: \(height))"

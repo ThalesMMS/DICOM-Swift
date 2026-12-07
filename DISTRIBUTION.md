@@ -35,6 +35,13 @@ manifest dependencies used by other products. Resolution, compilation and
 runtime linkage are different facts. A dependency's Package.resolved is not
 inherited by an application root; commit the consumer's own lockfile.
 
+For the `DicomSEG` product, import `DicomSEG` with `DicomData`
+(datasets, Part 10 writing, transfer syntaxes) and `DicomObjects` (coded concepts
+and frame geometry). Selecting only that product keeps the compiled graph free of
+Core, the image codecs, DIMSE, UI and ZIPFoundation. Its reader decodes native,
+RLE Lossless and deflated frames; JPEG-LS and JPEG 2000 family frames need the
+`DicomCore` file decoder.
+
 Basic package checks use the existing `Scripts/validate_target_boundaries.py`,
 SwiftPM builds and focused XCTest. Client-specific examples and test selectors
 ship with the client extraction. Validation records must identify the actual

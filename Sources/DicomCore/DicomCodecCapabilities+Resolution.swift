@@ -102,8 +102,8 @@ extension DicomCodecCapabilities {
                 return rejected(request, .operationUnsupported, "No pixel encoder is executable for this transfer syntax.")
             }
             backend = rle
-        case .deflatedFrames:
-            guard let deflated = frameBackends(environment: environment).first(where: { $0.identifier.rawValue == "native-deflated-frames" }) else {
+        case .deflatedFrames, .encapsulatedUncompressed:
+            guard let deflated = frameBackends(environment: environment).first(where: { $0.identifier.rawValue == "native-\(family.rawValue)" }) else {
                 return rejected(request, .operationUnsupported, "No pixel encoder is executable for this transfer syntax.")
             }
             backend = deflated
@@ -148,10 +148,10 @@ extension DicomCodecCapabilities {
                     throw DicomTranscoder.TranscodeError.unsupportedPixelShape(
                         reason: "RLE Lossless encoding covers 8/16-bit single-sample and 8-bit three-sample frames")
                 }
-            case .deflatedFrames:
+            case .deflatedFrames, .encapsulatedUncompressed:
                 guard case .reversible = request.intent else {
                     throw DicomTranscoder.TranscodeError.routeUnsupported(sourceUID: "", destinationUID: request.descriptor.transferSyntaxUID,
-                                                                          diagnostics: ["Deflated Image Frame Compression is reversible; a lossy or NEAR intent has no meaning for it."])
+                                                                          diagnostics: ["A syntax that carries the native frame bytes is reversible; a lossy or NEAR intent has no meaning for it."])
                 }
                 let descriptor = request.descriptor
                 guard DicomDeflatedFrameCodec.frameByteCount(rows: descriptor.rows, columns: descriptor.columns,
@@ -159,7 +159,7 @@ extension DicomCodecCapabilities {
                                                              bitsAllocated: descriptor.bitsAllocated,
                                                              photometricInterpretation: descriptor.photometricInterpretation) != nil else {
                     throw DicomTranscoder.TranscodeError.unsupportedPixelShape(
-                        reason: "Deflated Image Frame Compression needs byte-aligned frames (Rows × Columns × Samples per Pixel × Bits Allocated a multiple of 8)")
+                        reason: "A syntax that carries the native frame bytes needs byte-aligned frames (Rows × Columns × Samples per Pixel × Bits Allocated a multiple of 8)")
                 }
             }
         } catch {
@@ -304,6 +304,7 @@ extension DicomCodecCapabilities {
         case .nativeJPEGLossless: identifier = "native-jpeg-lossless"
         case .nativeRLELossless: identifier = "native-rle-lossless"
         case .nativeDeflatedFrames: identifier = "native-deflated-frames"
+        case .nativeEncapsulatedUncompressed: identifier = "native-encapsulated-uncompressed"
         case .nativeJPEGExtended: identifier = "native-jpeg-extended"
         case .nativeJPEG: identifier = DicomCodecBackendIdentifier.jpegSwift.rawValue
         case .nativeJPEGLS: identifier = "charls-jpeg-ls"

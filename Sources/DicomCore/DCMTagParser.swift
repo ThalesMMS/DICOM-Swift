@@ -51,8 +51,17 @@ internal final class DCMTagParser {
     /// True when the current element used the DICOM undefined-length marker.
     private(set) var elementLengthIsUndefined: Bool = false
 
-    /// Flag indicating whether we are currently inside a sequence
-    private var inSequence: Bool = false
+    /// The VR field of the current element when it names no known VR and the element was read by the layout of
+    /// `DicomVR.unknownExplicitLayout` (issue #3344); nil otherwise.
+    private(set) var unknownExplicitVRCode: String?
+
+    /// How many undefined-length values the walk has entered and not yet left. One flag could not tell the end
+    /// of a nested sequence from the end of the outer one, so the rest of an outer item reached the top-level
+    /// handlers (issue #3341).
+    private var sequenceDepth = 0
+
+    /// Whether the walk is inside an undefined-length value.
+    private var inSequence: Bool { sequenceDepth > 0 }
 
     private static func isSequenceControlTag(_ tag: Int) -> Bool {
         tag == 0xFFFEE000 || tag == 0xFFFEE00D || tag == 0xFFFEE0DD
@@ -94,6 +103,7 @@ internal final class DCMTagParser {
         // overwritten later if we detect an implicit VR
         let rawVR = Int(UInt16(b0) << 8 | UInt16(b1))
         vr = DicomVR(rawValue: rawVR) ?? .unknown
+        unknownExplicitVRCode = nil
 
         if !explicitVR {
             vr = .implicitRaw
@@ -137,7 +147,7 @@ internal final class DCMTagParser {
             }
 
         case .AE, .AS, .AT, .CS, .DA, .DS, .DT, .FD, .FL, .IS, .LO,
-             .LT, .PN, .SH, .SL, .SS, .ST, .TM, .UI, .UL, .US, .QQ, .RT:
+             .LT, .PN, .SH, .SL, .SS, .ST, .TM, .UI, .UL, .US:
             // Explicit VRs with 16‑bit lengths
             if littleEndian {
                 retValue = Int(b3) << 8 | Int(b2)
@@ -146,18 +156,34 @@ internal final class DCMTagParser {
             }
 
         default:
-            if Self.isPlausibleExplicitVRCode(b0, b1) {
-                // Unrecognized but plausible explicit VR code (retired or
-                // vendor-specific, e.g. "XZ"): treat as a short-form
-                // explicit element and skip its value by the declared
-                // 16-bit length instead of derailing the scan (#1235).
+            // An explicit VR field that names no known VR (issue #3344). Two uppercase letters are a future VR
+            // with a 32-bit length when the reserved bytes are zero, and a vendor code with a 16-bit length
+            // otherwise ("XZ", #1235); `??` is a known non-standard code with a 16-bit length. Other bytes are
+            // taken as an implicit-VR element inside the explicit stream, as before.
+            let layout = Self.isPlausibleExplicitVRCode(b0, b1) || (b0 == 0x3F && b1 == 0x3F)
+                ? DicomVR.unknownExplicitLayout(first: b0, second: b1, following: (b2, b3)) : nil
+            switch layout {
+            case .longLength:
                 vr = .unknown
+                unknownExplicitVRCode = String(decoding: [b0, b1], as: UTF8.self)
+                let l0 = binaryReader.readByte(location: &location)
+                let l1 = binaryReader.readByte(location: &location)
+                let l2 = binaryReader.readByte(location: &location)
+                let l3 = binaryReader.readByte(location: &location)
+                if littleEndian {
+                    retValue = Int(l3) << 24 | Int(l2) << 16 | Int(l1) << 8 | Int(l0)
+                } else {
+                    retValue = Int(l0) << 24 | Int(l1) << 16 | Int(l2) << 8 | Int(l3)
+                }
+            case .shortLength:
+                vr = .unknown
+                unknownExplicitVRCode = String(decoding: [b0, b1], as: UTF8.self)
                 if littleEndian {
                     retValue = Int(b3) << 8 | Int(b2)
                 } else {
                     retValue = Int(b2) << 8 | Int(b3)
                 }
-            } else {
+            case nil:
                 // Implicit VR with 32‑bit length
                 vr = .implicitRaw
                 if littleEndian {
@@ -233,7 +259,11 @@ internal final class DCMTagParser {
         // Handle undefined lengths indicating the start of a sequence
         if elementLength == -1 || elementLength == 0xFFFFFFFF {
             elementLength = 0
-            inSequence = true
+            // An item ends with its own delimiter, not with a Sequence Delimitation Item: it adds no level, unless
+            // it stands outside any sequence, where the walk skips to the next sequence delimiter as before.
+            if tag != 0xFFFEE000 || sequenceDepth == 0 {
+                sequenceDepth += 1
+            }
         }
 
         // Sanity check: element length should not exceed remaining data
@@ -272,7 +302,7 @@ internal final class DCMTagParser {
         }
 
         if tag == 0xFFFEE0DD {
-            inSequence = false
+            sequenceDepth = max(0, sequenceDepth - 1)
             return nil
         }
 
@@ -406,6 +436,8 @@ internal final class DCMTagParser {
 
         var stored = info
         if inSequence {
+            // A nested value does not replace the top-level value of the same tag (issue #3341).
+            if let existing = infoDict[tag], !existing.hasPrefix(">") { return }
             stored = ">" + stored
         }
 
@@ -440,12 +472,13 @@ internal final class DCMTagParser {
         vr = .unknown
         elementLength = 0
         elementLengthIsUndefined = false
-        inSequence = false
+        sequenceDepth = 0
     }
 
-    /// Clears sequence-tracking state after callers skip a complete sequence value.
+    /// Leaves the undefined-length sequence whose complete value the caller has just skipped: the level its
+    /// header opened, not the ones around it.
     internal func finishSequenceValue() {
-        inSequence = false
+        sequenceDepth = max(0, sequenceDepth - 1)
         elementLengthIsUndefined = false
     }
 

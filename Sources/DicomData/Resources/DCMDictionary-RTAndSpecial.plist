@@ -188,6 +188,16 @@
 	<string>CSTissue Heterogeneity Correction</string>
 	<key>30040016</key>
 	<string>SQRecommended Isodose Level Sequence</string>
+	<key>30040020</key>
+	<string>SQDose Unit Code Sequence</string>
+	<key>30040021</key>
+	<string>SQRT Dose Interpreted Type Code Sequence</string>
+	<key>30040022</key>
+	<string>SQRT Dose Interpreted Type Code Modifier Sequence</string>
+	<key>30040023</key>
+	<string>SQDose Radiobiological Interpretation Sequence</string>
+	<key>30040024</key>
+	<string>SQRT Dose Intent Code Sequence</string>
 	<key>30040040</key>
 	<string>DSDVH Normalization Point</string>
 	<key>30040042</key>
@@ -212,6 +222,18 @@
 	<string>DSDVH Maximum Dose</string>
 	<key>30040074</key>
 	<string>DSDVH Mean Dose</string>
+	<key>3004007F</key>
+	<string>LODose Calculation Model Name</string>
+	<key>30040080</key>
+	<string>SQDose Calculation Model Sequence</string>
+	<key>30040081</key>
+	<string>SQDose Calculation Algorithm Sequence</string>
+	<key>30040082</key>
+	<string>CSCommissioning Status</string>
+	<key>30040083</key>
+	<string>SQDose Calculation Model Parameter Sequence</string>
+	<key>30040084</key>
+	<string>CSDose Deposition Calculation Medium</string>
 	<key>30060002</key>
 	<string>SHStructure Set Label</string>
 	<key>30060004</key>
@@ -1140,6 +1162,8 @@
 	<string>SQIon Range Compensator Sequence</string>
 	<key>300A02EB</key>
 	<string>LTCompensator Description</string>
+	<key>300A02EC</key>
+	<string>CSCompensator Surface Representation Flag</string>
 	<key>300A0302</key>
 	<string>ISRadiation Mass Number</string>
 	<key>300A0304</key>
@@ -1260,6 +1284,10 @@
 	<string>FLScan Spot Sizes Delivered</string>
 	<key>300A039A</key>
 	<string>ISNumber of Paintings</string>
+	<key>300A039B</key>
+	<string>FLScan Spot Gantry Angles</string>
+	<key>300A039C</key>
+	<string>FLScan Spot Patient Support Angles</string>
 	<key>300A03A0</key>
 	<string>SQIon Tolerance Table Sequence</string>
 	<key>300A03A2</key>

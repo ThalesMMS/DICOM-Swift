@@ -36,6 +36,27 @@ final class DicomStandardDictionaryTableTests: XCTestCase {
         }
     }
 
+    /// Issue #3327: the IOD validator tables come from one edition of PS3.3. The tag dictionary is not older than
+    /// that edition and defines every attribute those tables name, so a validator never reports an attribute the
+    /// dictionary cannot name.
+    func test_dictionaryEdition_coversTheValidatorTables() {
+        XCTAssertEqual(DicomEnhancedImageTables.edition, "2026c")
+        XCTAssertGreaterThanOrEqual(DicomStandardDictionaryTable.edition, DicomEnhancedImageTables.edition)
+        var checked = 0
+        for (name, rows) in DicomEnhancedImageTables.tables {
+            for row in rows where row.include == nil {
+                XCTAssertNotNil(DicomStandardDictionary.shared.definition(for: row.tag), "\(name) \(String(row.tag, radix: 16))")
+                checked += 1
+            }
+        }
+        XCTAssertGreaterThan(checked, 1000)
+        // Attributes of the editions after the previous table (2024d).
+        let added = [0x0040_E012: "DisplayURI", 0x3004_007F: "DoseCalculationModelName", 0x0020_9168: "TotalNumberOfFramesInConcatenation"]
+        for (tag, keyword) in added {
+            XCTAssertEqual(DicomStandardDictionary.shared.definition(for: tag)?.keyword, keyword)
+        }
+    }
+
     /// `DCMDictionary.value(forTag:)` and `vrCode(forTag:)` read the compiled definitions instead of the bundled name
     /// plists (#3041); that is only equivalent while every bundled name equals the legacy VR and name of a definition,
     /// fixed or repeating-group.

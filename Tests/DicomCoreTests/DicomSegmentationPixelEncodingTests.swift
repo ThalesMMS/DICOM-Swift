@@ -29,6 +29,8 @@ final class DicomSegmentationPixelEncodingTests: XCTestCase {
                 let parsed = try XCTUnwrap(decoder.segmentation, name)
                 XCTAssertEqual(parsed.frames.map(\.pixelData), model.frames.map(\.pixelData), name)
                 XCTAssertEqual(parsed.segments, model.segments, name)
+                XCTAssertEqual(try DicomSegmentationReader.segmentation(fromPart10: written.bytes), parsed,
+                               "the reader without a file decoder reads the same object: \(name)")
                 XCTAssertEqual(try errors(in: written.bytes), nativeErrors, "the validator finds nothing new: \(name)")
             }
         }

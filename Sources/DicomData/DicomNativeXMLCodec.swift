@@ -37,6 +37,8 @@ public enum DicomNativeXMLCodec {
             options.transferSyntax = dataSet.string(for: .transferSyntaxUID).flatMap(DicomTransferSyntax.init(uid:))
         }
         var text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<NativeDicomModel xmlns=\"\(namespace)\" xml:space=\"preserve\">"
+        // InlineBinary is little endian whatever the source syntax (PS3.19 A.1.5, issue #3349).
+        let dataSet = dataSet.littleEndianBinaryValues(from: options.transferSyntax)
         text += try attributes(of: dataSet, path: [], options: options, dictionary: dictionary)
         text += "</NativeDicomModel>\n"
         return Data(text.utf8)
@@ -151,6 +153,7 @@ public enum DicomNativeXMLCodec {
         let dataSet = try dataSet(from: root, path: [], state: &state)
         var decoded = Decoded(dataSet: dataSet, bulkData: state.bulkData, diagnostics: [], transferSyntax: options.transferSyntax)
         decoded.dataSet = Values.restoringPixelDelimiter(in: dataSet, transferSyntax: decoded.transferSyntax)
+            .sourceOrderBinaryValues(for: decoded.transferSyntax)
         return decoded
     }
 

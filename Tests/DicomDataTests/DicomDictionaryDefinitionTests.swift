@@ -15,7 +15,7 @@ import XCTest
 final class DicomDictionaryDefinitionTests: XCTestCase {
     func test_generatedDefinitions_includeModernVRsMultiplicityAndRepeatingGroups() throws {
         let dictionary = DCMDictionary()
-        XCTAssertEqual(dictionary.standardEdition, "2024d")
+        XCTAssertEqual(dictionary.standardEdition, "2026e")
         XCTAssertEqual(dictionary.definition(forTag: 0x00720082)?.valueRepresentations, [.SV])
         XCTAssertEqual(dictionary.definition(forTag: 0x0008040C)?.valueRepresentations, [.UV])
         XCTAssertEqual(dictionary.definition(forTag: 0x00080119)?.valueRepresentations, [.UC])

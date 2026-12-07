@@ -1,6 +1,6 @@
 //
 //  DicomSegmentsOverlap.swift
-//  DicomCore
+//  DicomSEG
 //
 //  Segments Overlap (0062,0013).
 //

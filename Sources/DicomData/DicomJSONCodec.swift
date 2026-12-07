@@ -40,8 +40,13 @@ public enum DicomJSONCodec {
     public static func object(from dataSet: DicomDataSet, path: Path = [], options: Options = .init()) throws -> [String: Any] {
         var object: [String: Any] = [:]
         var options = options
-        if path.isEmpty, options.transferSyntax == nil {
-            options.transferSyntax = dataSet.string(for: .transferSyntaxUID).flatMap(DicomTransferSyntax.init(uid:))
+        var dataSet = dataSet
+        if path.isEmpty {
+            if options.transferSyntax == nil {
+                options.transferSyntax = dataSet.string(for: .transferSyntaxUID).flatMap(DicomTransferSyntax.init(uid:))
+            }
+            // InlineBinary is little endian whatever the source syntax (PS3.18 F.2.7, issue #3349).
+            dataSet = dataSet.littleEndianBinaryValues(from: options.transferSyntax)
         }
         for element in dataSet.elements where element.element != 0 {
             if case .omit(let tags) = options.binary, tags.contains(element.tag) { continue }
@@ -174,6 +179,7 @@ public enum DicomJSONCodec {
         let dataSet = try dataSet(from: object, path: [], depth: 1, state: &state)
         var decoded = Decoded(dataSet: dataSet, bulkData: state.bulkData, diagnostics: state.diagnostics, transferSyntax: options.transferSyntax)
         decoded.dataSet = Values.restoringPixelDelimiter(in: dataSet, transferSyntax: decoded.transferSyntax)
+            .sourceOrderBinaryValues(for: decoded.transferSyntax)
         return decoded
     }
 

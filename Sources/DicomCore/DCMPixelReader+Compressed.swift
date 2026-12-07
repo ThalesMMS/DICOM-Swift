@@ -139,7 +139,7 @@ extension DCMPixelReader {
                 return nil
             }
 
-        case .nativeDeflatedFrames:
+        case .nativeDeflatedFrames, .nativeEncapsulatedUncompressed:
             guard let width, let height, let bitDepth, let samplesPerPixel else {
                 logger?.warning("Deflated Image Frame Compression decode requires image dimensions, bit depth, and samples per pixel")
                 return nil
@@ -152,7 +152,8 @@ extension DCMPixelReader {
                 let native = try DicomDeflatedFrameDecoder.interleavedNativeBytes(
                     fragment: compressedData, width: width, height: height, bitsAllocated: bitDepth,
                     samplesPerPixel: samplesPerPixel, planarConfiguration: planarConfiguration,
-                    photometricInterpretation: photometricInterpretation
+                    photometricInterpretation: photometricInterpretation,
+                    transferSyntax: transferSyntax ?? .deflatedImageFrameCompression
                 )
                 guard let result = makeResult(
                     bytes: native, width: width, height: height, bitsPerSample: bitDepth, componentCount: samplesPerPixel,

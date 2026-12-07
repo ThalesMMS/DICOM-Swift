@@ -36,7 +36,6 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
     private var headers: [String: String] = [:]
     private var headerSearchOffset = 0
     private var metaTags: Set<UInt32> = []
-    private static let longVRs: Set<String> = ["OB", "OD", "OF", "OL", "OV", "OW", "SQ", "SV", "UC", "UN", "UR", "UT", "UV"]
     private static let shortVRs: Set<String> = ["AE", "AS", "AT", "CS", "DA", "DS", "DT", "FD", "FL", "IS", "LO", "LT", "PN", "SH", "SL", "SS", "ST", "TM", "UI", "UL", "US"]
 
     init(boundary: String, limits: DicomWebMultipartLimits) {
@@ -156,7 +155,7 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
                 while available >= metaOffset + 8 {
                     guard uint(metaOffset, 2) == 2 else { break }
                     let code = vr(metaOffset + 4)
-                    let long = Self.longVRs.contains(code)
+                    let long = DicomVR.explicitHeaderUses32BitLength(code: code)
                     guard long || Self.shortVRs.contains(code) else { throw unsafe() }
                     let size = long ? 12 : 8
                     guard available >= metaOffset + size else { return }
@@ -187,7 +186,7 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
                         guard available >= marker.count + 2 else { return }
                         // A marker that also encodes an explicit element header has two possible
                         // interpretations; refuse it rather than choosing a MIME interpretation.
-                        if available >= 8, Self.longVRs.contains(vr(4)) || Self.shortVRs.contains(vr(4)) { throw unsafe() }
+                        if available >= 8, DicomVR.explicitHeaderUses32BitLength(code: vr(4)) || Self.shortVRs.contains(vr(4)) { throw unsafe() }
                         if let declaredLength, partBytes != declaredLength { throw unsafe() }
                         state = .delimiter
                         continue
@@ -220,7 +219,7 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
                 } else {
                     guard group != 2, stack.last != .sequence, stack.last != .fragments else { throw unsafe() }
                     code = vr(4)
-                    if Self.longVRs.contains(code) {
+                    if DicomVR.explicitHeaderUses32BitLength(code: code) {
                         guard available >= 12 else { return }
                         guard uint(6, 2, little: little) == 0 else { throw unsafe() }
                         headerSize = 12
@@ -230,7 +229,7 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
                         length = uint(6, 2, little: little)
                     }
                     if length == .max {
-                        if tag == 0x7fe00010, syntax.isCompressed { stack.append(.fragments) }
+                        if tag == 0x7fe00010, syntax.isCompressed || syntax.isEncapsulated { stack.append(.fragments) }
                         else if code == "SQ" { stack.append(.sequence) }
                         else { throw unsafe() }
                     }

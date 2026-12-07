@@ -24,6 +24,9 @@ public struct DicomDataSetReadResult: Sendable {
             /// Recovery only: the bytes from `offset` on follow a complete root Pixel Data element and are not data
             /// elements of the data set, which ends where the Pixel Data value ends (issue #3039).
             case trailingBytesAfterPixelData
+            /// Recovery only: the explicit VR field names no known VR; the element was read by the layout of
+            /// `DicomVR.unknownExplicitLayout` and is kept as UN (issue #3344).
+            case unknownVR
         }
 
         public let tag: Int

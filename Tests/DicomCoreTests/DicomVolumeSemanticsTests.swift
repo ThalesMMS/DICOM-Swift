@@ -9,7 +9,7 @@
 //  Thales Matheus Mendonça Santos — October 2026
 //
 
-import DicomCore
+@testable import DicomCore
 import Foundation
 import XCTest
 
@@ -62,6 +62,131 @@ final class DicomVolumeSemanticsTests: XCTestCase {
         ))
         XCTAssertEqual(volume.spacing.z, 3.5)
         XCTAssertEqual(volume.sliceVOIs, [nil, nil, nil])
+    }
+
+    func test_singleValuedPixelSpacing_appliesToBothAxes() throws {
+        for (name, values) in [("one", ["0.5"]), ("trailing", ["0.5", ""])] {
+            let url = try write(name: name, elements: [text(.pixelSpacing, .DS, values)])
+            let decoder = try DCMDecoder(contentsOf: url)
+            XCTAssertEqual(decoder.pixelWidth, 0.5, name)
+            XCTAssertEqual(decoder.pixelHeight, 0.5, name)
+            XCTAssertTrue(DicomSeriesLoader().hasDeclaredPixelSpacing(decoder), name)
+        }
+    }
+
+    func test_nonPositiveOrNonFiniteSpacing_leavesTheDefaultsWithTheirProvenance() throws {
+        // Control: the raw element reaches the decoder like a DS one.
+        let control = try DCMDecoder(contentsOf: write(name: "control", elements: [raw(.pixelSpacing, "2\\3"), raw(.sliceSpacing, "4")]))
+        XCTAssertEqual([control.pixelWidth, control.pixelHeight, control.pixelDepth], [3, 2, 4])
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("control.dcm"))
+        for (index, spacing) in [["0", "0.5"], ["-1", "-1"], ["nan", "nan"], ["inf"], ["0"]].enumerated() {
+            let url = try write(name: "bad-\(index)", elements: [
+                raw(.pixelSpacing, spacing.joined(separator: "\\")), text(.sliceThickness, .DS, ["0"]), text(.sliceSpacing, .DS, ["-1"])
+            ])
+            let decoder = try DCMDecoder(contentsOf: url)
+            XCTAssertEqual([decoder.pixelWidth, decoder.pixelHeight, decoder.pixelDepth], [1, 1, 1], "\(spacing)")
+            try? FileManager.default.removeItem(at: url)
+        }
+        for slice in 0..<2 {
+            try write(name: "slice-\(slice)", elements: [
+                text(.instanceNumber, .IS, ["\(slice + 1)"]), raw(.pixelSpacing, "nan\\nan"),
+                text(.sliceThickness, .DS, ["0"]), text(.sliceSpacing, .DS, ["-1"])
+            ])
+        }
+        let volume = try DicomSeriesLoader().loadSeries(in: directory)
+        XCTAssertEqual(volume.spacing, SIMD3(1, 1, 1))
+        XCTAssertEqual(volume.geometryProvenance?.sliceSpacingSource, .defaultValue)
+        XCTAssertEqual(volume.geometryProvenance?.isInPlaneSpacingCalibrated, false)
+    }
+
+    func test_invalidSpacingBetweenSlices_keepsAValidSliceThickness() throws {
+        let url = try write(name: "thickness", elements: [decimals(.sliceThickness, [2.5]), raw(.sliceSpacing, "nan")])
+        let decoder = try DCMDecoder(contentsOf: url)
+        XCTAssertEqual(decoder.pixelDepth, 2.5)
+        XCTAssertEqual(DicomSeriesLoader().headerSliceSpacingSource(decoder), .sliceThickness)
+    }
+
+    func test_enhancedFrameWithNonPositiveSliceInterval_usesTheNextValidValueOrTheDefault() {
+        func interval(_ spacing: Double?, _ thickness: Double?) -> Double {
+            DicomSeriesLoader.headerSliceInterval(
+                DicomPixelMeasures(pixelSpacing: nil, sliceThickness: thickness, spacingBetweenSlices: spacing))
+        }
+        XCTAssertEqual(interval(-1, 0), 1)
+        XCTAssertEqual(interval(.nan, 2.5), 2.5)
+        XCTAssertEqual(interval(3, 2.5), 3)
+        XCTAssertEqual(interval(nil, .infinity), 1)
+        XCTAssertEqual(DicomSeriesLoader.headerSliceInterval(nil), 1)
+    }
+
+    // MARK: - Issue #3324
+
+    func test_directionCosinesRoundedToThreeDecimals_areTheSameOrientation() throws {
+        // A plane tilted by one degree: exact cosines on one slice, three decimals on the others, as GE MR writes.
+        let exact = ["0.9998477", "0.0174524", "0", "-0.0174524", "0.9998477", "0"]
+        let rounded = ["1.000", "0.017", "0.000", "-0.017", "1.000", "0.000"]
+        for (slice, orientation) in [exact, rounded, rounded].enumerated() {
+            try write(name: "slice-\(slice)", elements: [
+                text(.instanceNumber, .IS, ["\(slice + 1)"]), decimals(.imagePositionPatient, [0, 0, 2 * Double(slice)]),
+                text(.imageOrientationPatient, .DS, orientation)
+            ])
+        }
+        let volume = try DicomSeriesLoader().loadSeries(in: directory)
+        XCTAssertEqual(volume.depth, 3)
+        XCTAssertEqual(volume.spacing.z, 2, accuracy: 1e-9)
+
+        // Half a degree more is another orientation.
+        try write(name: "slice-tilted", elements: [
+            text(.instanceNumber, .IS, ["4"]), decimals(.imagePositionPatient, [0, 0, 6]),
+            text(.imageOrientationPatient, .DS, ["0.9996573", "0.0261769", "0", "-0.0261769", "0.9996573", "0"])
+        ])
+        XCTAssertThrowsError(try DicomSeriesLoader().loadSeries(in: directory)) {
+            guard case DicomSeriesLoaderError.inconsistentOrientation = $0 else { return XCTFail("\($0)") }
+        }
+    }
+
+    func test_sliceReadBeforeTheFirstOrientation_isProjectedLikeTheOthers() throws {
+        // "a" is listed first and has a position but no orientation; Instance Numbers run against the positions.
+        for (name, z, instance, oriented) in [("a", 2.0, 1, false), ("b", 0.0, 2, true), ("c", 1.0, 3, true)] {
+            try write(name: name, elements: [
+                text(.instanceNumber, .IS, ["\(instance)"]), decimals(.imagePositionPatient, [0, 0, z])
+            ] + (oriented ? [decimals(.imageOrientationPatient, [1, 0, 0, 0, 1, 0])] : []))
+        }
+        let volume = try DicomSeriesLoader().loadSeries(in: directory)
+        XCTAssertEqual(volume.geometryProvenance?.sliceOrdering, .imagePositionPatient)
+        XCTAssertEqual(volume.imageInstances.map(\.instanceNumber), [2, 3, 1], "ordered along the normal")
+        XCTAssertEqual(volume.spacing.z, 1)
+    }
+
+    func test_sliceWithoutPosition_ordersTheWholeSeriesByInstanceNumber() throws {
+        for (name, z, instance) in [("a", Optional(2.0), 1), ("b", nil, 2), ("c", Optional(0.0), 3)] {
+            try write(name: name, elements: [
+                text(.instanceNumber, .IS, ["\(instance)"]), decimals(.imageOrientationPatient, [1, 0, 0, 0, 1, 0])
+            ] + (z.map { [decimals(.imagePositionPatient, [0, 0, $0])] } ?? []))
+        }
+        let volume = try DicomSeriesLoader().loadSeries(in: directory)
+        XCTAssertEqual(volume.geometryProvenance?.sliceOrdering, .instanceNumber)
+        XCTAssertEqual(volume.imageInstances.map(\.instanceNumber), [1, 2, 3])
+    }
+
+    func test_objectsWithoutRowsColumnsOrPixelData_areSkipped() throws {
+        // Listed before the slices: it used to become the reference for the series' dimensions.
+        let structureSet = DicomDataSet(elements: [
+            text(.sopClassUID, .UI, ["1.2.840.10008.5.1.4.1.1.481.3"]), text(.sopInstanceUID, .UI, ["2.25.33240"]),
+            text(.modality, .CS, ["RTSTRUCT"]), text(.seriesInstanceUID, .UI, ["2.25.30379"])
+        ])
+        try DicomDataSetWriter.part10Data(from: structureSet).write(to: directory.appendingPathComponent("0-rtstruct.dcm"))
+        let directoryRecord = DicomDataSet(elements: [
+            text(.sopClassUID, .UI, ["1.2.840.10008.1.3.10"]), text(.sopInstanceUID, .UI, ["2.25.33241"])
+        ])
+        try DicomDataSetWriter.part10Data(from: directoryRecord).write(to: directory.appendingPathComponent("1-dicomdir.dcm"))
+        for slice in 0..<2 {
+            try write(name: "slice-\(slice)", elements: [
+                text(.instanceNumber, .IS, ["\(slice + 1)"]), decimals(.imagePositionPatient, [0, 0, Double(slice)]),
+                decimals(.imageOrientationPatient, [1, 0, 0, 0, 1, 0])
+            ])
+        }
+        let volume = try DicomSeriesLoader().loadSeries(in: directory)
+        XCTAssertEqual([volume.width, volume.height, volume.depth], [4, 2, 2])
     }
 
     func test_sopClassGeometry_reportsWhereItsSpacingCameFrom() throws {
@@ -224,6 +349,12 @@ final class DicomVolumeSemanticsTests: XCTestCase {
 
     private func text(_ tag: DicomTag, _ vr: DicomVR, _ values: [String]) -> DicomDataElement {
         DicomDataElement(tag: tag.rawValue, vr: vr, value: .strings(values))
+    }
+
+    /// A DS element with bytes the writer's grammar check would refuse.
+    private func raw(_ tag: DicomTag, _ value: String) -> DicomDataElement {
+        let padded = value.utf8.count % 2 == 0 ? value : value + " "
+        return DicomDataElement(tag: tag.rawValue, vr: .UN, value: .bytes(Data(padded.utf8)))
     }
 
     private func decimals(_ tag: DicomTag, _ values: [Double]) -> DicomDataElement {

@@ -14,10 +14,18 @@ extension DicomSourceFrameIndex {
     /// representation and selected functional groups. The source frame count lives in this index.
     func part10Data(frame: Int, rawFrame: Data) throws -> Data {
         _ = try ranges(forFrame: frame)
+        var rawFrame = rawFrame
+        var packedBitOffset = try packedBitOffset(forFrame: frame)
+        if nativeTwelveBitStorage == .packed, let frameBits = nativeFrameBits {
+            // Issue #3362: the frame's packed 12-bit samples start at its first bit. The decoder of this
+            // single-frame object unpacks them by the value's length, as it does for a whole file (issue #3342).
+            rawFrame = try DicomSingleFramePart10Writer.alignedPackedBits(rawFrame, shift: packedBitOffset, bitCount: frameBits)
+            packedBitOffset = 0
+        }
         return try DicomSingleFramePart10Writer.data(
             dataSet: metadata.dataSet, transferSyntax: metadata.transferSyntax,
             frameCount: frameCount, frame: frame, rawFrame: rawFrame,
-            nativeLayout: nativeLayout, packedBitOffset: packedBitOffset(forFrame: frame),
+            nativeLayout: nativeLayout, packedBitOffset: packedBitOffset,
             pixelDataTag: metadata.pixelDataTag, wordSwapLeadingBytes: try wordSwapLeadingBytes(forFrame: frame)
         )
     }
@@ -53,9 +61,10 @@ extension DicomSourceFrameIndex {
     func decodedByteCount() throws -> Int {
         let dataSet = metadata.dataSet
         let allocated = dataSet.int(for: .bitsAllocated) ?? 0
-        // Issue #3053: compressed samples under Bits Allocated 12 decode into 16-bit words, as GDCM delivers them.
-        let compressedTwelve = allocated == 12 && metadata.pixelDataIsEncapsulated
-        guard metadata.pixelDataTag == DicomTag.pixelData.rawValue, [1, 8, 16].contains(allocated) || compressedTwelve else {
+        // Issue #3053: compressed samples under Bits Allocated 12 decode into 16-bit words, as GDCM delivers them;
+        // issue #3362: so do the native layouts the index accepted under it.
+        let twelve = allocated == 12 && (metadata.pixelDataIsEncapsulated || nativeTwelveBitStorage != nil)
+        guard metadata.pixelDataTag == DicomTag.pixelData.rawValue, [1, 8, 16].contains(allocated) || twelve else {
             throw Failure.unsupportedLayout("Display decoding requires qualified integer 1/8/16-bit pixels; raw extraction preserves wider and floating samples.")
         }
         let rows = dataSet.int(for: .rows) ?? 0

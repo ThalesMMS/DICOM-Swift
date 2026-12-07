@@ -1,8 +1,8 @@
 //
 //  DicomSegmentationLabelmapBinaryConversion.swift
-//  DicomCore
+//  DicomSEG
 //
-//  How a LABELMAP segmentation becomes BINARY Segmentation Storage (IsiX issue #2514), for a
+//  How a LABELMAP segmentation becomes BINARY Segmentation Storage, for a
 //  receiver that does not accept Label Map Segmentation Storage: one BINARY segment per declared
 //  label that some frame holds, numbered from 1 in label order, each with a frame for every label
 //  map frame that holds its label.
@@ -11,9 +11,10 @@
 //
 
 import DicomData
+import DicomObjects
 import Foundation
 
-/// How a LABELMAP segmentation becomes BINARY Segmentation Storage (Isis issue #2514), for a receiver that does not
+/// How a LABELMAP segmentation becomes BINARY Segmentation Storage, for a receiver that does not
 /// accept Label Map Segmentation Storage: one BINARY segment per declared label that some frame holds, numbered
 /// from 1 in label order, each with a frame for every label map frame that holds its label.
 public struct DicomLabelmapBinaryPlan: Equatable, Sendable {

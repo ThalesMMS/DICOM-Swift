@@ -15,7 +15,7 @@ extension DicomSourceFrameIndex {
     /// the pixels and no second parse of them. Word-swapped 8-bit samples, 1-bit, wider and floating samples, colour
     /// and every encapsulated syntax keep the decoded path (`DicomSourceFrameSession.frame(at:)`).
     public var readsStoredSamplesDirectly: Bool {
-        guard let layout = nativeLayout, metadata.pixelDataTag == DicomTag.pixelData.rawValue,
+        guard let layout = nativeLayout, nativeTwelveBitStorage == nil, metadata.pixelDataTag == DicomTag.pixelData.rawValue,
               layout.samplesPerPixel == 1, layout.bitsAllocated == 8 || layout.bitsAllocated == 16,
               !layout.eightBitSamplesAreWordSwapped,
               layout.pixelRepresentation == 0 || layout.pixelRepresentation == 1 else { return false }

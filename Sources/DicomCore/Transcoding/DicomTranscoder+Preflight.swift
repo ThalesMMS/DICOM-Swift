@@ -31,7 +31,7 @@ extension DicomTranscoder {
             return .unavailable((error as? LocalizedError)?.errorDescription ?? "\(error)")
         }
 
-        if !verifyDecodedPixels, route.requiresDecodedSource, source.registryEntry.isCompressed {
+        if !verifyDecodedPixels, route.requiresDecodedSource, source.registryEntry.needsPixelCodec {
             let descriptor = Self.compressedFrameDescriptor(decoder: decoder, syntax: source)
             if decoderUnavailableReason(for: descriptor, environment: environment) != nil {
                 return .unavailable("No codec in this build can decode the source pixels")
@@ -40,7 +40,7 @@ extension DicomTranscoder {
         guard verifyDecodedPixels, decoder.dataSet.contains(.pixelData) else {
             return .executable
         }
-        if source.registryEntry.isCompressed {
+        if source.registryEntry.needsPixelCodec {
             let sourceDescriptor = Self.compressedFrameDescriptor(decoder: decoder, syntax: source)
             if decoderUnavailableReason(for: sourceDescriptor, environment: environment) != nil {
                 return .unavailable(DicomTranscodePreflightResult.verificationUnavailableReason)

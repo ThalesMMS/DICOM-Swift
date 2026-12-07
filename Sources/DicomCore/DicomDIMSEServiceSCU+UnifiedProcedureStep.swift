@@ -14,7 +14,7 @@ public struct DicomUnifiedProcedureStepResponse: Sendable {
     public let dataSet: DicomDataSet?
     public let matches: [DicomDataSet]
     public let pendingStatuses: [UInt16]
-    public var warning: Bool { status & 0xF000 == 0xB000 || status == 1 }
+    public var warning: Bool { DicomDIMSEStatusClass(status: status) == .warning }
 }
 
 extension DicomDIMSEServiceSCU {

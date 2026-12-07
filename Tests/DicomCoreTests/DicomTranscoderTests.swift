@@ -164,6 +164,74 @@ final class DicomTranscoderTests: XCTestCase {
         XCTAssertEqual(little.ov, Data([0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]))
     }
 
+    /// InlineBinary of DICOM JSON and of the Native DICOM Model is little endian (issue #3349): a Big Endian source
+    /// gives the bytes of the same file transcoded to Little Endian first.
+    func test_bigEndianSource_inlineBinaryInJSONAndXML_matchesTheLittleEndianTranscode() throws {
+        let source = try Self.makeNativeFile(storedValues: [-1000, -500, 3, 250], extraElements: [
+            DicomDataElement(tag: 0x0028_3010, vr: .SQ, value: .sequence([DicomSequenceItem(dataSet: DicomDataSet(elements: [
+                DicomDataElement(tag: 0x0028_3002, vr: .US, value: .unsignedIntegers([2, 0, 16])),
+                DicomDataElement(tag: 0x0028_3006, vr: .OW, value: .unsignedIntegers([0x0A0B, 0x0C0D])),
+            ]))])),
+            DicomDataElement(tag: 0x6000_3000, vr: .OW, value: .unsignedIntegers([0x0102, 0x0304])),
+        ])
+        let bigEndian = try DicomTranscoder().transcode(source, to: .explicitVRBigEndian)
+        let littleEndian = try DicomTranscoder().transcode(bigEndian, to: .explicitVRLittleEndian)
+        func inlineBinary(_ file: Data) throws -> (json: [String], xml: [String]) {
+            let dataSet = try DicomPart10PixelDataPreserver.dataSet(from: Self.open(file))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: DicomJSONCodec.encode(dataSet)) as? [String: Any])
+            let lut = ((object["00283010"] as? [String: Any])?["Value"] as? [[String: Any]])?.first?["00283006"]
+            let json = try [object["7FE00010"], lut, object["60003000"]].map {
+                try XCTUnwrap(($0 as? [String: Any])?["InlineBinary"] as? String)
+            }
+            let xml = try XCTUnwrap(String(data: DicomNativeXMLCodec.encode(dataSet), encoding: .utf8))
+            let expression = try NSRegularExpression(pattern: "<InlineBinary>([^<]*)</InlineBinary>")
+            let matches = expression.matches(in: xml, range: NSRange(xml.startIndex..., in: xml))
+            return (json, matches.compactMap { Range($0.range(at: 1), in: xml).map { String(xml[$0]) } })
+        }
+        let big = try inlineBinary(bigEndian)
+        let little = try inlineBinary(littleEndian)
+        XCTAssertEqual(big.json, little.json)
+        XCTAssertEqual(big.xml, little.xml)
+        XCTAssertGreaterThanOrEqual(big.xml.count, 3, "Pixel Data, LUT Data and Overlay Data")
+        XCTAssertEqual(big.json[1], Data([0x0B, 0x0A, 0x0D, 0x0C]).base64EncodedString())
+        XCTAssertEqual(big.json[2], Data([0x02, 0x01, 0x04, 0x03]).base64EncodedString())
+    }
+
+    /// Issue #3362: the way back. A document that declares Explicit VR Big Endian decodes to a data set whose raw
+    /// binary values are in that order again, as a data set read from the file has them, so writing it to JSON or
+    /// XML once more gives the same document.
+    func test_bigEndianDocument_decodedFromJSONAndXML_restoresTheSourceByteOrder() throws {
+        let source = try Self.makeNativeFile(storedValues: [-1000, -500, 3, 250], extraElements: [
+            DicomDataElement(tag: 0x0028_3010, vr: .SQ, value: .sequence([DicomSequenceItem(dataSet: DicomDataSet(elements: [
+                DicomDataElement(tag: 0x0028_3002, vr: .US, value: .unsignedIntegers([2, 0, 16])),
+                DicomDataElement(tag: 0x0028_3006, vr: .OW, value: .unsignedIntegers([0x0A0B, 0x0C0D])),
+            ]))])),
+            DicomDataElement(tag: 0x6000_3000, vr: .OW, value: .unsignedIntegers([0x0102, 0x0304])),
+        ])
+        let bigEndian = try DicomTranscoder().transcode(source, to: .explicitVRBigEndian)
+        let original = try DicomPart10PixelDataPreserver.dataSet(from: Self.open(bigEndian))
+        XCTAssertEqual(original.string(for: .transferSyntaxUID), DicomTransferSyntax.explicitVRBigEndian.rawValue)
+        func binary(_ dataSet: DicomDataSet) -> [Data?] {
+            let lutItem: DicomDataSet?
+            if case .sequence(let items) = dataSet[0x0028_3010]?.value { lutItem = items.first?.dataSet } else { lutItem = nil }
+            return [dataSet[DicomTag.pixelData], lutItem?[0x0028_3006], dataSet[0x6000_3000]].map {
+                if case .bytes(let value) = $0?.value { return value }
+                return nil
+            }
+        }
+        XCTAssertEqual(binary(original)[1], Data([0x0A, 0x0B, 0x0C, 0x0D]), "the file's own big-endian order")
+
+        let json = try DicomJSONCodec.encode(original)
+        let fromJSON = try XCTUnwrap(DicomJSONCodec.decode(json).first).dataSet
+        XCTAssertEqual(binary(fromJSON), binary(original))
+        XCTAssertEqual(try DicomJSONCodec.encode(fromJSON), json)
+
+        let xml = try DicomNativeXMLCodec.encode(original)
+        let fromXML = try DicomNativeXMLCodec.decode(xml).dataSet
+        XCTAssertEqual(binary(fromXML), binary(original))
+        XCTAssertEqual(try DicomNativeXMLCodec.encode(fromXML), xml)
+    }
+
     func testNativeRewriteDoesNotInventPixelDataForStructuredReport() throws {
         let sopClassUID = "1.2.840.10008.5.1.4.1.1.88.11"
         let sopInstanceUID = "2.25.1869"

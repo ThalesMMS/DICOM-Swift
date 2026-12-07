@@ -59,6 +59,127 @@ final class DicomMetadataParsingHardeningTests: XCTestCase {
                        "elements after the nested undefined-length value must stay readable")
     }
 
+    /// Issue #3341: an undefined-length private sequence the walk cannot name is entered flat. A nested sequence
+    /// that ends inside its item must not end the outer one: the rest of the item (dimensions, rescale, position,
+    /// Pixel Data) is nested content, and the top-level values stand.
+    func test_privateUndefinedLengthSequence_nestedSequenceEnd_doesNotLeakTheRestOfTheItem() throws {
+        func element(_ group: UInt16, _ element: UInt16, _ value: Data) -> Data {
+            var data = Data()
+            appendTag(&data, group: group, element: element)
+            appendUInt32(&data, UInt32(value.count))
+            return data + value
+        }
+        func text(_ group: UInt16, _ number: UInt16, _ value: String) -> Data {
+            element(group, number, Data((value.utf8.count % 2 == 0 ? value : value + " ").utf8))
+        }
+        func short(_ group: UInt16, _ number: UInt16, _ value: UInt16) -> Data {
+            element(group, number, Data([UInt8(value & 0xFF), UInt8(value >> 8)]))
+        }
+        func undefined(_ group: UInt16, _ number: UInt16) -> Data {
+            var data = Data()
+            appendTag(&data, group: group, element: number)
+            appendUInt32(&data, 0xFFFF_FFFF)
+            return data
+        }
+        let itemDelimiter = element(0xFFFE, 0xE00D, Data())
+        let sequenceDelimiter = element(0xFFFE, 0xE0DD, Data())
+
+        var item = undefined(0x0008, 0x1140)
+        item += element(0xFFFE, 0xE000, text(0x0008, 0x1155, "2.25.3341"))
+        item += sequenceDelimiter
+        item += text(0x0020, 0x0032, "9\\9\\9")
+        item += short(0x0028, 0x0010, 7)
+        item += text(0x0028, 0x1053, "3")
+        item += element(0x7FE0, 0x0010, Data([9, 0, 9, 0]))
+
+        var dataSet = text(0x0008, 0x0060, "MR")
+        dataSet += text(0x0020, 0x0032, "0\\0\\5")
+        dataSet += short(0x0028, 0x0002, 1) + text(0x0028, 0x0004, "MONOCHROME2")
+        dataSet += short(0x0028, 0x0010, 2) + short(0x0028, 0x0011, 2)
+        dataSet += short(0x0028, 0x0100, 16) + short(0x0028, 0x0101, 16) + short(0x0028, 0x0102, 15)
+        dataSet += short(0x0028, 0x0103, 0)
+        dataSet += text(0x0029, 0x0010, "PRIVATE")
+        dataSet += undefined(0x0029, 0x1001) + undefined(0xFFFE, 0xE000) + item + itemDelimiter + sequenceDelimiter
+        let pixelDataOffset = 132 + 12 + 26 + dataSet.count + 8
+        dataSet += element(0x7FE0, 0x0010, Data([1, 0, 2, 0, 3, 0, 4, 0]))
+
+        var file = Data(count: 128) + Data("DICM".utf8)
+        // File Meta: Group Length (26 bytes follow) and Transfer Syntax UID, Implicit VR Little Endian.
+        file += Data([0x02, 0x00, 0x00, 0x00, 0x55, 0x4C, 0x04, 0x00, 26, 0, 0, 0])
+        file += Data([0x02, 0x00, 0x10, 0x00, 0x55, 0x49, 18, 0x00]) + Data("1.2.840.10008.1.2\0".utf8)
+        file += dataSet
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("hardening_\(UUID().uuidString).dcm")
+        try file.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let decoder = try DCMDecoder(contentsOf: url)
+        XCTAssertEqual(decoder.height, 2, "Rows of the top level, not the 7 inside the private item")
+        XCTAssertEqual(decoder.width, 2)
+        XCTAssertEqual(decoder.rescaleParametersV2, RescaleParameters(intercept: 0, slope: 1),
+                       "the nested Rescale Slope is not the image's")
+        XCTAssertEqual(decoder.imagePosition, SIMD3(0, 0, 5))
+        XCTAssertEqual(decoder.info(for: .imagePositionPatient), "0\\0\\5")
+        XCTAssertEqual(decoder.offset, pixelDataOffset, "the top-level Pixel Data")
+        XCTAssertEqual(decoder.getPixels16(), [1, 2, 3, 4])
+    }
+
+    /// Issue #3362: what the walk reads inside a private sequence it entered flat belongs to that sequence. A
+    /// top-level lookup returns nothing for it, by `info(for:)` or through `dataSet`: a plain element, a nested
+    /// sequence of defined length and one of undefined length, none of which the top level has.
+    func test_privateUndefinedLengthSequence_nestedElementsAndSequences_areNotTopLevelValues() throws {
+        func element(_ group: UInt16, _ element: UInt16, _ value: Data) -> Data {
+            var data = Data()
+            appendTag(&data, group: group, element: element)
+            appendUInt32(&data, UInt32(value.count))
+            return data + value
+        }
+        func text(_ group: UInt16, _ number: UInt16, _ value: String) -> Data {
+            element(group, number, Data((value.utf8.count % 2 == 0 ? value : value + " ").utf8))
+        }
+        func short(_ group: UInt16, _ number: UInt16, _ value: UInt16) -> Data {
+            element(group, number, Data([UInt8(value & 0xFF), UInt8(value >> 8)]))
+        }
+        func undefined(_ group: UInt16, _ number: UInt16) -> Data {
+            var data = Data()
+            appendTag(&data, group: group, element: number)
+            appendUInt32(&data, 0xFFFF_FFFF)
+            return data
+        }
+        let itemDelimiter = element(0xFFFE, 0xE00D, Data())
+        let sequenceDelimiter = element(0xFFFE, 0xE0DD, Data())
+
+        var item = text(0x0008, 0x0070, "NESTED MAKER")
+        item += undefined(0x0008, 0x1115) + element(0xFFFE, 0xE000, text(0x0020, 0x000E, "2.25.33621")) + sequenceDelimiter
+        item += element(0x0008, 0x1140, element(0xFFFE, 0xE000, text(0x0008, 0x1155, "2.25.33622")))
+        item += text(0x0018, 0x0015, "NESTED PART")
+
+        var dataSet = text(0x0008, 0x0060, "MR")
+        dataSet += short(0x0028, 0x0002, 1) + text(0x0028, 0x0004, "MONOCHROME2")
+        dataSet += short(0x0028, 0x0010, 2) + short(0x0028, 0x0011, 2)
+        dataSet += short(0x0028, 0x0100, 16) + short(0x0028, 0x0101, 16) + short(0x0028, 0x0102, 15)
+        dataSet += short(0x0028, 0x0103, 0)
+        dataSet += text(0x0029, 0x0010, "PRIVATE")
+        dataSet += undefined(0x0029, 0x1001) + undefined(0xFFFE, 0xE000) + item + itemDelimiter + sequenceDelimiter
+        dataSet += element(0x7FE0, 0x0010, Data([1, 0, 2, 0, 3, 0, 4, 0]))
+
+        var file = Data(count: 128) + Data("DICM".utf8)
+        // File Meta: Group Length (26 bytes follow) and Transfer Syntax UID, Implicit VR Little Endian.
+        file += Data([0x02, 0x00, 0x00, 0x00, 0x55, 0x4C, 0x04, 0x00, 26, 0, 0, 0])
+        file += Data([0x02, 0x00, 0x10, 0x00, 0x55, 0x49, 18, 0x00]) + Data("1.2.840.10008.1.2\0".utf8)
+        file += dataSet
+
+        let decoder = try DCMDecoder(data: file)
+        XCTAssertEqual(decoder.info(for: .modality), "MR")
+        XCTAssertEqual(decoder.getPixels16(), [1, 2, 3, 4])
+        XCTAssertEqual(decoder.info(for: 0x0008_0070), "", "Manufacturer exists only inside the private item")
+        XCTAssertEqual(decoder.info(for: 0x0018_0015), "", "an element after the nested sequences is nested too")
+        let topLevel = decoder.dataSet
+        for tag in [0x0008_0070, 0x0008_1115, 0x0008_1140, 0x0018_0015, 0x0020_000E, 0x0008_1155, 0xFFFE_E000] {
+            XCTAssertNil(topLevel[tag], String(format: "%08X is not a top-level element", tag))
+        }
+        XCTAssertNotNil(topLevel[0x0029_1001], "the private sequence itself is")
+    }
+
     // MARK: - Malformed lengths, stray delimiters, unknown VRs
 
     /// Policy: a declared length running past the end of the data clamps
@@ -107,6 +228,63 @@ final class DicomMetadataParsingHardeningTests: XCTestCase {
 
         let decoder = try open(body: body)
         XCTAssertEqual(decoder.info(for: .patientName), "UNKNOWN^VR")
+    }
+
+    /// Issue #3344: `??` is a non-standard VR code written with a 16-bit length (DCMTK `728eaef2e`).
+    func test_questionMarkVR_isReadWithA16BitLengthAndKeptAsUN() throws {
+        var body = Data()
+        appendShortString(&body, group: 0x0009, element: 0x0010, vr: "LO", value: "CREATOR")
+        appendTag(&body, group: 0x0009, element: 0x1001)
+        body.append(contentsOf: [0x3F, 0x3F, 0x04, 0x00, 0xDE, 0xAD, 0xBE, 0xEF])
+        appendShortString(&body, group: 0x0010, element: 0x0010, vr: "PN", value: "QUESTION^VR")
+
+        XCTAssertEqual(try open(body: body).info(for: .patientName), "QUESTION^VR")
+        try assertKeptAsUN(body, tag: 0x0009_1001, payload: [0xDE, 0xAD, 0xBE, 0xEF], next: "QUESTION^VR")
+    }
+
+    /// Issue #3344: two uppercase letters are a future VR; with the zero reserved bytes its length is 32-bit
+    /// (PS3.5 7.1.2, DCMTK `70c6b845d`). The vendor "XZ" layout of #1235 has a length where they would be.
+    func test_unknownUppercaseVRWithZeroReservedBytes_isReadWithA32BitLength() throws {
+        var body = Data()
+        appendShortString(&body, group: 0x0009, element: 0x0010, vr: "LO", value: "CREATOR")
+        appendTag(&body, group: 0x0009, element: 0x1001)
+        body.append(contentsOf: [0x5A, 0x5A, 0x00, 0x00]) // "ZZ" + reserved
+        appendUInt32(&body, 6)
+        body.append(contentsOf: [1, 2, 3, 4, 5, 6])
+        appendShortString(&body, group: 0x0010, element: 0x0010, vr: "PN", value: "FUTURE^VR")
+
+        XCTAssertEqual(try open(body: body).info(for: .patientName), "FUTURE^VR")
+        try assertKeptAsUN(body, tag: 0x0009_1001, payload: [1, 2, 3, 4, 5, 6], next: "FUTURE^VR")
+
+        var vendor = Data()
+        appendTag(&vendor, group: 0x0009, element: 0x0003)
+        vendor.append(contentsOf: [0x58, 0x5A, 0x04, 0x00, 0xDE, 0xAD, 0xBE, 0xEF]) // "XZ", 16-bit length
+        appendShortString(&vendor, group: 0x0010, element: 0x0010, vr: "PN", value: "UNKNOWN^VR")
+        try assertKeptAsUN(vendor, tag: 0x0009_0003, payload: [0xDE, 0xAD, 0xBE, 0xEF], next: "UNKNOWN^VR")
+    }
+
+    /// The data set parser keeps the element as UN, reads the next one, and reports the VR: a diagnostic when
+    /// recovering, a refusal when strict. A field that cannot be a VR is still refused.
+    private func assertKeptAsUN(_ body: Data, tag: Int, payload: [UInt8], next: String,
+                                file: StaticString = #filePath, line: UInt = #line) throws {
+        let dataSet = try DicomDataSetParser.dataSet(from: body, transferSyntax: .explicitVRLittleEndian)
+        XCTAssertEqual(dataSet[tag]?.vr, .UN, file: file, line: line)
+        XCTAssertEqual(dataSet[tag]?.value, .bytes(Data(payload)), file: file, line: line)
+        XCTAssertEqual(dataSet.string(for: .patientName), next, file: file, line: line)
+        let recovered = try DicomDataSetParser.read(from: body, transferSyntax: .explicitVRLittleEndian, mode: .recover)
+        XCTAssertEqual(recovered.diagnostics.filter { $0.reason == .unknownVR }.map(\.tag), [tag], file: file, line: line)
+        XCTAssertEqual(recovered.dataSet.string(for: .patientName), next, file: file, line: line)
+        XCTAssertThrowsError(try DicomDataSetParser.read(from: body, transferSyntax: .explicitVRLittleEndian, mode: .strict),
+                             file: file, line: line) {
+            XCTAssertEqual(($0 as? DicomDataSetReadResult.Diagnostic)?.reason, .unknownVR, file: file, line: line)
+        }
+    }
+
+    func test_bytesThatCannotBeAVR_areStillRefusedByTheDataSetParser() {
+        var body = Data()
+        appendTag(&body, group: 0x0009, element: 0x0003)
+        body.append(contentsOf: [0x01, 0x80, 0x04, 0x00, 0xDE, 0xAD, 0xBE, 0xEF])
+        XCTAssertThrowsError(try DicomDataSetParser.dataSet(from: body, transferSyntax: .explicitVRLittleEndian))
     }
 
     func testLargePrivatePayloadLoadsLazilyWithoutBlockingMetadata() throws {

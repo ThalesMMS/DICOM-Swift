@@ -44,6 +44,9 @@ public enum DicomStorageSOPClassUIDs {
     public static let computedRadiographyImageStorage = "1.2.840.10008.5.1.4.1.1.1"
     public static let ctImageStorage = "1.2.840.10008.5.1.4.1.1.2"
     public static let enhancedCTImageStorage = "1.2.840.10008.5.1.4.1.1.2.1"
+    public static let ctImageStorageForProcessing = "1.2.840.10008.5.1.4.1.1.2.3"
+    public static let enhancedCTImageStorageForProcessing = "1.2.840.10008.5.1.4.1.1.2.4"
+    public static let legacyConvertedEnhancedCTImageStorageForProcessing = "1.2.840.10008.5.1.4.1.1.2.5"
     public static let mrImageStorage = "1.2.840.10008.5.1.4.1.1.4"
     public static let enhancedMRImageStorage = "1.2.840.10008.5.1.4.1.1.4.1"
     public static let ultrasoundImageStorage = "1.2.840.10008.5.1.4.1.1.6.1"
@@ -54,6 +57,9 @@ public enum DicomStorageSOPClassUIDs {
         computedRadiographyImageStorage,
         ctImageStorage,
         enhancedCTImageStorage,
+        ctImageStorageForProcessing,
+        enhancedCTImageStorageForProcessing,
+        legacyConvertedEnhancedCTImageStorageForProcessing,
         mrImageStorage,
         enhancedMRImageStorage,
         ultrasoundImageStorage,
@@ -167,6 +173,9 @@ public struct DicomStorageSCPConfiguration: Equatable, Sendable {
     public var maximumBytesPerAssociation: Int64
     public var maximumConnectionsPerPeer: Int
     public var dataSetParseLimits: DicomDataSetParseLimits
+    /// The most the data set of an N-service request (storage commitment N-ACTION and N-EVENT-REPORT) may hold;
+    /// a longer one ends the association (issue #3323).
+    public var maximumNormalizedDataSetBytes: Int64
 
     public init(aeTitle: String,
                 port: UInt16 = 11112,
@@ -186,7 +195,9 @@ public struct DicomStorageSCPConfiguration: Equatable, Sendable {
                 maximumObjectsPerAssociation: Int = 1_000,
                 maximumBytesPerAssociation: Int64 = 2 * 1_024 * 1_024 * 1_024,
                 maximumConnectionsPerPeer: Int = 2,
-                dataSetParseLimits: DicomDataSetParseLimits = .default) {
+                dataSetParseLimits: DicomDataSetParseLimits = .default,
+                maximumNormalizedDataSetBytes: Int64 = 16 * 1_024 * 1_024) {
+        self.maximumNormalizedDataSetBytes = max(1, maximumNormalizedDataSetBytes)
         self.aeTitle = aeTitle
         self.port = port
         self.supportedStorageSOPClassUIDs = supportedStorageSOPClassUIDs
@@ -729,7 +740,7 @@ public final class DicomStorageSCPService: Sendable {
         var receivedByteCount: Int64 = 0
 
         while true {
-            switch try reader.readNext(from: transport) {
+            switch try abortingOversizedMessage(transport, { try reader.readNext(from: transport) }) {
             case .releaseRequest:
                 try transport.writePDU(DicomPDUCodec.encode(.releaseResponse))
                 progress?(.released)
@@ -856,6 +867,18 @@ public final class DicomStorageSCPService: Sendable {
                              receivedByteCount: inout Int64,
                              progress: (@Sendable (DicomStorageSCPProgress) -> Void)?,
                              authorize: (@Sendable (DicomDataSet) throws -> Void)? = nil) throws -> DicomStoredInstance? {
+        // PS3.7 9.1.1: a C-STORE-RQ belongs to the presentation context it arrives on. Without this check a
+        // request sent on the Verification context, or on another storage class's, bypassed negotiation
+        // (issue #3322).
+        let commandContext = try acceptedContext(id: commandContextID, association: association)
+        guard command.affectedSOPClassUID == commandContext.abstractSyntaxUID else {
+            if command.commandDataSetType != DicomDIMSECommandDataSetType.noDataSet {
+                try discardStorePayload(reader: reader, transport: transport)
+            }
+            try refuseStoreOutsideItsContext(command: command, presentationContextID: commandContextID,
+                                             association: association, transport: transport, progress: progress)
+            return nil
+        }
         guard receivedObjectCount < configuration.maximumObjectsPerAssociation else {
             try discardStorePayload(reader: reader, transport: transport)
             try refuseStore(command: command, reason: .associationObjectLimit,
@@ -934,6 +957,13 @@ public final class DicomStorageSCPService: Sendable {
         guard !payload.isCommand else {
             throw DicomStorageSCPError.missingCommandDataSet(command.commandField)
         }
+        // The data set must come on the command's context: its transfer syntax and, for a disk-backed receive,
+        // the File Meta already written are that context's.
+        guard payload.presentationContextID == commandContextID else {
+            try refuseStoreOutsideItsContext(command: command, presentationContextID: commandContextID,
+                                             association: association, transport: transport, progress: progress)
+            return nil
+        }
         progress?(.metrics(resourceGovernor.snapshot()))
         do {
             // Disk-backed fragments already consumed their capacity; only the reserve remains to be checked.
@@ -946,12 +976,7 @@ public final class DicomStorageSCPService: Sendable {
         }
         receivedObjectCount += 1
         receivedByteCount += payloadBytes
-        let context = try acceptedContext(id: payload.presentationContextID, association: association)
-        let transferSyntax = context.transferSyntax ?? .explicitVRLittleEndian
-        // The File Meta was written for the command's context: the dataset must have come on it.
-        guard receivedFile == nil || payload.presentationContextID == commandContextID else {
-            throw DicomStorageSCPError.missingPresentationContext(payload.presentationContextID)
-        }
+        let transferSyntax = commandContext.transferSyntax ?? .explicitVRLittleEndian
         let dataSetData = try receivedFile?.finish() ?? payload.data
         let dataSet: DicomDataSet
         do {
@@ -960,7 +985,9 @@ public final class DicomStorageSCPService: Sendable {
                 transferSyntax: transferSyntax,
                 limits: configuration.dataSetParseLimits
             )
-        } catch let error as DicomDataSetParseError {
+        } catch {
+            // A data set over its structural budget, or one that does not parse (a value cut short by the last PDV):
+            // this store fails and the association goes on.
             resourceGovernor.recordFailure()
             try sendStoreResponse(
                 command: command,
@@ -1086,6 +1113,46 @@ public final class DicomStorageSCPService: Sendable {
         progress?(.metrics(resourceGovernor.snapshot()))
     }
 
+    /// The data set of an N-service request, bounded by `maximumNormalizedDataSetBytes`.
+    private func readNormalizedDataSet(reader: DicomDIMSEMessageReader,
+                                       transport: DicomAssociationTransport) throws -> DicomDIMSEMessage {
+        try abortingOversizedMessage(transport) {
+            try reader.readMessage(from: transport, maximumDataLength: configuration.maximumNormalizedDataSetBytes,
+                                   drainsOversizedData: false)
+        }
+    }
+
+    /// A command set or an N-service data set beyond its limit ends the association: the peer is told with
+    /// A-ABORT and the error goes to the caller, which closes the connection (issue #3323).
+    private func abortingOversizedMessage<Result>(_ transport: DicomAssociationTransport,
+                                                  _ read: () throws -> Result) throws -> Result {
+        do {
+            return try read()
+        } catch let error as DicomStorageSCPAdmissionError {
+            if case .messageTooLarge = error {
+                try? transport.writePDU(DicomPDUCodec.encode(.abort(DicomAbort(source: .serviceProvider,
+                                                                               reason: .reasonNotSpecified))))
+            }
+            throw error
+        }
+    }
+
+    /// Answers a C-STORE-RQ that does not belong to its presentation context with 0122H (SOP Class not supported).
+    private func refuseStoreOutsideItsContext(
+        command: DicomDIMSECommandSet,
+        presentationContextID: UInt8,
+        association: DicomAssociation,
+        transport: DicomAssociationTransport,
+        progress: (@Sendable (DicomStorageSCPProgress) -> Void)?
+    ) throws {
+        let comment = "SOP Class not negotiated on this presentation context"
+        resourceGovernor.recordFailure()
+        try sendStoreResponse(command: command, status: 0x0122, errorComment: comment,
+                              presentationContextID: presentationContextID,
+                              association: association, transport: transport)
+        progress?(.storeFailed(sopInstanceUID: command.affectedSOPInstanceUID, errorDescription: comment))
+    }
+
     private func handleCommitmentResult(command: DicomDIMSECommandSet, contextID: UInt8,
                                         association: DicomAssociation, transport: DicomAssociationTransport,
                                         reader: DicomDIMSEMessageReader) throws {
@@ -1093,7 +1160,7 @@ public final class DicomStorageSCPService: Sendable {
         guard command.commandDataSetType != DicomDIMSECommandDataSetType.noDataSet else {
             throw DicomStorageSCPError.missingCommandDataSet(command.commandField)
         }
-        let payload = try reader.readMessage(from: transport)
+        let payload = try readNormalizedDataSet(reader: reader, transport: transport)
         guard !payload.isCommand, payload.presentationContextID == contextID else {
             throw DicomNetworkError.malformedCommandSet("Invalid commitment report dataset framing.")
         }
@@ -1128,7 +1195,7 @@ public final class DicomStorageSCPService: Sendable {
                                          association: DicomAssociation,
                                          transport: DicomAssociationTransport,
                                          reader: DicomDIMSEMessageReader) throws -> DicomStorageCommitmentReport? {
-        let payload = try reader.readMessage(from: transport)
+        let payload = try readNormalizedDataSet(reader: reader, transport: transport)
         guard !payload.isCommand else {
             throw DicomStorageSCPError.missingCommandDataSet(command.commandField)
         }

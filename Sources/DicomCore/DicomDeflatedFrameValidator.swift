@@ -17,7 +17,9 @@ import Foundation
 /// Composes PS3.5 Table 8.2.2-1 metadata with the actual Deflated Image Frame Compression fragment
 /// (Section 8.2.16 / Annex A.4.9): one raw DEFLATE stream per frame whose inflated length is exactly the
 /// native frame length, followed by at most one NULL pad byte. The codec places no restriction on the
-/// pixel attributes, so the rules only check the Image Pixel module's own consistency.
+/// pixel attributes, so the rules only check the Image Pixel module's own consistency. The same attribute rules
+/// and frame length apply to Encapsulated Uncompressed Explicit VR Little Endian, whose fragment is the native
+/// frame itself (issue #3362).
 public enum DicomDeflatedFrameValidator {
     public static var rules: [DicomAttributeRule] {
         [0x00280010, 0x00280011].map {
@@ -40,7 +42,8 @@ public enum DicomDeflatedFrameValidator {
                                 maximumEncodedBytes: Int = 64 * 1024 * 1024,
                                 attributeLimits: DicomAttributeValidator.Limits = .init()) -> DicomValidationReport {
         let location: [DicomValidationReport.PathComponent] = [.tag(0x7FE00010)] + (frameIndex >= 0 ? [.frame(frameIndex)] : [])
-        guard transferSyntax == .deflatedImageFrameCompression else {
+        let uncompressed = transferSyntax == .encapsulatedUncompressedExplicitVRLittleEndian
+        guard transferSyntax == .deflatedImageFrameCompression || uncompressed else {
             return .init(diagnostics: [.init(code: .codestreamRuleUnavailable, severity: .limitation, layer: .codestream, path: location)])
         }
         var state = DicomCodestreamFrameState(dataSet: dataSet, frameIndex: frameIndex, attributeLimits: attributeLimits,
@@ -59,6 +62,11 @@ public enum DicomDeflatedFrameValidator {
             return state.report
         }
         guard frame.count <= maximumEncodedBytes else { state.stop(); return state.report }
+        if uncompressed {
+            // Issue #3362: the fragment is the native frame itself, padded to an even length (PS3.5 A.4.11).
+            if frame.count != expected + expected % 2 { state.record(.pixelMetadataContradiction, .pixelsAndGeometry) }
+            return state.report
+        }
         do {
             let actual = try DicomDeflatedFrameCodec.inspect(frame, expectedByteCount: expected)
             if actual.trailingByteCount > 1 { state.record(.invalidCodestream, .codestream) }

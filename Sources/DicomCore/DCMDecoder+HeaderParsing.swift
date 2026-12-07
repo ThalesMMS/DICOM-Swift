@@ -34,17 +34,12 @@ extension DCMDecoder {
         if endiannessChanged {
             reader = DCMBinaryReader(data: dicomData, littleEndian: littleEndian)
         }
+        if let code = parser.unknownExplicitVRCode {
+            logger.warning(String(format: "(%04X,%04X) has the unknown VR '%@'; read as UN with its declared length",
+                                  (tag >> 16) & 0xFFFF, tag & 0xFFFF, code))
+        }
 
         return (tag, endiannessChanged, wasInSequence)
-    }
-
-    /// Adds a string metadata entry for a DICOM tag into the decoder's metadata dictionary.
-    /// - Parameters:
-    ///   - tag: The DICOM tag encoded as `group << 16 | element`.
-    ///   - stringValue: The string value to associate with the tag, or `nil` if no value is present.
-    private func addInfo(tag: Int, stringValue: String?) {
-        guard let parser = tagParser else { return }
-        parser.addInfo(tag: tag, stringValue: stringValue, location: &location, infoDict: &dicomInfoDict)
     }
 
     /// Adds an integer metadata entry for the specified DICOM tag into the decoder's metadata dictionary.
@@ -189,8 +184,10 @@ extension DCMDecoder {
                parsedTag.wasInSequence,
                parser.isInSequence == true,
                !isSequenceTag(tag, parser: parser) {
-                // Sequence content is handled inside headerInfo
-                addInfo(tag: tag, stringValue: nil)
+                // Content of a sequence the walk entered flat is read past, not kept: a top-level lookup must not
+                // return a value from inside a sequence (issue #3362). `headerInfo` advances over the value and
+                // follows the delimiters.
+                _ = parser.headerInfo(for: tag, value: nil, location: &location)
                 rebuildParserIfNeeded(afterEndiannessChange: parsedTag.endiannessChanged)
                 continue
             }
@@ -285,7 +282,7 @@ extension DCMDecoder {
                             vr: metadataVR,
                             elementLength: metadataLength
                         )
-                        tagMetadataCache[tag] = metadata
+                        if !parsedTag.wasInSequence { tagMetadataCache[tag] = metadata }
                         location = bounds.endOffset
                         parser.finishSequenceValue()
                         rebuildParserIfNeeded(afterEndiannessChange: parsedTag.endiannessChanged)
@@ -308,7 +305,9 @@ extension DCMDecoder {
                     vr: metadataVR,
                     elementLength: metadataLength
                 )
-                tagMetadataCache[tag] = metadata
+                // A sequence nested in one the walk entered flat is skipped whole, and is not a top-level element
+                // (issue #3362).
+                if !parsedTag.wasInSequence { tagMetadataCache[tag] = metadata }
                 // Advance location to skip the element value
                 location += metadataLength
                 rebuildParserIfNeeded(afterEndiannessChange: parsedTag.endiannessChanged)
@@ -356,6 +355,17 @@ extension DCMDecoder {
         // Note: modality and planarConfiguration are stored in context but not
         // copied to decoder properties - they were temporary values in the original
         // implementation, only used for passing to addInfo() metadata callbacks
+
+        pixelDataCorrections = []
+        loadFailureReason = nil
+        if let declared = intValue(for: DicomTag.highBit.rawValue),
+           let stored = intValue(for: DicomTag.bitsStored.rawValue),
+           DicomHighBit.isCorrected(declared: declared, bitsStored: stored) {
+            // Issue #3342: the stored value stays readable through `info(for: .highBit)`.
+            pixelDataCorrections.append(.highBit(declared: declared, used: stored - 1))
+            logger.warning("Corrected data: High Bit (0028,0102) is 0 with Bits Stored \(stored); read as \(stored - 1), as GDCM does")
+        }
+        guard normalizeNativeTwelveBitAllocationUnsafe() else { return false }
 
         // Validate image dimensions and expected pixel buffer size
         if width <= 0 || height <= 0 {
@@ -445,4 +455,58 @@ extension DCMDecoder {
     }
 
 
+
+    /// Issue #3342: Bits Allocated 12 is no word size of native Pixel Data. Two layouts exist under it, told
+    /// apart by the value's length, and both are read as 16-bit words from here on, as GDCM reads them since
+    /// v3.2.3: 16-bit words already (the attribute is wrong), and packed 12-bit samples, which are unpacked into a
+    /// copy of the data. Any other length is refused with its own reason.
+    /// - Returns: false when the file is refused.
+    private func normalizeNativeTwelveBitAllocationUnsafe() -> Bool {
+        guard bitDepth == 12, !compressedImage, offset >= 4, offset <= dicomData.count else { return true }
+        let frames = max(1, nImages)
+        let (pixels, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+        let (perFrame, sampleOverflow) = pixels.multipliedReportingOverflow(by: max(1, samplesPerPixel))
+        let (samples, frameOverflow) = perFrame.multipliedReportingOverflow(by: frames)
+        guard width > 0, height > 0, !pixelOverflow, !sampleOverflow, !frameOverflow, samples <= Int.max / 12 else {
+            return true // Left to the dimension checks that follow.
+        }
+        let declared = Int(dicomData.dicomInteger(at: offset - 4, as: UInt32.self, littleEndian: littleEndian))
+        let available = min(declared, dicomData.count - offset)
+        let wordBytes = samples * 2
+        let packedBytes = (samples * 12 + 7) / 8
+        if available >= wordBytes {
+            bitDepth = 16
+            pixelDataCorrections.append(.bitsAllocatedTwelveHoldsWords)
+            logger.warning("Corrected data: Bits Allocated (0028,0100) is 12 over 16-bit words; read as 16, as GDCM does")
+            return true
+        }
+        if littleEndian, available == packedBytes || available == packedBytes + packedBytes % 2 {
+            var unpacked = Data(capacity: offset + wordBytes)
+            unpacked.append(dicomData.prefix(offset))
+            dicomData.withUnsafeBytes { (source: UnsafeRawBufferPointer) in
+                for sample in 0..<samples {
+                    // Two samples share three bytes: the first takes the low nibble of the middle byte.
+                    let byte = offset + sample / 2 * 3
+                    let middle = UInt16(source[byte + 1])
+                    let value = sample.isMultiple(of: 2)
+                        ? UInt16(source[byte]) | (middle & 0x0F) << 8
+                        : middle >> 4 | UInt16(source[byte + 2]) << 4
+                    unpacked.append(UInt8(value & 0xFF))
+                    unpacked.append(UInt8(value >> 8))
+                }
+            }
+            dicomData = unpacked
+            let unpackedReader = DCMBinaryReader(data: dicomData, littleEndian: littleEndian)
+            reader = unpackedReader
+            tagParser = DCMTagParser(data: dicomData, dict: dict, binaryReader: unpackedReader)
+            bitDepth = 16
+            pixelDataCorrections.append(.bitsAllocatedTwelvePacked)
+            logger.warning("Corrected data: packed 12-bit Pixel Data under Bits Allocated 12 unpacked into 16-bit words, as GDCM does")
+            return true
+        }
+        loadFailureReason = "Native Pixel Data under Bits Allocated 12 has \(available) bytes: neither packed 12-bit "
+            + "samples (\(packedBytes) bytes) nor 16-bit words (\(wordBytes) bytes)"
+        logger.warning(loadFailureReason ?? "")
+        return false
+    }
 }

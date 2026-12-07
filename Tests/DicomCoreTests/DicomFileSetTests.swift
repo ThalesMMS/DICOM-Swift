@@ -156,6 +156,26 @@ final class DicomFileSetTests: XCTestCase {
         }
     }
 
+    func test_waveformPresentationStates_areWrittenAndListedAsWFPresentationRecords() async throws {
+        for (index, suffix) in ["9.100.1", "9.100.2"].enumerated() {
+            let uid = "1.2.840.10008.5.1.4.1.1." + suffix
+            XCTAssertEqual(DicomFileSet.recordProfile(forSOPClassUID: uid)?.recordType, "WF PRESENTATION")
+            let source = directory.appendingPathComponent("wfps\(index).dcm")
+            try DicomDataSetWriter.part10Data(from: recordSource(sopClass: uid)).write(to: source)
+            let built = try await DicomFileSet.build(files: [source], destination: directory.appendingPathComponent("WFPS\(index)"),
+                                                    fileSetID: "WFPS")
+            XCTAssertEqual(built.recordTypes, ["WF PRESENTATION": 1])
+            let read = try DicomDirectoryReader.readWithDiagnostics(from: built.directoryFileURL)
+            XCTAssertTrue(read.isStructurallyConsistent, "\(read.diagnostics)")
+            let leaves = read.directory.patients.flatMap { $0.studies.flatMap { $0.series.flatMap(\.images) } }
+            XCTAssertEqual(leaves.map(\.recordType), ["WF PRESENTATION"])
+            XCTAssertEqual(leaves.first?.referencedSOPClassUID, uid)
+            XCTAssertEqual(leaves.first?.referencedFileID, ["WFPS", "W0000001"])
+            let report = try DicomFileSet.validate(directoryFileURL: built.directoryFileURL)
+            XCTAssertTrue(report.isConsistent, "\(report.issues)")
+        }
+    }
+
     func test_recordKeys_enforceTypeOneConditionalAndTypeTwoPresence() async throws {
         let cases = [("9.1.1", 0x00080023, 0x00080023), ("481.3", 0x30060008, 0x30060008),
                      ("88.22", 0x0040A030, 0x0040A073), ("11.1", 0x00081115, 0x00081115),

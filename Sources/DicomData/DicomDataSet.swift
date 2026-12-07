@@ -297,14 +297,20 @@ public struct DicomDataElement: Equatable, Sendable {
     /// Set only by the reader, for a text value it could decode but not
     /// re-encode under the declared character set.
     public let verbatimText: DicomVerbatimText?
+    /// Set only by the reader, for an OB or OW value outside Pixel Data that was encoded with undefined length
+    /// as a run of fragment items (a private element such as Bioclinica's (7FE1,1060)). `value` holds the item
+    /// stream with its Sequence Delimitation Item, opaque, as encapsulated Pixel Data is held, and the writer
+    /// emits it with undefined length again (issue #3343).
+    public let hasUndefinedLengthFragments: Bool
 
     public init(tag: Int, vr: DicomVR, value: DicomDataValue, name: String? = nil,
-                verbatimText: DicomVerbatimText? = nil) {
+                verbatimText: DicomVerbatimText? = nil, hasUndefinedLengthFragments: Bool = false) {
         self.tag = tag
         self.vr = vr
         self.name = name
         self.value = value
         self.verbatimText = verbatimText
+        self.hasUndefinedLengthFragments = hasUndefinedLengthFragments
     }
 
     public var group: Int {

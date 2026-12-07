@@ -1,11 +1,13 @@
 //
 //  DicomSegmentAlgorithmIdentification.swift
-//  DicomCore
+//  DicomSEG
 //
 //  Segmentation Algorithm Identification Sequence (0062,0007), Algorithm Identification Macro.
 //
 //  Thales Matheus Mendonça Santos — September 2026
 //
+
+import DicomObjects
 
 /// Segmentation Algorithm Identification Sequence (0062,0007), Algorithm Identification Macro.
 public struct DicomSegmentAlgorithmIdentification: Equatable, Hashable, Sendable {

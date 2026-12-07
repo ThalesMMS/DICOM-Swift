@@ -454,7 +454,7 @@ struct SliceMeta {
     let url: URL
     let position: SIMD3<Double>?
     let instanceNumber: Int?
-    let projection: Double?
+    var projection: Double?
     let windowCenter: Double?
     let windowWidth: Double?
     let studyInstanceUID: String?
@@ -852,6 +852,11 @@ public final class DicomSeriesLoader: DicomSeriesLoaderProtocol, Sendable {
                 hasWaveformSequence {
                 continue
             }
+            // Any other object without Rows, Columns or Pixel Data (RT Structure Set, RT Plan, a DICOMDIR) is not
+            // a slice either: it must not decide the outcome for the series (issue #3324).
+            if let concreteDecoder = decoder as? DCMDecoder, !concreteDecoder.declaresImagePixels {
+                continue
+            }
 
             let pixelFormat = pixelFormat(from: decoder)
             try validatePixelFormat(pixelFormat, decoder: decoder)
@@ -909,8 +914,8 @@ public final class DicomSeriesLoader: DicomSeriesLoaderProtocol, Sendable {
                 if let candidateRaw = decoder.imageOrientation {
                     let candidate = try validatedOrientation(from: candidateRaw)
                     if let baseline = orientation {
-                        if !isApproximatelyEqual(baseline.row, candidate.row) ||
-                            !isApproximatelyEqual(baseline.column, candidate.column) {
+                        if !hasSameDirection(baseline.row, candidate.row) ||
+                            !hasSameDirection(baseline.column, candidate.column) {
                             throw DicomSeriesLoaderError.inconsistentOrientation
                         }
                     } else {
@@ -927,13 +932,6 @@ public final class DicomSeriesLoader: DicomSeriesLoaderProtocol, Sendable {
             }
 
             everySliceDeclaresOrientation = everySliceDeclaresOrientation && decoder.imageOrientation != nil
-            let normal = orientation.flatMap { simd_normalize(simd_cross($0.row, $0.column)) }
-            let projection: Double?
-            if let ipp = decoder.imagePosition, let normal {
-                projection = simd_dot(ipp, normal)
-            } else {
-                projection = nil
-            }
             let instance = decoder.intValue(for: .instanceNumber)
 
             let window = windowCenterWidth(from: decoder)
@@ -941,7 +939,7 @@ public final class DicomSeriesLoader: DicomSeriesLoaderProtocol, Sendable {
             slices.append(SliceMeta(url: url,
                                     position: decoder.imagePosition,
                                     instanceNumber: instance,
-                                    projection: projection,
+                                    projection: nil,
                                     windowCenter: window?.center,
                                     windowWidth: window?.width,
                                     studyInstanceUID: nonEmpty(decoder.info(for: .studyInstanceUID)) ?? studyInstanceUID,
@@ -964,13 +962,22 @@ public final class DicomSeriesLoader: DicomSeriesLoaderProtocol, Sendable {
         // Sort slices by projection on the normal; fallback to Instance Number then filename.
         //
         // Ordering rule (documented):
-        // 1) Prefer ImagePositionPatient projected onto the slice normal derived from IOP.
-        // 2) If IPP projection is unavailable for either slice, fall back to InstanceNumber.
+        // 1) The normal comes from the series orientation, known only once every file has been read: a slice read
+        //    before the first file that carries Image Orientation is projected like the others (issue #3324).
+        // 2) Image Position (Patient) projected on that normal orders the slices when every slice has a position.
+        //    With a position missing, a comparison by projection for some pairs and by Instance Number for others
+        //    is not an order: all slices then fall back to Instance Number.
         // 3) If still tied, fall back to filename.
         //
         // Additionally, detect duplicate positions (same projection within epsilon), which are
         // ambiguous for volume assembly and usually indicate a malformed/duplicated series.
-        let normal = orientation.flatMap { simd_normalize(simd_cross($0.row, $0.column)) } ?? SIMD3<Double>(0, 0, 1)
+        let declaredNormal = orientation.flatMap { simd_normalize(simd_cross($0.row, $0.column)) }
+        if let declaredNormal, slices.allSatisfy({ $0.position != nil }) {
+            for index in slices.indices {
+                slices[index].projection = slices[index].position.map { simd_dot($0, declaredNormal) }
+            }
+        }
+        let normal = declaredNormal ?? SIMD3<Double>(0, 0, 1)
         slices.sort { lhs, rhs in
             if let lp = lhs.projection, let rp = rhs.projection, lp != rp {
                 return lp < rp
@@ -985,7 +992,10 @@ public final class DicomSeriesLoader: DicomSeriesLoaderProtocol, Sendable {
         // Use a small epsilon in mm to allow for floating point decode noise while still
         // catching truly duplicated slice locations.
         let duplicateProjectionEpsilon = 1e-3
-        let projectedPositions = slices.compactMap(\.projection)
+        // Positions are compared even when a missing one left the order to Instance Number.
+        let projectedPositions = declaredNormal.map { normal in
+            slices.compactMap { $0.position.map { simd_dot($0, normal) } }
+        } ?? []
         if projectedPositions.count >= 2 {
             for i in 1..<projectedPositions.count {
                 if abs(projectedPositions[i - 1] - projectedPositions[i]) <= duplicateProjectionEpsilon {
@@ -1371,7 +1381,7 @@ private func nonEmpty(_ value: String) -> String? {
 
 private func pixelFormat(from decoder: any DicomDecoderProtocol) -> DicomSeriesLoaderPixelFormat {
     let bitsStored = decoder.intValue(for: .bitsStored) ?? decoder.bitDepth
-    let highBit = decoder.intValue(for: .highBit) ?? max(0, bitsStored - 1)
+    let highBit = DicomHighBit.effective(declared: decoder.intValue(for: .highBit), bitsStored: bitsStored)
     let transferSyntaxUID = decoder.info(for: .transferSyntaxUID)
     let transferSyntaxIsCompressed = DicomTransferSyntax(uid: transferSyntaxUID)?.isCompressed ?? false
 

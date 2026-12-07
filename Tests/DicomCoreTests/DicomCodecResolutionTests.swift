@@ -50,7 +50,8 @@ final class DicomCodecResolutionTests: XCTestCase {
             switch syntax {
             case .implicitVRLittleEndian, .explicitVRLittleEndian, .deflatedExplicitVRLittleEndian,
                  .explicitVRBigEndian, .jpegLSLossless, .jpeg2000Lossless, .jpeg2000, .jpegXLLossless, .jpegXL,
-                 .jpegLossless, .jpegLosslessFirstOrder, .rleLossless, .deflatedImageFrameCompression:
+                 .jpegLossless, .jpegLosslessFirstOrder, .rleLossless, .deflatedImageFrameCompression,
+                 .encapsulatedUncompressedExplicitVRLittleEndian:
                 expected = (true, true)
             case .jpegBaseline, .jpegExtended, .jpegLSNearLossless, .jpegXLJPEGRecompression:
                 // Lossy destinations need an explicit intent; the reversible probe below asks for none.

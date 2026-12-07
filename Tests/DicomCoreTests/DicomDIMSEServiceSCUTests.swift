@@ -4062,6 +4062,82 @@ extension DicomDIMSEServiceSCUTests {
         XCTAssertEqual(peer.responseIDs, [2, 1])
     }
 
+    func test_multiplexedFind_responseWithoutStatus_throwsMalformedCommandSet() throws {
+        let peer = DIMSEWindowTransport()
+        peer.response = { request in
+            DicomDIMSECommandSet(commandField: DicomDIMSECommandField.cFindRSP,
+                                 messageIDBeingRespondedTo: request.messageID)
+        }
+        let service = DicomDIMSEServiceSCU(configuration: .init(host: "fake", port: 1,
+            calledAETitle: "SCP", callingAETitle: "SCU", asynchronousOperationsWindow: .init(maximumInvoked: 4)))
+        XCTAssertThrowsError(try service.find(identifiers: [DicomDataSet(elements: [])], using: peer)) { error in
+            guard case .malformedCommandSet = error as? DicomNetworkError else {
+                return XCTFail("Expected malformedCommandSet, got \(error)")
+            }
+        }
+    }
+
+    func test_multiplexedFind_requestShapedCommandWithPendingMessageID_throwsInsteadOfTrapping() throws {
+        let peer = DIMSEWindowTransport()
+        peer.response = { request in
+            DicomDIMSECommandSet(commandField: DicomDIMSECommandField.cFindRQ,
+                                 messageIDBeingRespondedTo: request.messageID)
+        }
+        let service = DicomDIMSEServiceSCU(configuration: .init(host: "fake", port: 1,
+            calledAETitle: "SCP", callingAETitle: "SCU", asynchronousOperationsWindow: .init(maximumInvoked: 4)))
+        XCTAssertThrowsError(try service.find(identifiers: [DicomDataSet(elements: [])], using: peer)) { error in
+            XCTAssertEqual(error as? DicomNetworkError,
+                           .unexpectedDIMSECommand(expected: DicomDIMSECommandField.cFindRSP,
+                                                   actual: DicomDIMSECommandField.cFindRQ))
+        }
+    }
+
+    func test_statusClassifier_separatesWarningFromFailure() {
+        XCTAssertEqual(DicomDIMSEStatusClass(status: 0x0000), .success)
+        for status: UInt16 in [0x0001, 0x0107, 0x0116, 0xB000, 0xB006, 0xB007, 0xB604] {
+            XCTAssertEqual(DicomDIMSEStatusClass(status: status), .warning, String(status, radix: 16))
+        }
+        XCTAssertEqual(DicomDIMSEStatusClass(status: 0xFF00), .pending)
+        XCTAssertEqual(DicomDIMSEStatusClass(status: 0xFF01), .pending)
+        XCTAssertEqual(DicomDIMSEStatusClass(status: 0xFE00), .cancel)
+        for status: UInt16 in [0x0110, 0x0122, 0xA700, 0xA900, 0xC000] {
+            XCTAssertEqual(DicomDIMSEStatusClass(status: status), .failure, String(status, radix: 16))
+        }
+    }
+
+    private func warningPeer(status: UInt16) -> DIMSEWindowTransport {
+        let peer = DIMSEWindowTransport()
+        peer.response = {
+            DicomDIMSECommandSet(commandField: $0.commandField | 0x8000, messageIDBeingRespondedTo: $0.messageID, status: status)
+        }
+        return peer
+    }
+
+    func test_store_warningStatus_returnsTheResultInsteadOfThrowing() throws {
+        let service = DicomDIMSEServiceSCU(configuration: .init(host: "fake", port: 1, calledAETitle: "SCP", callingAETitle: "SCU"))
+        let request = try DicomStoreRequest(sopClassUID: DicomDataSetWriter.defaultSecondaryCaptureImageStorageSOPClassUID,
+            sopInstanceUID: "2.25.3346", transferSyntax: .explicitVRLittleEndian, dataSetData: Data(repeating: 1, count: 64))
+        for status: UInt16 in [0xB000, 0xB006, 0xB007] {
+            XCTAssertEqual(try service.store(request: request, using: warningPeer(status: status)).status, status)
+        }
+        XCTAssertThrowsError(try service.store(request: request, using: warningPeer(status: 0xA700))) {
+            XCTAssertEqual($0 as? DicomNetworkError, .dimseStatusFailure(0xA700))
+        }
+    }
+
+    func test_mppsCreateAndUpdate_attributeWarningStatuses_returnTheResult() throws {
+        let service = DicomDIMSEServiceSCU(configuration: .init(host: "fake", port: 1, calledAETitle: "SCP", callingAETitle: "SCU"))
+        for status: UInt16 in [0x0116, 0x0107, 0x0001] {
+            XCTAssertEqual(try service.createMPPS(.init(sopInstanceUID: "2.25.3346"), using: warningPeer(status: status)).status,
+                           status)
+            XCTAssertEqual(try service.updateMPPS(.init(sopInstanceUID: "2.25.3346", status: .completed),
+                                                  using: warningPeer(status: status)).status, status)
+        }
+        XCTAssertThrowsError(try service.createMPPS(.init(sopInstanceUID: "2.25.3346"), using: warningPeer(status: 0x0110))) {
+            XCTAssertEqual($0 as? DicomNetworkError, .dimseStatusFailure(0x0110))
+        }
+    }
+
     func test_commandAndDataset_fragmentWithinPeerMaximum() throws {
         let peer = DIMSEWindowTransport()
         let service = DicomDIMSEServiceSCU(configuration: .init(host: "fake", port: 1,
@@ -4084,6 +4160,8 @@ extension DicomDIMSEServiceSCUTests {
 /// Defers responses until read, then deliberately returns them in reverse order.
 private final class DIMSEWindowTransport: DicomAssociationTransport {
     var failResponse = false
+    /// Replaces the scripted success response to a request.
+    var response: ((DicomDIMSECommandSet) -> DicomDIMSECommandSet)?
     var maximumOutstanding = 0
     var completedMessageIDs: [UInt16] = []
     var responseIDs: [UInt16] = []
@@ -4147,8 +4225,9 @@ private final class DIMSEWindowTransport: DicomAssociationTransport {
             throw DicomNetworkError.networkUnavailable("No scripted response")
         }
         responseIDs.append(request.messageID!)
-        let response = DicomDIMSECommandSet(commandField: request.commandField | 0x8000,
-                                            messageIDBeingRespondedTo: request.messageID, status: 0)
+        let response = self.response?(request)
+            ?? DicomDIMSECommandSet(commandField: request.commandField | 0x8000,
+                                    messageIDBeingRespondedTo: request.messageID, status: 0)
         return try DicomPDUCodec.encode(.pData([.init(presentationContextID: context, isCommand: true,
                                                     isLastFragment: true, data: response.encoded())]))
     }

@@ -176,6 +176,8 @@
 	<string>UIReferenced Related General SOP Class UID in File</string>
 	<key>00041600</key>
 	<string>ULNumber of References</string>
+	<key>00060001</key>
+	<string>SQCurrent Frame Functional Groups Sequence</string>
 	<key>00080001</key>
 	<string>ULLength to End</string>
 	<key>00080005</key>
@@ -208,6 +210,8 @@
 	<string>UIOriginal Specialized SOP Class UID</string>
 	<key>0008001C</key>
 	<string>CSSynthetic Data</string>
+	<key>0008001D</key>
+	<string>SQSensitive Content Code Sequence</string>
 	<key>00080020</key>
 	<string>DAStudy Date</string>
 	<key>00080021</key>
@@ -544,6 +548,8 @@
 	<string>SQReferenced Real World Value Mapping Instance Sequence</string>
 	<key>0008114C</key>
 	<string>SQReferenced Segmentation Sequence</string>
+	<key>0008114D</key>
+	<string>SQReferenced Surface Segmentation Sequence</string>
 	<key>00081150</key>
 	<string>UIReferenced SOP Class UID</string>
 	<key>00081155</key>
@@ -584,6 +590,14 @@
 	<string>SQStudies Containing Other Referenced Instances Sequence</string>
 	<key>00081250</key>
 	<string>SQRelated Series Sequence</string>
+	<key>00081301</key>
+	<string>SQPrincipal Diagnosis Code Sequence</string>
+	<key>00081302</key>
+	<string>SQPrimary Diagnosis Code Sequence</string>
+	<key>00081303</key>
+	<string>SQSecondary Diagnoses Code Sequence</string>
+	<key>00081304</key>
+	<string>SQHistological Diagnoses Code Sequence</string>
 	<key>00082110</key>
 	<string>CSLossy Image Compression (Retired)</string>
 	<key>00082111</key>
@@ -710,6 +724,18 @@
 	<string>CSSkip Frame Range Flag</string>
 	<key>00100010</key>
 	<string>PNPatient's Name</string>
+	<key>00100011</key>
+	<string>SQPerson Names to Use Sequence</string>
+	<key>00100012</key>
+	<string>LTName to Use</string>
+	<key>00100013</key>
+	<string>UTName to Use Comment</string>
+	<key>00100014</key>
+	<string>SQThird Person Pronouns Sequence</string>
+	<key>00100015</key>
+	<string>SQPronoun Code Sequence</string>
+	<key>00100016</key>
+	<string>UTPronoun Comment</string>
 	<key>00100020</key>
 	<string>LOPatient ID</string>
 	<key>00100021</key>
@@ -736,6 +762,20 @@
 	<string>CSPatient's Alternative Calendar</string>
 	<key>00100040</key>
 	<string>CSPatient's Sex</string>
+	<key>00100041</key>
+	<string>SQGender Identity Sequence</string>
+	<key>00100042</key>
+	<string>UTSex Parameters for Clinical Use Category Comment</string>
+	<key>00100043</key>
+	<string>SQSex Parameters for Clinical Use Category Sequence</string>
+	<key>00100044</key>
+	<string>SQGender Identity Code Sequence</string>
+	<key>00100045</key>
+	<string>UTGender Identity Comment</string>
+	<key>00100046</key>
+	<string>SQSex Parameters for Clinical Use Category Code Sequence</string>
+	<key>00100047</key>
+	<string>URSex Parameters for Clinical Use Category Reference</string>
 	<key>00100050</key>
 	<string>SQPatient's Insurance Plan Code Sequence</string>
 	<key>00100101</key>
@@ -822,6 +862,8 @@
 	<string>SHEthnic Group</string>
 	<key>00102161</key>
 	<string>SQEthnic Group Code Sequence</string>
+	<key>00102162</key>
+	<string>UCEthnic Groups</string>
 	<key>00102180</key>
 	<string>SHOccupation</string>
 	<key>001021A0</key>
@@ -1262,6 +1304,30 @@
 	<string>LOImage Quality Indicator Material</string>
 	<key>001440A2</key>
 	<string>LOImage Quality Indicator Size</string>
+	<key>00144101</key>
+	<string>SQWave Dimensions Definition Sequence</string>
+	<key>00144102</key>
+	<string>USWave Dimension Number</string>
+	<key>00144103</key>
+	<string>LOWave Dimension Description</string>
+	<key>00144104</key>
+	<string>USWave Dimension Unit</string>
+	<key>00144105</key>
+	<string>CSWave Dimension Value Type</string>
+	<key>00144106</key>
+	<string>SQWave Dimension Values Sequence</string>
+	<key>00144107</key>
+	<string>USReferenced Wave Dimension</string>
+	<key>00144108</key>
+	<string>SLInteger Numeric Value</string>
+	<key>00144109</key>
+	<string>OBByte Numeric Value</string>
+	<key>0014410A</key>
+	<string>OWShort Numeric Value</string>
+	<key>0014410B</key>
+	<string>OFSingle Precision Floating Point Numeric Value</string>
+	<key>0014410C</key>
+	<string>ODDouble Precision Floating Point Numeric Value</string>
 	<key>00145002</key>
 	<string>ISLINAC Energy</string>
 	<key>00145004</key>
@@ -1489,7 +1555,7 @@
 	<key>00146050</key>
 	<string>CSMoving Window Padding Scheme</string>
 	<key>00146051</key>
-	<string>DSMoving Window Padding Sength</string>
+	<string>DSMoving Window Padding Length</string>
 	<key>00146052</key>
 	<string>SQSpatial Filtering Parameters Sequence</string>
 	<key>00146053</key>
@@ -3038,6 +3104,12 @@
 	<string>DSPhoton Energy</string>
 	<key>00189384</key>
 	<string>DSX-Ray Mass Attenuation Coefficient</string>
+	<key>00189390</key>
+	<string>SQMetal Artifact Reduction Sequence</string>
+	<key>00189391</key>
+	<string>CSMetal Artifact Reduction Applied</string>
+	<key>00189392</key>
+	<string>SQMetal Artifact Reduction Algorithm Identification Sequence</string>
 	<key>00189401</key>
 	<string>SQProjection Pixel Calibration Sequence</string>
 	<key>00189402</key>

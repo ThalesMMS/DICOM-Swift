@@ -78,7 +78,10 @@ struct ConvertCommand: ParsableCommand {
                 guard decoded.bulkData.isEmpty else {
                     throw ConvertError.unresolvedBulkData(decoded.bulkData.map { String(format: "%08X", $0.tag) })
                 }
-                bytes = try DicomDataSetWriter.part10Data(from: decoded.dataSet, options: .init(transferSyntax: .explicitVRLittleEndian))
+                // The data set carries raw binary values in the order of its source syntax; the output is little
+                // endian (issue #3362).
+                bytes = try DicomDataSetWriter.part10Data(from: decoded.dataSet.littleEndianBinaryValues(from: decoded.transferSyntax),
+                                                          options: .init(transferSyntax: .explicitVRLittleEndian))
             }
         } catch let error as DicomDataSetRepresentation.Error {
             throw ConvertError.unrepresentable(error)

@@ -2,7 +2,9 @@
 //  DicomTranscoder+DeflatedFrames.swift
 //  DicomCore
 //
-//  Deflated Image Frame Compression (`1.2.840.10008.1.2.8.1`) routes. A native little-endian source
+//  Deflated Image Frame Compression (`1.2.840.10008.1.2.8.1`) routes, shared with Encapsulated
+//  Uncompressed Explicit VR Little Endian (`1.2.840.10008.1.2.1.98`), whose fragments are the same
+//  native frame bytes without the deflate step. A native little-endian source
 //  deflates its own frame bytes (any Bits Allocated, Planar Configuration kept); a compressed
 //  source is decoded to stored bytes first. Decoding inflates every fragment to exactly the native
 //  frame length and writes native Pixel Data.
@@ -20,22 +22,23 @@ extension DicomTranscoder {
     func prepareDeflatedFramesDescriptor(
         decoder: DCMDecoder,
         source: DicomTransferSyntax,
+        destination: DicomTransferSyntax = .deflatedImageFrameCompression,
         intent: DicomEncodingIntent
     ) throws -> DicomCompressedFrameDescriptor {
         guard !intent.isLossy else {
             throw TranscodeError.routeUnsupported(
-                sourceUID: source.rawValue, destinationUID: DicomTransferSyntax.deflatedImageFrameCompression.rawValue,
-                diagnostics: ["Deflated Image Frame Compression is reversible; a lossy or NEAR intent has no meaning for it."]
+                sourceUID: source.rawValue, destinationUID: destination.rawValue,
+                diagnostics: ["\(destination.registryEntry.name) is reversible; a lossy or NEAR intent has no meaning for it."]
             )
         }
-        let descriptor = Self.compressedFrameDescriptor(decoder: decoder, syntax: .deflatedImageFrameCompression)
+        let descriptor = Self.compressedFrameDescriptor(decoder: decoder, syntax: destination)
         guard DicomDeflatedFrameCodec.frameByteCount(
             rows: descriptor.rows, columns: descriptor.columns,
             samplesPerPixel: descriptor.samplesPerPixel, bitsAllocated: descriptor.bitsAllocated,
             photometricInterpretation: descriptor.photometricInterpretation
         ) != nil else {
             throw TranscodeError.unsupportedPixelShape(
-                reason: "Deflated Image Frame Compression needs a valid native frame shape; the source has \(descriptor.rows)×\(descriptor.columns) "
+                reason: "\(destination.registryEntry.name) needs a valid native frame shape; the source has \(descriptor.rows)×\(descriptor.columns) "
                     + "pixels, \(descriptor.samplesPerPixel) sample(s) per pixel and \(descriptor.bitsAllocated) bits allocated."
             )
         }
@@ -44,7 +47,7 @@ extension DicomTranscoder {
             guard [8, 16].contains(descriptor.bitsAllocated), [1, 3].contains(descriptor.samplesPerPixel),
                   descriptor.samplesPerPixel == 1 || descriptor.bitsAllocated == 8 else {
                 throw TranscodeError.unsupportedPixelShape(
-                    reason: "Deflated Image Frame Compression from a decoded source covers 8/16-bit single-sample and 8-bit three-sample frames; "
+                    reason: "\(destination.registryEntry.name) from a decoded source covers 8/16-bit single-sample and 8-bit three-sample frames; "
                         + "the source has \(descriptor.bitsAllocated) bits allocated and \(descriptor.samplesPerPixel) samples per pixel."
                 )
             }
@@ -101,36 +104,40 @@ extension DicomTranscoder {
         return count
     }
 
-    static func deflatedFrameReader(decoder: DCMDecoder) throws -> DicomEncapsulatedPixelFrameReader {
+    static func deflatedFrameReader(decoder: DCMDecoder,
+                                    syntax: DicomTransferSyntax = .deflatedImageFrameCompression) throws -> DicomEncapsulatedPixelFrameReader {
         do {
             return try decoder.makeEncapsulatedPixelFrameReader()
         } catch {
-            throw TranscodeError.decodeFailed(sourceUID: DicomTransferSyntax.deflatedImageFrameCompression.rawValue,
+            throw TranscodeError.decodeFailed(sourceUID: syntax.rawValue,
                                               reason: (error as? LocalizedError)?.errorDescription ?? "\(error)")
         }
     }
 
-    static func inflateNativeFrame(_ reader: DicomEncapsulatedPixelFrameReader, frameIndex: Int, expectedByteCount: Int) throws -> Data {
+    static func inflateNativeFrame(_ reader: DicomEncapsulatedPixelFrameReader, frameIndex: Int, expectedByteCount: Int,
+                                   syntax: DicomTransferSyntax = .deflatedImageFrameCompression) throws -> Data {
         do {
             guard reader.descriptor.frameFragmentIndexes.indices.contains(frameIndex),
                   reader.descriptor.frameFragmentIndexes[frameIndex].count == 1 else {
-                throw TranscodeError.unsupportedPixelShape(reason: "each deflated frame requires exactly one fragment")
+                throw TranscodeError.unsupportedPixelShape(reason: "each frame requires exactly one fragment")
             }
-            return try DicomDeflatedFrameCodec.decodeFrame(try reader.frameData(at: frameIndex), expectedByteCount: expectedByteCount)
+            return try DicomNativeFrameFragmentCodec.decodeFrame(try reader.frameData(at: frameIndex), expectedByteCount: expectedByteCount,
+                                                                 syntax: syntax)
         } catch {
             throw TranscodeError.decodeFailed(
-                sourceUID: DicomTransferSyntax.deflatedImageFrameCompression.rawValue,
+                sourceUID: syntax.rawValue,
                 reason: "frame \(frameIndex): " + ((error as? LocalizedError)?.errorDescription ?? "\(error)")
             )
         }
     }
 
-    static func deflatedFragment(_ nativeBytes: Data, frameIndex: Int) throws -> Data {
+    static func deflatedFragment(_ nativeBytes: Data, frameIndex: Int, descriptor: DicomCompressedFrameDescriptor) throws -> Data {
         do {
-            return try DicomDeflatedFrameCodec.encodeFrame(nativeBytes)
+            return try DicomNativeFrameFragmentCodec.encodeFrame(
+                nativeBytes, syntax: DicomTransferSyntax(uid: descriptor.transferSyntaxUID) ?? .deflatedImageFrameCompression)
         } catch {
             throw TranscodeError.encodeFailed(
-                destinationUID: DicomTransferSyntax.deflatedImageFrameCompression.rawValue, frameIndex: frameIndex,
+                destinationUID: descriptor.transferSyntaxUID, frameIndex: frameIndex,
                 reason: (error as? LocalizedError)?.errorDescription ?? "\(error)"
             )
         }
@@ -152,7 +159,7 @@ extension DicomTranscoder {
             let bytes = raw
                 ? try Self.nativeFrameBytes(decoder: decoder, frameIndex: index)
                 : try await storedFrameBytes(frameReader: frameReader, decoder: decoder, frameIndex: index, source: source, environment: environment)
-            fragments.append(try Self.deflatedFragment(bytes, frameIndex: index))
+            fragments.append(try Self.deflatedFragment(bytes, frameIndex: index, descriptor: descriptor))
         }
         return try writeDeflatedFrames(decoder: decoder, descriptor: descriptor, fragments: fragments, rawNativeFrames: raw)
     }
@@ -175,7 +182,7 @@ extension DicomTranscoder {
             } else {
                 bytes = try storedFrameBytes(frameReader: frameReader, decoder: decoder, frameIndex: index)
             }
-            fragments.append(try Self.deflatedFragment(bytes, frameIndex: index))
+            fragments.append(try Self.deflatedFragment(bytes, frameIndex: index, descriptor: descriptor))
         }
         return try writeDeflatedFrames(decoder: decoder, descriptor: descriptor, fragments: fragments, rawNativeFrames: raw)
     }
@@ -190,18 +197,20 @@ extension DicomTranscoder {
             dataSet.set(DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings(["RGB"])))
             dataSet.set(DicomDataElement(tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .unsignedIntegers([0])))
         }
-        return try write(dataSet, decoder: decoder, transferSyntax: .deflatedImageFrameCompression)
+        return try write(dataSet, decoder: decoder,
+                         transferSyntax: DicomTransferSyntax(uid: descriptor.transferSyntaxUID) ?? .deflatedImageFrameCompression)
     }
 
     /// `.8.1` → native: every fragment inflates to the exact native frame length and the frames are concatenated
     /// as Pixel Data; the Image Pixel attributes are carried unchanged (the frames are their own native bytes).
-    func inflateDeflatedFramesToNative(decoder: DCMDecoder, destination: DicomTransferSyntax) throws -> Data {
+    func inflateDeflatedFramesToNative(decoder: DCMDecoder, source: DicomTransferSyntax = .deflatedImageFrameCompression,
+                                       destination: DicomTransferSyntax) throws -> Data {
         let frameBytes = try Self.deflatedFrameByteCount(decoder: decoder)
-        let reader = try Self.deflatedFrameReader(decoder: decoder)
+        let reader = try Self.deflatedFrameReader(decoder: decoder, syntax: source)
         let frameCount = max(1, decoder.nImages)
         guard reader.frameCount == frameCount else {
             throw TranscodeError.decodeFailed(
-                sourceUID: DicomTransferSyntax.deflatedImageFrameCompression.rawValue,
+                sourceUID: source.rawValue,
                 reason: "NumberOfFrames declares \(frameCount) frame(s) but \(reader.frameCount) fragment(s) were mapped"
             )
         }
@@ -214,7 +223,7 @@ extension DicomTranscoder {
             pixelBytes = Data(count: total.partialValue / 8 + (total.partialValue.isMultiple(of: 8) ? 0 : 1))
         }
         for index in 0..<frameCount {
-            let frame = try Self.inflateNativeFrame(reader, frameIndex: index, expectedByteCount: frameBytes)
+            let frame = try Self.inflateNativeFrame(reader, frameIndex: index, expectedByteCount: frameBytes, syntax: source)
             if bitPacked {
                 for byte in frame.indices {
                     let bit = index * bitsPerFrame + byte * 8

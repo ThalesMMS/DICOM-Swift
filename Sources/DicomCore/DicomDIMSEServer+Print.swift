@@ -785,7 +785,7 @@ struct DicomPrintPixelAdmission {
                 header.append(byte)
                 if header.count == 6 && explicitVR && !(header[0] == 0xFE && header[1] == 0xFF) {
                     let vr = String(bytes: header[4..<6], encoding: .ascii) ?? ""
-                    headerLength = ["OB", "OD", "OF", "OL", "OV", "OW", "SQ", "UC", "UR", "UT", "UN"].contains(vr) ? 12 : 8
+                    headerLength = DicomVR.explicitHeaderUses32BitLength(code: vr) ? 12 : 8
                 }
                 if header.count == headerLength {
                     let group = Int(header[0]) | Int(header[1]) << 8

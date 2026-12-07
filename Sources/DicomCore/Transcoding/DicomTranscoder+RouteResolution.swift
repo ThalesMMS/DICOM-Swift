@@ -54,7 +54,7 @@ extension DicomTranscoder {
         }
         switch plan.route {
         case .passThrough, .rewriteNative:
-            return .carryDataset(destination.registryEntry.isCompressed
+            return .carryDataset(destination.registryEntry.needsPixelCodec
                 ? Self.compressedFrameDescriptor(decoder: decoder, syntax: destination) : nil)
         case .decompress:
             if DicomCodecFamily.family(for: source) == .jpegXL {
@@ -93,8 +93,8 @@ extension DicomTranscoder {
             if destination == .rleLossless {
                 return .rle(try prepareRLEDescriptor(decoder: decoder, source: source, intent: intent))
             }
-            if destination == .deflatedImageFrameCompression {
-                return .deflatedFrames(try prepareDeflatedFramesDescriptor(decoder: decoder, source: source, intent: intent))
+            if DicomNativeFrameFragmentCodec.handles(destination) {
+                return .deflatedFrames(try prepareDeflatedFramesDescriptor(decoder: decoder, source: source, destination: destination, intent: intent))
             }
             if DicomCodecFamily.family(for: destination) == .jpeg {
                 return .jpeg(try prepareJPEGDescriptor(decoder: decoder, source: source, destination: destination, intent: intent))

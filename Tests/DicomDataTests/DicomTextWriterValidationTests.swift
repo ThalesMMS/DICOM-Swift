@@ -12,6 +12,18 @@ import XCTest
 @testable import DicomData
 
 final class DicomTextWriterValidationTests: XCTestCase {
+    func test_definedLengthEqualToUndefinedLengthMarker_isRefused() throws {
+        var data = Data()
+        try DicomDataSetWriter.appendUInt32Length(Int(UInt32.max) - 1, tag: 0x7FE0_0010, to: &data, littleEndian: true)
+        XCTAssertEqual(data, Data([0xFE, 0xFF, 0xFF, 0xFF]))
+        XCTAssertThrowsError(try DicomDataSetWriter.appendUInt32Length(Int(UInt32.max), tag: 0x7FE0_0010,
+                                                                       to: &data, littleEndian: true)) {
+            guard case .elementLengthTooLarge(tag: 0x7FE0_0010, length: 0xFFFF_FFFF) = $0 as? DicomDataSetWriterError else {
+                return XCTFail("Expected elementLengthTooLarge, got \($0)")
+            }
+        }
+    }
+
     func test_unsupportedDeclaration_withByteSafeValuesRequiresOptInValidation() throws {
         let source = DicomDataSet(elements: [
             .init(tag: DicomTag.specificCharacterSet.rawValue, vr: .CS, value: .strings(["UNKNOWN_CHARSET"])),

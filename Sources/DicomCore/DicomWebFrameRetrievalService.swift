@@ -33,9 +33,14 @@ struct DicomWebFrameRetrievalService {
             transferSyntax: syntax,
             isCompressed: isEncapsulated
         )
-        let representations = try isEncapsulated
-            ? compressedRepresentations(decoder: decoder, frames: frames, selection: selection)
-            : nativeRepresentations(decoder: decoder, frames: frames, selection: selection)
+        let representations: [DicomWebFrameRepresentation]
+        if isEncapsulated {
+            representations = try compressedRepresentations(decoder: decoder, frames: frames, selection: selection)
+        } else if syntax == .encapsulatedUncompressedExplicitVRLittleEndian {
+            representations = try encapsulatedUncompressedRepresentations(decoder: decoder, frames: frames, selection: selection)
+        } else {
+            representations = try nativeRepresentations(decoder: decoder, frames: frames, selection: selection)
+        }
         let parts = representations.map { representation in
             DicomWebMultipartResponseBuilder.Part(
                 contentType: representation.mediaType,
@@ -83,6 +88,50 @@ struct DicomWebFrameRetrievalService {
                 throw DicomWebFrameRouteError.malformedPixelData
             }
             try append(frame.data, to: &payload)
+        }
+        return [DicomWebFrameRepresentation(
+            frameNumbers: frames.numbers,
+            mediaType: selection.mediaType,
+            transferSyntaxUID: selection.transferSyntaxUID,
+            data: payload
+        )]
+    }
+
+    /// Issue #3362: Encapsulated Uncompressed Explicit VR Little Endian holds each native frame in one fragment,
+    /// padded to an even length. The frames are served as the uncompressed bulk data of a native object: the
+    /// frame bytes, without the pad, under Explicit VR Little Endian.
+    private func encapsulatedUncompressedRepresentations(
+        decoder: DCMDecoder,
+        frames: DicomWebFrameList,
+        selection: DicomWebMediaTypeNegotiator.Selection
+    ) throws -> [DicomWebFrameRepresentation] {
+        guard decoder.bitDepth.isMultiple(of: 8) else {
+            throw DicomWebFrameRouteError.mediaTypeNotAcceptable
+        }
+        let reader: DicomEncapsulatedPixelFrameReader
+        do {
+            reader = try decoder.makeEncapsulatedPixelFrameReader()
+            try reader.validateDeclaredFrameCount()
+        } catch {
+            throw DicomWebFrameRouteError.malformedPixelData
+        }
+        try validate(frames: frames, frameCount: reader.frameCount)
+        guard let frameBytes = DicomDeflatedFrameCodec.frameByteCount(
+            rows: decoder.height, columns: decoder.width, samplesPerPixel: decoder.samplesPerPixel,
+            bitsAllocated: decoder.bitDepth, photometricInterpretation: decoder.photometricInterpretation
+        ) else {
+            throw DicomWebFrameRouteError.malformedPixelData
+        }
+        var payload = Data()
+        for number in frames.numbers {
+            do {
+                try append(DicomEncapsulatedUncompressedFrameCodec.decodeFrame(
+                    try reader.frameData(at: number - 1), expectedByteCount: frameBytes), to: &payload)
+            } catch let error as DicomWebFrameRouteError {
+                throw error
+            } catch {
+                throw DicomWebFrameRouteError.malformedPixelData
+            }
         }
         return [DicomWebFrameRepresentation(
             frameNumbers: frames.numbers,

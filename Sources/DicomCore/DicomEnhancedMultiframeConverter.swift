@@ -558,23 +558,18 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
                   let position = frame.functionalGroups.planePosition,
                   let measures = frame.functionalGroups.pixelMeasures,
                   let spacing = measures.pixelSpacing,
-                  isFinite(orientation.row),
-                  isFinite(orientation.column),
-                  abs(simd_length(orientation.row) - 1) < 1e-4,
-                  abs(simd_length(orientation.column) - 1) < 1e-4,
-                  abs(simd_dot(orientation.row, orientation.column)) < 1e-4,
+                  let unit = orientation.unitDirections,
                   spacing.x.isFinite,
                   spacing.y.isFinite,
                   spacing.x > 0,
                   spacing.y > 0 else {
                 throw ConversionError.incompleteGeometry(frameNumber: number)
             }
-            if let referenceOrientation,
-               simd_length(referenceOrientation.row - orientation.row) >= 1e-4
-                || simd_length(referenceOrientation.column - orientation.column) >= 1e-4 {
+            // Issue #3362: judged by angle between unit cosines, which accepts three-decimal rounding.
+            if let referenceOrientation, !referenceOrientation.hasSameDirections(as: unit) {
                 throw ConversionError.inconsistentOrientation(frameNumber: number)
             }
-            referenceOrientation = referenceOrientation ?? orientation
+            referenceOrientation = referenceOrientation ?? unit
             let projected = simd_dot(position.imagePositionPatient, orientation.normal)
             guard projected.isFinite else {
                 throw ConversionError.incompleteGeometry(frameNumber: number)
@@ -928,10 +923,6 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
             return nil
         }
         return uid
-    }
-
-    private func isFinite(_ vector: SIMD3<Double>) -> Bool {
-        vector.x.isFinite && vector.y.isFinite && vector.z.isFinite
     }
 
     private func element(_ tag: DicomTag, _ vr: DicomVR, _ values: [String]) -> DicomDataElement {

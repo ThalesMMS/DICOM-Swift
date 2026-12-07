@@ -292,6 +292,7 @@ Use ``DicomTransferSyntaxRegistry`` to inspect encapsulation, fragmentation, dec
 |---------------------|-----|------------|-----|---------------|
 | **Implicit VR Little Endian** | 1.2.840.10008.1.2 | Little | Implicit | ✅ Full Support |
 | **Explicit VR Little Endian** | 1.2.840.10008.1.2.1 | Little | Explicit | ✅ Full Support |
+| **Encapsulated Uncompressed Explicit VR Little Endian** | 1.2.840.10008.1.2.1.98 | Little | Explicit | ✅ Read, written and transcoded to and from native; each frame is its native bytes in one fragment (`DicomEncapsulatedUncompressedFrameCodec`) |
 | **Explicit VR Big Endian** | 1.2.840.10008.1.2.2 | Big | Explicit | ✅ Full Support |
 
 ### 2.2 Compressed Transfer Syntaxes
@@ -1159,6 +1160,7 @@ Complete list of DICOM Transfer Syntax UIDs mentioned in this document:
 |-----|------|---------|
 | 1.2.840.10008.1.2 | Implicit VR Little Endian | ✅ Full |
 | 1.2.840.10008.1.2.1 | Explicit VR Little Endian | ✅ Full |
+| 1.2.840.10008.1.2.1.98 | Encapsulated Uncompressed Explicit VR Little Endian | ✅ native frames, one fragment per frame |
 | 1.2.840.10008.1.2.1.99 | Deflated Explicit VR Little Endian | out-of-scope for pixel codecs; dataset deflate supported |
 | 1.2.840.10008.1.2.2 | Explicit VR Big Endian | ✅ Full |
 | 1.2.840.10008.1.2.4.50 | JPEG Baseline (Process 1) | delegated ImageIO 8-bit |

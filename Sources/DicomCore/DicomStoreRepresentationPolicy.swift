@@ -68,6 +68,6 @@ public struct DicomStoreObjectOutcome: Sendable {
     public let result: Result<DicomDIMSEOperationResult, any Error>
     public var accepted: Bool {
         guard case .success(let response) = result else { return false }
-        return response.status == 0 || response.status & 0xFF00 == 0xB000
+        return DicomDIMSEStatusClass(status: response.status).isSuccessOrWarning
     }
 }

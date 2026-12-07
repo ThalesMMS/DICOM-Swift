@@ -1,6 +1,6 @@
 //
 //  DicomSegmentationThresholdComparison.swift
-//  DicomCore
+//  DicomSEG
 //
 //  Comparison applied to stored fractional values, before normalization.
 //

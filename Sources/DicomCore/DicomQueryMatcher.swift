@@ -127,6 +127,10 @@ public struct DicomQueryMatcher: Sendable {
                 return candidate.lowerBound <= upper && lower <= candidate.upperBound
             }
         }
+        // No split is a range: the hyphen is the sign of a single DT value's UTC offset.
+        if let requested = temporalInterval(query, vr: vr) {
+            return candidate.lowerBound <= requested.upperBound && requested.lowerBound <= candidate.upperBound
+        }
         throw invalidKey()
     }
 
@@ -136,8 +140,9 @@ public struct DicomQueryMatcher: Sendable {
         if vr == .DT, value.count >= 9 {
             let suffix = String(value.suffix(5))
             if let sign = suffix.first, sign == "+" || sign == "-" {
+                // PS3.5 6.2: the offset from UTC ranges from -1200 to +1400 (#3330).
                 guard let hours = Int(suffix.dropFirst().prefix(2)), let minutes = Int(suffix.suffix(2)),
-                      hours <= 14, minutes < 60 else { return nil }
+                      minutes < 60, hours * 60 + minutes <= (sign == "-" ? 12 : 14) * 60 else { return nil }
                 offset = (hours * 3600 + minutes * 60) * (sign == "-" ? -1 : 1)
                 value.removeLast(5)
             }

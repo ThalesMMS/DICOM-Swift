@@ -530,7 +530,8 @@ public enum DicomInstanceValidator {
                 }
                 return
             }
-            guard [DicomTransferSyntax.rleLossless, .deflatedImageFrameCompression, .jpegBaseline, .jpegExtended, .jpegLossless,
+            guard [DicomTransferSyntax.rleLossless, .deflatedImageFrameCompression,
+                   .encapsulatedUncompressedExplicitVRLittleEndian, .jpegBaseline, .jpegExtended, .jpegLossless,
                    .jpegLosslessFirstOrder, .jpegLSLossless, .jpegLSNearLossless].contains(syntax)
                 || DicomJ2KFrameValidator.supported.contains(syntax) else {
                 record(.codestreamRuleUnavailable, layer: .codestream, path: [.tag(0x7FE00010)], severity: .limitation)
@@ -597,7 +598,7 @@ public enum DicomInstanceValidator {
                     guard index < limits.maximumFrames else { frameBudgetExhausted(at: index); break }
                     // Sum original fragment lengths before the frame reader allocates its assembled buffer.
                     let indexes = reader.descriptor.frameFragmentIndexes[index]
-                    if syntax == .deflatedImageFrameCompression, indexes.count != 1 {
+                    if DicomNativeFrameFragmentCodec.handles(syntax), indexes.count != 1 {
                         record(.invalidDataSetStructure, layer: .structure, path: [.tag(DicomTag.pixelData.rawValue), .frame(index)])
                         continue
                     }
@@ -625,8 +626,8 @@ public enum DicomInstanceValidator {
                     if syntax == .rleLossless {
                         merge(DicomRLEFrameValidator.validate(metadata, frame: frame, frameIndex: index,
                             limits: .init(maximumEncodedBytes: limits.maximumFrameBytes), attributeLimits: attributeLimits))
-                    } else if syntax == .deflatedImageFrameCompression {
-                        merge(DicomDeflatedFrameValidator.validate(metadata, frame: frame, frameIndex: index,
+                    } else if DicomNativeFrameFragmentCodec.handles(syntax) {
+                        merge(DicomDeflatedFrameValidator.validate(metadata, frame: frame, frameIndex: index, transferSyntax: syntax,
                             maximumEncodedBytes: limits.maximumFrameBytes, attributeLimits: attributeLimits))
                     } else if syntax == .jpegLSLossless || syntax == .jpegLSNearLossless {
                         merge(DicomJPEGLSFrameValidator.validate(metadata, frame: frame, transferSyntax: syntax, frameIndex: index,

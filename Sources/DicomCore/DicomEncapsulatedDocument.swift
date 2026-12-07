@@ -397,7 +397,9 @@ public enum DicomEncapsulatedDocumentBuilder {
             throw DicomEncapsulatedDocumentError.emptyDocument
         }
 
-        guard let length = UInt32(exactly: options.declaredDocumentLength ?? documentData.count) else {
+        // 0xFFFFFFFF is the undefined-length marker, not a defined length (#3326).
+        guard let length = UInt32(exactly: options.declaredDocumentLength ?? documentData.count),
+              length != .max else {
             throw DicomEncapsulatedDocumentError.invalidDocumentLength
         }
         let now = currentDicomDateTime()

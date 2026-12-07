@@ -55,6 +55,17 @@ final class DicomQueryMatcherTests: XCTestCase {
         XCTAssertFalse(try matcher.matches(data(.DA, "20260230"), identifier: data(.DA, "20260101-20261231")))
     }
 
+    func test_dateTimeOffset_acceptsMinus1200ToPlus1400Only() throws {
+        let matcher = DicomQueryMatcher()
+        let candidate = data(.DT, "20260101120000+0000")
+        for offset in ["-1200", "+1400", "-0930", "+1345"] {
+            XCTAssertNoThrow(try matcher.matches(candidate, identifier: data(.DT, "20260101120000\(offset)")), offset)
+        }
+        for offset in ["-1201", "-1300", "-1400", "+1401", "+1500", "+0060"] {
+            XCTAssertThrowsError(try matcher.matches(candidate, identifier: data(.DT, "20260101120000\(offset)")), offset)
+        }
+    }
+
     func test_sequenceKeys_matchTogetherWithinOneItem() throws {
         func sequence(_ items: [DicomDataSet]) -> DicomDataSet {
             DicomDataSet(elements: [DicomDataElement(tag: 0x00400100, vr: .SQ,

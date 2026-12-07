@@ -60,7 +60,7 @@ public extension DicomTranscoder {
         let format = hasPixelData ? Self.frameFormat(decoder: decoder, syntax: source) : nil
         let decodedFrameBytes = format.map { $0.rows * $0.columns * $0.samplesPerPixel * max(1, $0.bitsAllocated / 8) } ?? 0
         let sourceFrameBytes = Self.sourceFrameByteCounts(decoder: decoder, frameCount: frameCount, decodedFrameBytes: decodedFrameBytes)
-        let rewrap = jpeg2000Options == nil && hasPixelData && source != destination && source.registryEntry.isCompressed && destination.registryEntry.isCompressed
+        let rewrap = jpeg2000Options == nil && hasPixelData && source != destination && source.registryEntry.needsPixelCodec && destination.registryEntry.needsPixelCodec
             && Self.rewrapAllowed(from: source, to: destination) && !intent.isLossy
         let route: DicomTranscodeExecutionRoute
         if rewrap {
@@ -71,11 +71,11 @@ public extension DicomTranscoder {
         // JPEG 2000/HTJ2K frames inside a JP2/JPX/JPH wrapper are separated from the container without re-encoding
         // when the codestream itself is carried unchanged (same syntax or a superset syntax).
         // Part 2 groups frames into collection fragments, which do not use a per-frame fragment map.
-        let unwrapContainers = try jpeg2000Options == nil && hasPixelData && source.registryEntry.isCompressed && (source == destination || rewrap)
+        let unwrapContainers = try jpeg2000Options == nil && hasPixelData && source.registryEntry.needsPixelCodec && (source == destination || rewrap)
             && [DicomCodecFamily.jpeg2000, .htj2k].contains(DicomCodecFamily.family(for: source))
             && !DicomJ2KPart2Profile.isPart2(source.rawValue)
             && Self.sourceFramesCarryContainers(decoder: decoder)
-        if jpeg2000Options == nil, hasPixelData, source.registryEntry.isCompressed, source == destination || rewrap,
+        if jpeg2000Options == nil, hasPixelData, source.registryEntry.needsPixelCodec, source == destination || rewrap,
            let violation = Self.sourceCodestreamViolation(decoder: decoder, syntax: source) {
             diagnostics.append(unwrapContainers ? "\(violation); the frames are unwrapped to their raw codestreams without re-encoding" : violation)
             if rewrap, !unwrapContainers { throw ExecutionError.codestreamContainerNotAllowed(frameIndex: 0, detail: violation) }
@@ -90,7 +90,7 @@ public extension DicomTranscoder {
                 steps = [.carryDataset, .unwrapContainers(frames: frameCount), .encapsulate(offsetTables: .basic)]
             } else if source == destination {
                 kind = .passThrough
-                steps = [.carryDataset] + (hasPixelData && source.registryEntry.isCompressed ? [.copyEncapsulatedRegion(frames: frameCount)] : [])
+                steps = [.carryDataset] + (hasPixelData && source.registryEntry.needsPixelCodec ? [.copyEncapsulatedRegion(frames: frameCount)] : [])
             } else if rewrap {
                 kind = .rewrap
                 steps = [.carryDataset, .copyEncapsulatedRegion(frames: frameCount)]
@@ -106,16 +106,16 @@ public extension DicomTranscoder {
             kind = .recompress
             steps = [.carryDataset, .copyEncapsulatedRegion(frames: frameCount), .encapsulate(offsetTables: .basic)]
         case .jpeg2000Part2:
-            kind = source.registryEntry.isCompressed ? .transcode : .encode
+            kind = source.registryEntry.needsPixelCodec ? .transcode : .encode
             steps = [.carryDataset]
-            if source.registryEntry.isCompressed { steps.append(.decodeFrames(frames: frameCount, codec: Self.codecName(source))) }
+            if source.registryEntry.needsPixelCodec { steps.append(.decodeFrames(frames: frameCount, codec: Self.codecName(source))) }
             // PS3.5 8.2.4: the frames are coded as components of collection codestreams, one fragment per collection.
             steps.append(.encodeFrames(frames: frameCount, codec: Self.codecName(destination)))
             steps.append(.encapsulate(offsetTables: .emptyBasic))
         case .jpegLS, .jpeg2000, .jpegXL, .rle, .deflatedFrames, .jpeg:
-            kind = source.registryEntry.isCompressed ? .transcode : .encode
+            kind = source.registryEntry.needsPixelCodec ? .transcode : .encode
             steps = [.carryDataset]
-            if source.registryEntry.isCompressed { steps.append(.decodeFrames(frames: frameCount, codec: Self.codecName(source))) }
+            if source.registryEntry.needsPixelCodec { steps.append(.decodeFrames(frames: frameCount, codec: Self.codecName(source))) }
             steps.append(.encodeFrames(frames: frameCount, codec: Self.codecName(destination)))
             steps.append(.encapsulate(offsetTables: Self.needsExtendedOffsets(inputBytes: inputBytes, decodedFrameBytes: decodedFrameBytes, frameCount: frameCount) ? .extended : .basic))
         }
@@ -168,7 +168,7 @@ public extension DicomTranscoder {
         let output: Data?
         let outputURL: URL?
         if plan.isStreamable, plan.kind != .recompress,
-           !(plan.kind == .decode && plan.source == .deflatedImageFrameCompression && decoder.bitDepth == 1) {
+           !(plan.kind == .decode && DicomNativeFrameFragmentCodec.handles(plan.source) && decoder.bitDepth == 1) {
             let sink = try StreamSink(destinationURL: destinationURL)
             do {
                 try await stream(plan, decoder: decoder, data: data, sink: sink, environment: environment, retainEncodedFrames: retainEncodedFrames,
@@ -275,16 +275,16 @@ public extension DicomTranscoder {
             peak = data.count
             progress?(.init(framesCompleted: frameCount, frameCount: frameCount, bytesWritten: sink.bytesWritten))
         case .decode:
-            if plan.source == .deflatedImageFrameCompression {
+            if DicomNativeFrameFragmentCodec.handles(plan.source) {
                 // The fragments are the native frame bytes: inflate each one to its exact length and stream it as is.
                 let frameBytes = try Self.deflatedFrameByteCount(decoder: decoder)
                 let total = frameBytes * frameCount
                 try sink.write(try Self.headerBytes(dataSet, decoder: decoder, destination: plan.destination,
                                                     pixelVR: decoder.bitDepth > 8 ? .OW : .OB, nativeLength: total + (total.isMultiple(of: 2) ? 0 : 1)))
-                let fragments = try Self.deflatedFrameReader(decoder: decoder)
+                let fragments = try Self.deflatedFrameReader(decoder: decoder, syntax: plan.source)
                 for index in 0..<frameCount {
                     try Task.checkCancellation()
-                    let native = try Self.inflateNativeFrame(fragments, frameIndex: index, expectedByteCount: frameBytes)
+                    let native = try Self.inflateNativeFrame(fragments, frameIndex: index, expectedByteCount: frameBytes, syntax: plan.source)
                     try sink.write(native)
                     frames.append(.init(index: index, inputBytes: plan.cost.sourceFrameByteCounts.indices.contains(index) ? plan.cost.sourceFrameByteCounts[index] : 0, outputBytes: native.count))
                     peak = max(peak, native.count * 2)
@@ -319,7 +319,7 @@ public extension DicomTranscoder {
             let frameReader = DicomDecodedFrameReader(decoder: decoder)
             let extended = plan.steps.contains(.encapsulate(offsetTables: .extended))
             // A native source deflates its own frame bytes, so its Image Pixel attributes stay untouched.
-            let rawNativeFrames = plan.destination == .deflatedImageFrameCompression && Self.deflatesNativeFrames(decoder: decoder)
+            let rawNativeFrames = DicomNativeFrameFragmentCodec.handles(plan.destination) && Self.deflatesNativeFrames(decoder: decoder)
             if !rawNativeFrames {
                 Self.applyDestinationPixelMetadata(to: &dataSet, destination: plan.destination, descriptor: descriptor, intent: plan.intent)
             }
@@ -490,8 +490,8 @@ public extension DicomTranscoder {
         if destination == .rleLossless {
             return { stored, descriptor, _ in try encodeRLEFrame(stored, descriptor: descriptor) }
         }
-        if destination == .deflatedImageFrameCompression {
-            return { stored, _, _ in try DicomDeflatedFrameCodec.encodeFrame(stored) }
+        if DicomNativeFrameFragmentCodec.handles(destination) {
+            return { stored, _, _ in try DicomNativeFrameFragmentCodec.encodeFrame(stored, syntax: destination) }
         }
         let backend: any DicomFrameCodecBackend
         switch DicomCodecFamily.family(for: destination) {
@@ -594,7 +594,7 @@ public extension DicomTranscoder {
         let descriptor = compressedFrameDescriptor(decoder: decoder, syntax: syntax)
         return .init(transferSyntaxUID: syntax.rawValue, rows: descriptor.rows, columns: descriptor.columns, bitsAllocated: descriptor.bitsAllocated,
                      bitsStored: descriptor.bitsStored, samplesPerPixel: descriptor.samplesPerPixel,
-                     photometricInterpretation: descriptor.photometricInterpretation, isEncapsulated: syntax.registryEntry.isCompressed)
+                     photometricInterpretation: descriptor.photometricInterpretation, isEncapsulated: syntax.registryEntry.needsPixelCodec)
     }
 
     private static func sourceFrameByteCounts(decoder: DCMDecoder, frameCount: Int, decodedFrameBytes: Int) -> [Int] {

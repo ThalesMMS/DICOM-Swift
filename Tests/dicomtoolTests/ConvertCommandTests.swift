@@ -65,6 +65,43 @@ final class ConvertCommandTests: XCTestCase {
         }
     }
 
+    /// Issue #3362: a Big Endian source keeps its sample values in the Little Endian Part 10 output, converted
+    /// directly or through JSON and XML, whose documents declare the source syntax.
+    func test_convert_bigEndianSource_writesLittleEndianPart10WithTheSameSamples() throws {
+        func unsigned(_ tag: DicomTag, _ value: UInt) -> DicomDataElement {
+            DicomDataElement(tag: tag.rawValue, vr: .US, value: .unsignedIntegers([value]))
+        }
+        func text(_ tag: DicomTag, _ vr: DicomVR, _ value: String) -> DicomDataElement {
+            DicomDataElement(tag: tag.rawValue, vr: vr, value: .strings([value]))
+        }
+        let samples: [UInt16] = [1, 256, 4_095, 513]
+        let native = try DicomDataSetWriter.part10Data(from: DicomDataSet(elements: [
+            text(.sopClassUID, .UI, "1.2.840.10008.5.1.4.1.1.7"), text(.sopInstanceUID, .UI, "2.25.33623"),
+            text(.modality, .CS, "OT"), unsigned(.samplesPerPixel, 1), text(.photometricInterpretation, .CS, "MONOCHROME2"),
+            unsigned(.rows, 2), unsigned(.columns, 2), unsigned(.bitsAllocated, 16), unsigned(.bitsStored, 12),
+            unsigned(.highBit, 11), unsigned(.pixelRepresentation, 0),
+            DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OW,
+                             value: .bytes(Data(samples.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] })))
+        ]))
+        let bigEndian = directory.appendingPathComponent("big.dcm")
+        try DicomTranscoder().transcode(native, to: .explicitVRBigEndian).write(to: bigEndian)
+        XCTAssertEqual(try DCMDecoder(contentsOf: bigEndian).getPixels16(), samples)
+
+        let json = directory.appendingPathComponent("big.json"), xml = directory.appendingPathComponent("big.xml")
+        var toJSON = try ConvertCommand.parse([bigEndian.path, "--to", "json", "--output", json.path])
+        try toJSON.run()
+        var toXML = try ConvertCommand.parse([bigEndian.path, "--to", "xml", "--output", xml.path])
+        try toXML.run()
+        for input in [bigEndian, json, xml] {
+            let output = directory.appendingPathComponent("little-\(input.lastPathComponent).dcm")
+            var toDICOM = try ConvertCommand.parse([input.path, "--to", "dicom", "--output", output.path])
+            try toDICOM.run()
+            let decoder = try DCMDecoder(contentsOf: output)
+            XCTAssertEqual(decoder.info(for: .transferSyntaxUID), DicomTransferSyntax.explicitVRLittleEndian.rawValue, input.lastPathComponent)
+            XCTAssertEqual(decoder.getPixels16(), samples, "from \(input.lastPathComponent)")
+        }
+    }
+
     func test_convert_reportsBulkDataOmissionAndRefusesLossyOutputs() throws {
         let json = directory.appendingPathComponent("bulk.json")
         try Data(#"{"00080016":{"vr":"UI","Value":["1.2.840.10008.5.1.4.1.1.7"]},"7FE00010":{"vr":"OB","BulkDataURI":"https://a.example/px"}}"#.utf8).write(to: json)

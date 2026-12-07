@@ -160,6 +160,8 @@
 	<string>ATDimension Index Pointer</string>
 	<key>00209167</key>
 	<string>ATFunctional Group Pointer</string>
+	<key>00209168</key>
+	<string>ULTotal Number of Frames in Concatenation</string>
 	<key>00209170</key>
 	<string>SQUnassigned Shared Converted Attributes Sequence</string>
 	<key>00209171</key>
@@ -570,6 +572,8 @@
 	<string>SQReferenced Surface Mesh Identification Sequence</string>
 	<key>00221622</key>
 	<string>CSOphthalmic Volumetric Properties Flag</string>
+	<key>00221623</key>
+	<string>FLOphthalmic Anatomic Reference Point Frame Coordinate</string>
 	<key>00221624</key>
 	<string>FLOphthalmic Anatomic Reference Point X-Coordinate</string>
 	<key>00221626</key>
@@ -582,6 +586,12 @@
 	<string>CSOphthalmic En Face Volume Descriptor Scope</string>
 	<key>00221630</key>
 	<string>DSQuality Threshold</string>
+	<key>00221632</key>
+	<string>SQOphthalmic Anatomic Reference Point Sequence</string>
+	<key>00221633</key>
+	<string>CSOphthalmic Anatomic Reference Point Localization Type</string>
+	<key>00221634</key>
+	<string>ISPrimary Anatomic Structure Item Index</string>
 	<key>00221640</key>
 	<string>SQOCT B-scan Analysis Acquisition Parameters Sequence</string>
 	<key>00221642</key>
@@ -1954,6 +1964,10 @@
 	<string>DTObservation DateTime</string>
 	<key>0040A033</key>
 	<string>DTObservation Start DateTime</string>
+	<key>0040A034</key>
+	<string>DTEffective Start DateTime</string>
+	<key>0040A035</key>
+	<string>DTEffective Stop DateTime</string>
 	<key>0040A040</key>
 	<string>CSValue Type</string>
 	<key>0040A043</key>
@@ -2164,6 +2178,44 @@
 	<string>STUniform Resource Locator (Trial)</string>
 	<key>0040B020</key>
 	<string>SQWaveform Annotation Sequence</string>
+	<key>0040B030</key>
+	<string>SQStructured Waveform Annotation Sequence</string>
+	<key>0040B031</key>
+	<string>SQWaveform Annotation Display Selection Sequence</string>
+	<key>0040B032</key>
+	<string>USReferenced Montage Index</string>
+	<key>0040B033</key>
+	<string>SQWaveform Textual Annotation Sequence</string>
+	<key>0040B034</key>
+	<string>DTAnnotation DateTime</string>
+	<key>0040B035</key>
+	<string>SQDisplayed Waveform Segment Sequence</string>
+	<key>0040B036</key>
+	<string>DTSegment Definition DateTime</string>
+	<key>0040B037</key>
+	<string>SQMontage Activation Sequence</string>
+	<key>0040B038</key>
+	<string>DSMontage Activation Time Offset</string>
+	<key>0040B039</key>
+	<string>SQWaveform Montage Sequence</string>
+	<key>0040B03A</key>
+	<string>ISReferenced Montage Channel Number</string>
+	<key>0040B03B</key>
+	<string>LTMontage Name</string>
+	<key>0040B03C</key>
+	<string>SQMontage Channel Sequence</string>
+	<key>0040B03D</key>
+	<string>USMontage Index</string>
+	<key>0040B03E</key>
+	<string>ISMontage Channel Number</string>
+	<key>0040B03F</key>
+	<string>LOMontage Channel Label</string>
+	<key>0040B040</key>
+	<string>SQMontage Channel Source Code Sequence</string>
+	<key>0040B041</key>
+	<string>SQContributing Channel Sources Sequence</string>
+	<key>0040B042</key>
+	<string>FLChannel Weight</string>
 	<key>0040DB00</key>
 	<string>CSTemplate Identifier</string>
 	<key>0040DB06</key>
@@ -2190,6 +2242,8 @@
 	<string>URRetrieve URI</string>
 	<key>0040E011</key>
 	<string>UIRetrieve Location UID</string>
+	<key>0040E012</key>
+	<string>URDisplay URI</string>
 	<key>0040E020</key>
 	<string>CSType of Instances</string>
 	<key>0040E021</key>
@@ -2268,6 +2322,8 @@
 	<string>SQApproval Subject Sequence</string>
 	<key>0044010A</key>
 	<string>SQOrganizational Role Code Sequence</string>
+	<key>00440110</key>
+	<string>SQRT Assertions Sequence</string>
 	<key>00460012</key>
 	<string>LOLens Description</string>
 	<key>00460014</key>

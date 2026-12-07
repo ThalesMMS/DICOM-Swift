@@ -762,6 +762,38 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
         }
     }
 
+    /// Issue #3362: direction cosines rounded to three decimals, each frame on its own, are neither unit within
+    /// 1e-4 nor equal within 1e-4. The enhanced path accepts them by angle, as the classic path does (issue #3324),
+    /// and still refuses a frame turned by a degree.
+    func test_directionCosinesRoundedToThreeDecimalsPerFrame_assembleVolumeAndConvert() throws {
+        let rounded = [["0.707", "0.707", "0", "-0.707", "0.707", "0"], ["0.708", "0.706", "0", "-0.706", "0.708", "0"]]
+        let url = try Self.writeEnhancedObject(
+            zPositions: [0, 2.5], frameIntercepts: ["0", "0"],
+            framePixelValues: [[1, 2, 3, 4], [5, 6, 7, 8]], frameOrientationValues: rounded
+        )
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let volume = try DicomSeriesLoader().loadEnhancedMultiframeVolume(at: url)
+        XCTAssertEqual(volume.depth, 2)
+        XCTAssertEqual(volume.spacing.z, 2.5, accuracy: 1e-9, "projected with a unit normal")
+        XCTAssertEqual(try DicomEnhancedMultiframeConverter().convert(contentsOf: url).instances.count, 2)
+
+        let turned = [rounded[0], ["0.695", "0.719", "0", "-0.719", "0.695", "0"]]
+        let turnedURL = try Self.writeEnhancedObject(
+            zPositions: [0, 2.5], frameIntercepts: ["0", "0"],
+            framePixelValues: [[1, 2, 3, 4], [5, 6, 7, 8]], frameOrientationValues: turned
+        )
+        defer { try? FileManager.default.removeItem(at: turnedURL) }
+        XCTAssertThrowsError(try DicomSeriesLoader().loadEnhancedMultiframeVolume(at: turnedURL)) {
+            guard case DicomSeriesLoaderError.inconsistentOrientation = $0 else { return XCTFail("\($0)") }
+        }
+        XCTAssertThrowsError(try DicomEnhancedMultiframeConverter().convert(contentsOf: turnedURL)) {
+            guard case DicomEnhancedMultiframeConverter.ConversionError.inconsistentOrientation(frameNumber: 2) = $0 else {
+                return XCTFail("\($0)")
+            }
+        }
+    }
+
     func testEnhancedCTVolumeAssemblesWithSpatialOrderingAndPerFrameRescale() throws {
         // Frames are stored out of spatial order: z positions 5.0, 0.0, 2.5.
         let url = try Self.writeEnhancedObject(
@@ -1105,6 +1137,7 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
         frameDimensionIndexValues: [[UInt]]? = nil,
         inStackPositionNumbers: [Int]? = nil,
         orientationValues: [String] = ["1", "0", "0", "0", "1", "0"],
+        frameOrientationValues: [[String]]? = nil,
         photometricInterpretation: String = "MONOCHROME2",
         pixelSpacingValues: [String] = ["0.5", "0.75"],
         sharedWindowCenter: String? = nil,
@@ -1158,6 +1191,7 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
             frameDimensionIndexValues: frameDimensionIndexValues,
             inStackPositionNumbers: inStackPositionNumbers,
             orientationValues: orientationValues,
+            frameOrientationValues: frameOrientationValues,
             pixelSpacingValues: pixelSpacingValues,
             sharedWindowCenter: sharedWindowCenter,
             sharedWindowWidth: sharedWindowWidth,
@@ -1228,6 +1262,7 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
         frameDimensionIndexValues: [[UInt]]? = nil,
         inStackPositionNumbers: [Int]? = nil,
         orientationValues: [String] = ["1", "0", "0", "0", "1", "0"],
+        frameOrientationValues: [[String]]? = nil,
         pixelSpacingValues: [String] = ["0.5", "0.75"],
         sharedWindowCenter: String? = nil,
         sharedWindowWidth: String? = nil,
@@ -1273,12 +1308,14 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
                     ds(.sliceThickness, ["2.5"])
                 ])
             ]),
-            sequence(.planeOrientationSequence, [
+        ]
+        if frameOrientationValues == nil {
+            sharedElements.append(sequence(.planeOrientationSequence, [
                 DicomDataSet(elements: [
                     ds(.imageOrientationPatient, orientationValues)
                 ])
-            ])
-        ]
+            ]))
+        }
         if let sharedWindowCenters, let sharedWindowWidths {
             sharedElements.append(frameVOISequence(
                 centers: sharedWindowCenters,
@@ -1344,6 +1381,13 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
                 elements.append(sequence(.planePositionSequence, [
                     DicomDataSet(elements: [
                         ds(.imagePositionPatient, ["0", "0", String(z)])
+                    ])
+                ]))
+            }
+            if let frameOrientationValues {
+                elements.append(sequence(.planeOrientationSequence, [
+                    DicomDataSet(elements: [
+                        ds(.imageOrientationPatient, frameOrientationValues[index])
                     ])
                 ]))
             }

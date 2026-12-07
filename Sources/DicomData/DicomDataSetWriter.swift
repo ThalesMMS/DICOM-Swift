@@ -374,7 +374,7 @@ public enum DicomDataSetWriter {
     private static func appendElement(_ element: DicomDataElement,
                                       to data: inout Data,
                                       context: EncodingContext) throws {
-        if shouldWriteEncapsulatedPixelData(element, context: context) {
+        if shouldWriteEncapsulatedPixelData(element, context: context) || hasFragmentItems(element) {
             appendEncapsulatedPixelDataElement(element, vr: writableVR(element.vr), to: &data, context: context)
             return
         }
@@ -436,6 +436,13 @@ public enum DicomDataSetWriter {
         }
         appendUInt32(undefinedLength, to: &data, littleEndian: context.littleEndian)
         data.append(binaryData(for: element))
+    }
+
+    /// A binary value the reader took as undefined-length fragment items outside Pixel Data (issue #3343): its
+    /// bytes are the item stream with the Sequence Delimitation Item, written under an undefined length again.
+    private static func hasFragmentItems(_ element: DicomDataElement) -> Bool {
+        guard element.hasUndefinedLengthFragments, case .bytes(let bytes) = element.value else { return false }
+        return bytes.count >= 8 && bytes.suffix(8) == Data([0xFE, 0xFF, 0xDD, 0xE0, 0x00, 0x00, 0x00, 0x00])
     }
 
     private static func shouldWriteEncapsulatedPixelData(_ element: DicomDataElement,
@@ -872,11 +879,12 @@ public enum DicomDataSetWriter {
         appendUInt16(UInt16(tag & 0xFFFF), to: &data, littleEndian: littleEndian)
     }
 
-    private static func appendUInt32Length(_ length: Int,
-                                           tag: Int,
-                                           to data: inout Data,
-                                           littleEndian: Bool) throws {
-        guard length <= Int(UInt32.max) else {
+    static func appendUInt32Length(_ length: Int,
+                                   tag: Int,
+                                   to data: inout Data,
+                                   littleEndian: Bool) throws {
+        // 0xFFFFFFFF is the undefined-length marker, not a defined length (#3326).
+        guard length < Int(UInt32.max) else {
             throw DicomDataSetWriterError.elementLengthTooLarge(tag: tag, length: length)
         }
         appendUInt32(UInt32(length), to: &data, littleEndian: littleEndian)

@@ -101,6 +101,22 @@ public enum DicomDataSetParser {
                                limits: DicomDataSetParseLimits = .default,
                                privateDictionary: DicomPrivateDictionary = .standard,
                                throughTag lastRootTag: Int? = nil) throws -> DicomDataSet {
+        try dataSetLocatingPixelData(from: data, startingAt: offset, transferSyntax: transferSyntax, limits: limits,
+                                     privateDictionary: privateDictionary, throughTag: lastRootTag).dataSet
+    }
+
+    /// The parse of `dataSet(from:startingAt:transferSyntax:limits:privateDictionary:throughTag:)`, with the header
+    /// of the root data set's Pixel Data when it has one, for a caller that reads the pixels from the encoded bytes.
+    /// `valueOffset` counts from the start of the bytes that were parsed: `data`, or the inflated data set when
+    /// `transferSyntax` deflates it, which such a caller inflates itself first.
+    package static func dataSetLocatingPixelData(
+        from data: Data,
+        startingAt offset: Int = 0,
+        transferSyntax: DicomTransferSyntax = .explicitVRLittleEndian,
+        limits: DicomDataSetParseLimits = .default,
+        privateDictionary: DicomPrivateDictionary = .standard,
+        throughTag lastRootTag: Int? = nil
+    ) throws -> (dataSet: DicomDataSet, pixelDataHeader: DicomPixelDataHeaderEvidence?) {
         try Task.checkCancellation()
         let payload = transferSyntax.usesDataSetDeflate
             ? try DicomDeflatedDataSetCodec.inflate(Data(data.dropFirst(offset)))
@@ -117,7 +133,8 @@ public enum DicomDataSetParser {
             explicitVR: transferSyntax.isExplicitVR,
             state: &state
         )
-        return try DicomContextualVRResolver.resolve(parsed, state: &state)
+        let dataSet = try DicomContextualVRResolver.resolve(parsed, state: &state)
+        return (dataSet, state.rootPixelDataHeader)
     }
 }
 
@@ -307,6 +324,9 @@ package enum DicomSequenceValueParser {
                 explicitVR: explicitVR,
                 dictionary: state.dictionary
             )
+            if state.mode != nil, elementHeader.hasUnknownVR {
+                try state.diagnose(.unknownVR, tag: tag, offset: offset)
+            }
             if state.mode != nil, !seenTags.insert(tag).inserted {
                 // A dataset cannot represent both values. Recovery must not
                 // discard one, especially a creator or a contextual discriminator.
@@ -419,6 +439,17 @@ package enum DicomSequenceValueParser {
                         sequenceDepth: nestedDepth
                     ).items
                     elements.append(DicomDataElement(tag: tag, vr: .SQ, value: .sequence(items)))
+                    continue
+                }
+                if elementHeader.length == undefinedLength, elementHeader.vr == .OB || elementHeader.vr == .OW {
+                    // Issue #3343: fragment items outside Pixel Data, kept opaque with their delimiter. GDCM reads
+                    // (7FE1,1060) this way; refusing it failed the whole data set over a trailing private element.
+                    let valueStart = offset
+                    try skipPixelData(in: data, offset: &offset, end: end, length: elementHeader.length,
+                                      littleEndian: littleEndian, state: &state, tag: tag)
+                    let fragments = Data(data[(data.startIndex + valueStart)..<(data.startIndex + offset)])
+                    elements.append(DicomDataElement(tag: tag, vr: elementHeader.vr, value: .bytes(fragments),
+                                                     hasUndefinedLengthFragments: true))
                     continue
                 }
                 guard elementHeader.length != undefinedLength else {
@@ -667,31 +698,47 @@ package enum DicomSequenceValueParser {
         littleEndian: Bool,
         explicitVR: Bool
     ) throws -> (vr: DicomVR, length: UInt32) {
-        try readElementHeader(data, offset: &offset, tag: tag, littleEndian: littleEndian,
-                              explicitVR: explicitVR, dictionary: tagDictionary)
+        let header = try readElementHeader(data, offset: &offset, tag: tag, littleEndian: littleEndian,
+                                           explicitVR: explicitVR, dictionary: tagDictionary)
+        return (header.vr, header.length)
     }
 
+    /// `hasUnknownVR` marks an explicit VR field that names no known VR: the element is read by the layout of
+    /// `DicomVR.unknownExplicitLayout` and returned as UN (issue #3344).
     private static func readElementHeader(
         _ data: Data, offset: inout Int, tag: Int, littleEndian: Bool,
         explicitVR: Bool, dictionary: DCMDictionary
-    ) throws -> (vr: DicomVR, length: UInt32) {
+    ) throws -> (vr: DicomVR, length: UInt32, hasUnknownVR: Bool) {
         if explicitVR {
             let vrCode = try readASCII(data, offset: &offset, length: 2)
-            guard let vr = DicomVR(code: vrCode) else {
-                throw DicomSequenceValueParserError.unsupportedVR(vrCode)
+            // `DicomVR` also names `??`, `RT` and `--`, which no standard element carries.
+            guard let vr = DicomVR(code: vrCode), ![.QQ, .RT, .implicitRaw, .unknown].contains(vr) else {
+                guard offset + 2 <= data.count else {
+                    throw DicomSequenceValueParserError.unexpectedEnd
+                }
+                let field = data.startIndex + offset - 2
+                guard let layout = DicomVR.unknownExplicitLayout(first: data[field], second: data[field + 1],
+                                                                 following: (data[field + 2], data[field + 3])) else {
+                    throw DicomSequenceValueParserError.unsupportedVR(vrCode)
+                }
+                if layout == .longLength {
+                    offset += 2
+                    return (.UN, try readUInt32(data, offset: &offset, littleEndian: littleEndian), true)
+                }
+                return (.UN, UInt32(try readUInt16(data, offset: &offset, littleEndian: littleEndian)), true)
             }
             if vr.uses32BitLength {
                 guard offset + 2 <= data.count else {
                     throw DicomSequenceValueParserError.unexpectedEnd
                 }
                 offset += 2
-                return (vr, try readUInt32(data, offset: &offset, littleEndian: littleEndian))
+                return (vr, try readUInt32(data, offset: &offset, littleEndian: littleEndian), false)
             }
-            return (vr, UInt32(try readUInt16(data, offset: &offset, littleEndian: littleEndian)))
+            return (vr, UInt32(try readUInt16(data, offset: &offset, littleEndian: littleEndian)), false)
         }
 
         let vr = dictionary.vrCode(forTag: tag).flatMap(DicomVR.init(code:)) ?? implicitVR(for: tag)
-        return (vr, try readUInt32(data, offset: &offset, littleEndian: littleEndian))
+        return (vr, try readUInt32(data, offset: &offset, littleEndian: littleEndian), false)
     }
 
     private static func implicitVR(for tag: Int) -> DicomVR {
@@ -1107,7 +1154,8 @@ package enum DicomSequenceValueParser {
         end: Int,
         length: UInt32,
         littleEndian: Bool,
-        state: inout DicomDataSetParseState
+        state: inout DicomDataSetParseState,
+        tag elementTag: Int = DicomTag.pixelData.rawValue
     ) throws {
         try Task.checkCancellation()
         if length != undefinedLength {
@@ -1115,7 +1163,7 @@ package enum DicomSequenceValueParser {
                 offset: offset,
                 length: Int(length),
                 end: end,
-                error: DicomSequenceValueParserError.elementExceedsBounds(DicomTag.pixelData.rawValue)
+                error: DicomSequenceValueParserError.elementExceedsBounds(elementTag)
             )
             offset = valueEnd
             return
@@ -1124,7 +1172,7 @@ package enum DicomSequenceValueParser {
         var fragmentIndex = 0
         while offset < end {
             try Task.checkCancellation()
-            state.recordStructuralLocation(tag: DicomTag.pixelData.rawValue)
+            state.recordStructuralLocation(tag: elementTag)
             guard offset + 8 <= end else {
                 throw DicomSequenceValueParserError.unexpectedEnd
             }
@@ -1137,7 +1185,7 @@ package enum DicomSequenceValueParser {
             guard tag == itemTag else {
                 throw DicomSequenceValueParserError.expectedItem(tag)
             }
-            state.recordStructuralLocation(tag: DicomTag.pixelData.rawValue, item: fragmentIndex)
+            state.recordStructuralLocation(tag: elementTag, item: fragmentIndex)
             try state.consumeItem()
             guard itemLength != undefinedLength else {
                 throw DicomSequenceValueParserError.unsupportedUndefinedLengthElement(tag)
@@ -1151,7 +1199,7 @@ package enum DicomSequenceValueParser {
             offset = itemEnd
             fragmentIndex += 1
         }
-        state.recordStructuralLocation(tag: DicomTag.pixelData.rawValue)
+        state.recordStructuralLocation(tag: elementTag)
         throw DicomSequenceValueParserError.missingSequenceDelimiter
     }
 

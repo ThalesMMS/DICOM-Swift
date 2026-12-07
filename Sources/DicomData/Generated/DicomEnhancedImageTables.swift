@@ -44,6 +44,9 @@ enum DicomEnhancedImageTables {
         let groupMacros: [Usage]
     }
 
+    /// The edition of PS3.3 the tables were generated from.
+    static let edition = "2026c"
+
     static let iods: [String: IOD] = makeIODs()
 
     static let tables: [String: [Row]] = makeTables()

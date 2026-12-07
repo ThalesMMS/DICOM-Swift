@@ -53,7 +53,7 @@ extension DicomDIMSEServiceSCU {
         let reader = DicomDIMSEMessageReader()
         let response = try readCommand(using: transport, association: association, reader: reader)
         try expect(response, commandField: DicomDIMSECommandField.nCreateRSP)
-        try validateSuccessStatus(response)
+        try validateSuccessOrWarningStatus(response)
         let result = operationResult(from: response)
         progress?(.completed(operation: operation, status: result.status))
         return result
@@ -102,7 +102,7 @@ extension DicomDIMSEServiceSCU {
         let reader = DicomDIMSEMessageReader()
         let response = try readCommand(using: transport, association: association, reader: reader)
         try expect(response, commandField: DicomDIMSECommandField.nSetRSP)
-        try validateSuccessStatus(response)
+        try validateSuccessOrWarningStatus(response)
         let result = operationResult(from: response)
         progress?(.completed(operation: operation, status: result.status))
         return result
@@ -166,7 +166,7 @@ extension DicomDIMSEServiceSCU {
 
         let response = try readCommand(using: transport, association: association, reader: DicomDIMSEMessageReader())
         try expect(response, commandField: DicomDIMSECommandField.nEventReportRSP)
-        try validateSuccessStatus(response)
+        try validateSuccessOrWarningStatus(response)
         let result = operationResult(from: response)
         progress?(.completed(operation: operation, status: result.status))
         return result
@@ -458,7 +458,7 @@ extension DicomDIMSEServiceSCU {
         }
         result.operations = exchange.records
         result.warnings = exchange.records.filter {
-            $0.warningMeaning != nil || ($0.status ?? 0) & 0xF000 == 0xB000 || $0.status == 0x0107 || $0.status == 0x0116
+            $0.warningMeaning != nil || $0.status.map(DicomDIMSEStatusClass.init(status:)) == .warning
                 || (($0.kind == .get || $0.kind == .delete) && ($0.status ?? 0) != 0)
         }
         for index in result.filmResults.indices {
@@ -511,7 +511,7 @@ extension DicomDIMSEServiceSCU {
         try expect(response, commandField: DicomDIMSECommandField.nActionRSP)
         _ = try readOptionalDataSet(response: response, transferSyntax: context.transferSyntax ?? .explicitVRLittleEndian,
                                     transport: transport, reader: reader)
-        try validateSuccessStatus(response)
+        try validateSuccessOrWarningStatus(response)
         return operationResult(from: response)
     }
 }

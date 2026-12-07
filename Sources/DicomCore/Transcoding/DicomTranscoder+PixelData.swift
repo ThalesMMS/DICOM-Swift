@@ -18,53 +18,15 @@ extension DicomTranscoder {
         let source = DicomTransferSyntax(uid: decoder.info(for: .transferSyntaxUID)) ?? .explicitVRLittleEndian
         let swapsByteOrder = (source == .explicitVRBigEndian) != (destination == .explicitVRBigEndian)
         if swapsByteOrder {
-            dataSet = Self.swappingWordValueByteOrder(in: dataSet)
+            dataSet = dataSet.swappingWordValueByteOrder()
         }
         if !decoder.compressedImage, swapsByteOrder,
            let width = decoder.pixelDataDescriptor.map({ $0.bitsAllocated / 8 }), width > 1,
            let element = dataSet[DicomTag.pixelData], case .bytes(let bytes) = element.value {
             dataSet.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: element.vr,
-                                         value: .bytes(Self.swappingByteOrder(of: bytes, width: width))))
+                                         value: .bytes(DicomDataSet.swappingByteOrder(of: bytes, width: width))))
         }
         return try write(dataSet, decoder: decoder, transferSyntax: destination)
-    }
-
-    /// Binary values other than Pixel Data that the data set carries as raw bytes keep the source byte order, so
-    /// between Big and Little Endian each value is swapped by its VR's unit, inside sequences too (PS3.5 7.3,
-    /// issue #3012). Values decoded to numbers are written in the destination order already.
-    static func swappingWordValueByteOrder(in dataSet: DicomDataSet) -> DicomDataSet {
-        DicomDataSet(elements: dataSet.elements.map { element in
-            switch element.value {
-            case .bytes(let bytes) where element.tag != DicomTag.pixelData.rawValue:
-                guard let width = wordWidth[element.vr] else { return element }
-                return DicomDataElement(tag: element.tag, vr: element.vr,
-                                        value: .bytes(swappingByteOrder(of: bytes, width: width)), name: element.name)
-            case .sequence(let items):
-                return DicomDataElement(tag: element.tag, vr: element.vr, value: .sequence(items.map {
-                    DicomSequenceItem(dataSet: swappingWordValueByteOrder(in: $0.dataSet))
-                }), name: element.name)
-            default:
-                return element
-            }
-        })
-    }
-
-    private static let wordWidth: [DicomVR: Int] = [.OW: 2, .OL: 4, .OF: 4, .OD: 8, .OV: 8]
-
-    /// Each `width`-byte value of `bytes` with its bytes reversed; a trailing
-    /// partial value is left as it is.
-    static func swappingByteOrder(of bytes: Data, width: Int) -> Data {
-        guard width > 1 else { return bytes }
-        var swapped = Data(bytes)
-        swapped.withUnsafeMutableBytes { raw in
-            var index = 0
-            while index + width <= raw.count {
-                var low = index, high = index + width - 1
-                while low < high { raw.swapAt(low, high); low += 1; high -= 1 }
-                index += width
-            }
-        }
-        return swapped
     }
 
     func decompressToNative(decoder: DCMDecoder, source: DicomTransferSyntax,
@@ -327,54 +289,17 @@ extension DicomTranscoder {
         extendedOffsetTable: Data?,
         extendedOffsetTableLengths: Data?
     ) {
-        let paddedFragments = fragments.map { fragment -> Data in
-            guard !fragment.count.isMultiple(of: 2) else { return fragment }
-            var padded = fragment
-            padded.append(0x00)
-            return padded
+        do {
+            return try DicomEncapsulatedPixelDataWriter.encapsulate(
+                fragments: fragments,
+                forceExtendedOffsets: forceExtendedOffsets,
+                emptyBasicOffsetTable: emptyBasicOffsetTable
+            )
+        } catch is DicomEncapsulatedPixelDataWriter.OffsetsExceedTableRange {
+            throw TranscodeError.unsupportedPixelShape(
+                reason: "Encapsulated frame offsets exceed the DICOM 64-bit table range."
+            )
         }
-        var offsets: [UInt64] = []
-        var running: UInt64 = 0
-        for fragment in paddedFragments {
-            offsets.append(running)
-            let itemLength = UInt64(fragment.count) + 8
-            let next = running.addingReportingOverflow(itemLength)
-            guard !next.overflow else {
-                throw TranscodeError.unsupportedPixelShape(
-                    reason: "Encapsulated frame offsets exceed the DICOM 64-bit table range."
-                )
-            }
-            running = next.partialValue
-        }
-        let useExtendedOffsets = forceExtendedOffsets
-            || offsets.contains { $0 > UInt64(UInt32.max) }
-        var basicOffsetTable = Data()
-        if !useExtendedOffsets, !emptyBasicOffsetTable {
-            for offset in offsets {
-                let value = UInt32(offset)
-                withUnsafeBytes(of: value.littleEndian) {
-                    basicOffsetTable.append(contentsOf: $0)
-                }
-            }
-        }
-
-        var data = Data()
-        appendItem(basicOffsetTable, to: &data)
-        for fragment in paddedFragments {
-            appendItem(fragment, to: &data)
-        }
-        // Sequence delimiter.
-        data.append(contentsOf: [0xFE, 0xFF, 0xDD, 0xE0, 0x00, 0x00, 0x00, 0x00])
-        guard useExtendedOffsets else { return (data, nil, nil) }
-        var extendedOffsets = Data()
-        var extendedLengths = Data()
-        // EOT lengths exclude item padding; offsets still include the stored items.
-        for (offset, fragment) in zip(offsets, fragments) {
-            withUnsafeBytes(of: offset.littleEndian) { extendedOffsets.append(contentsOf: $0) }
-            let length = UInt64(fragment.count)
-            withUnsafeBytes(of: length.littleEndian) { extendedLengths.append(contentsOf: $0) }
-        }
-        return (data, extendedOffsets, extendedLengths)
     }
 
     static func replaceEncapsulatedPixelData(
@@ -437,11 +362,5 @@ extension DicomTranscoder {
     /// the tags stay consistent.
     private func storedBytes(from frame: DicomDecodedFrame, decoder: DCMDecoder) throws -> Data {
         frame.storedSampleData()
-    }
-
-    private static func appendItem(_ payload: Data, to data: inout Data) {
-        data.append(contentsOf: [0xFE, 0xFF, 0x00, 0xE0])
-        withUnsafeBytes(of: UInt32(payload.count).littleEndian) { data.append(contentsOf: $0) }
-        data.append(payload)
     }
 }

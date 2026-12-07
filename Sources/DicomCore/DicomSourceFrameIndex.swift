@@ -31,6 +31,18 @@ public struct DicomSourceFrameIndex: Sendable {
     /// Single-frame storage shape; original frame count remains `frameCount`.
     public let nativeLayout: DicomPixelDataDescriptor?
     public let encapsulatedLayout: DicomEncapsulatedPixelDataDescriptor?
+    /// Issue #3362: how native Pixel Data under Bits Allocated 12 is stored, told apart by its length as
+    /// `DCMDecoder` tells it (issue #3342); nil for any other Bits Allocated. `nativeLayout` then describes the
+    /// 16-bit words the frames are read as.
+    var nativeTwelveBitStorage: NativeTwelveBitStorage?
+
+    enum NativeTwelveBitStorage: Sendable {
+        /// 16-bit words: the attribute is wrong and the frames are addressed as words.
+        case words
+        /// Packed 12-bit samples: a frame starts on a bit boundary, which is a half byte for every other frame of
+        /// an odd sample count.
+        case packed
+    }
 
     public static func build(from source: DicomByteSource, metadata: DicomSourceMetadata,
                              maximumIndexBytes: Int = 32 * 1024 * 1024,
@@ -54,11 +66,15 @@ public struct DicomSourceFrameIndex: Sendable {
         guard [.implicitVRLittleEndian, .explicitVRLittleEndian, .explicitVRBigEndian].contains(metadata.transferSyntax) else {
             throw Failure.unsupportedLayout(metadata.transferSyntax.rawValue)
         }
-        let allocated = dataSet.int(for: .bitsAllocated) ?? 0
+        let declaredAllocated = dataSet.int(for: .bitsAllocated) ?? 0
+        // Issue #3362: Bits Allocated 12 is no word size of native Pixel Data. The frames are 16-bit words, in
+        // 16-bit words already or packed 12-bit samples; which one is decided below from the value's length.
+        let allocated = declaredAllocated == 12 ? 16 : declaredAllocated
         guard [1, 8, 16, 32, 64].contains(allocated) else { throw Failure.invalidLayout }
         let floatWidth: Int? = metadata.pixelDataTag == 0x7FE00008 ? 32 : (metadata.pixelDataTag == 0x7FE00009 ? 64 : nil)
         let stored = dataSet.int(for: .bitsStored) ?? allocated
-        let highBit = dataSet.int(for: .highBit) ?? allocated - 1
+        let highBit = dataSet.int(for: .highBit).map { DicomHighBit.effective(declared: $0, bitsStored: stored) }
+            ?? allocated - 1
         guard floatWidth == nil || floatWidth == allocated,
               stored > 0, stored <= allocated, highBit >= stored - 1, highBit < allocated,
               let descriptor = DicomPixelDataDescriptor(
@@ -74,6 +90,23 @@ public struct DicomSourceFrameIndex: Sendable {
         let totalBits = descriptor.bitsPerFrame.multipliedReportingOverflow(by: frames)
         guard !totalBits.overflow else { throw Failure.invalidLayout }
         let totalBytes = totalBits.partialValue / 8 + (totalBits.partialValue % 8 == 0 ? 0 : 1)
+        if declaredAllocated == 12 {
+            guard metadata.pixelDataTag == DicomTag.pixelData.rawValue else { throw Failure.invalidLayout }
+            let packedBits = totalBits.partialValue / 16 * 12
+            let packedBytes = packedBits / 8 + (packedBits % 8 == 0 ? 0 : 1)
+            let storage: NativeTwelveBitStorage
+            if pixels.count >= totalBytes {
+                storage = .words
+            } else if metadata.transferSyntax != .explicitVRBigEndian,
+                      pixels.count == packedBytes || pixels.count == packedBytes + packedBytes % 2 {
+                storage = .packed
+            } else {
+                throw Failure.unsupportedLayout("Native Pixel Data under Bits Allocated 12 has \(pixels.count) bytes: "
+                    + "neither packed 12-bit samples (\(packedBytes) bytes) nor 16-bit words (\(totalBytes) bytes)")
+            }
+            return Self(metadata: metadata, frameCount: frames, nativeLayout: descriptor, encapsulatedLayout: nil,
+                        nativeTwelveBitStorage: storage)
+        }
         // Bytes beyond the declared frames (and the even-length pad) do not change where the frames are: they are
         // addressed from the start, as GDCM, DCMTK and pydicom read them, and reported by `excessPixelDataBytes`
         // (issue #3043). A shorter value cannot hold the frames and stays refused.
@@ -84,8 +117,8 @@ public struct DicomSourceFrameIndex: Sendable {
     /// Native Pixel Data bytes beyond the declared frames and the one pad byte of an odd length: 0 for a conformant
     /// value. A non-zero count is a typed diagnostic of a damaged or mis-described object (PS3.5 8.1.1).
     public var excessPixelDataBytes: Int {
-        guard let layout = nativeLayout, let pixels = metadata.pixelDataRange else { return 0 }
-        let bits = layout.bitsPerFrame * frameCount
+        guard let frameBits = nativeFrameBits, let pixels = metadata.pixelDataRange else { return 0 }
+        let bits = frameBits * frameCount
         let bytes = bits / 8 + (bits % 8 == 0 ? 0 : 1)
         return max(0, pixels.count - bytes - bytes % 2)
     }
@@ -96,9 +129,9 @@ public struct DicomSourceFrameIndex: Sendable {
         guard index >= 0, index < frameCount else {
             throw DicomDecodedFrameReader.ReadError.frameIndexOutOfRange(index: index, frameCount: frameCount)
         }
-        if let layout = nativeLayout, let pixels = metadata.pixelDataRange {
-            let firstBit = index * layout.bitsPerFrame
-            let lastBit = firstBit + layout.bitsPerFrame
+        if let layout = nativeLayout, let frameBits = nativeFrameBits, let pixels = metadata.pixelDataRange {
+            let firstBit = index * frameBits
+            let lastBit = firstBit + frameBits
             var first = firstBit / 8
             var end = lastBit / 8 + (lastBit % 8 == 0 ? 0 : 1)
             if layout.eightBitSamplesAreWordSwapped {
@@ -125,7 +158,13 @@ public struct DicomSourceFrameIndex: Sendable {
 
     public func packedBitOffset(forFrame index: Int) throws -> Int {
         _ = try ranges(forFrame: index)
-        return nativeLayout.map { (index * $0.bitsPerFrame) % 8 } ?? 0
+        return nativeFrameBits.map { (index * $0) % 8 } ?? 0
+    }
+
+    /// The bits one native frame takes in the Pixel Data value: the layout's, or three quarters of them when the
+    /// 16-bit words it describes are stored as packed 12-bit samples.
+    var nativeFrameBits: Int? {
+        nativeLayout.map { nativeTwelveBitStorage == .packed ? $0.bitsPerFrame / 16 * 12 : $0.bitsPerFrame }
     }
 
     /// Materializes just one raw frame. EOT lengths exclude the optional final pad byte.

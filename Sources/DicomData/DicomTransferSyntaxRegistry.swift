@@ -242,6 +242,12 @@ public struct DicomTransferSyntaxRegistryEntry: Equatable, Sendable {
         pixelEncoding == .encapsulated
     }
 
+    /// Whether reading or writing Pixel Data takes a codec step: a compressed syntax, or frames encapsulated
+    /// without compression.
+    package var needsPixelCodec: Bool {
+        isCompressed || isEncapsulated
+    }
+
     public var isLossy: Bool {
         compression.isLossy
     }
@@ -412,7 +418,7 @@ public struct DicomTransferSyntaxRegistry: Sendable {
             )
         }
 
-        if !sourceEntry.isCompressed && !destinationEntry.isCompressed {
+        if !sourceEntry.needsPixelCodec && !destinationEntry.needsPixelCodec {
             return DicomTranscodePlan(
                 source: sourceEntry,
                 destination: destinationEntry,
@@ -427,7 +433,7 @@ public struct DicomTransferSyntaxRegistry: Sendable {
             )
         }
 
-        if sourceEntry.isCompressed && !destinationEntry.isCompressed {
+        if sourceEntry.needsPixelCodec && !destinationEntry.needsPixelCodec {
             return makePlan(
                 source: sourceEntry,
                 destination: destinationEntry,
@@ -439,7 +445,7 @@ public struct DicomTransferSyntaxRegistry: Sendable {
             )
         }
 
-        if !sourceEntry.isCompressed && destinationEntry.isCompressed {
+        if !sourceEntry.needsPixelCodec && destinationEntry.needsPixelCodec {
             return makePlan(
                 source: sourceEntry,
                 destination: destinationEntry,
@@ -671,6 +677,16 @@ private extension DicomTransferSyntaxRegistry {
     static let standardEntries: [DicomTransferSyntaxRegistryEntry] = [
         native(.implicitVRLittleEndian, name: "Implicit VR Little Endian"),
         native(.explicitVRLittleEndian, name: "Explicit VR Little Endian"),
+        DicomTransferSyntaxRegistryEntry(
+            syntax: .encapsulatedUncompressedExplicitVRLittleEndian,
+            name: "Encapsulated Uncompressed Explicit VR Little Endian",
+            codec: .native,
+            compression: .none,
+            pixelEncoding: .encapsulated,
+            fragmentation: .encapsulatedFragments,
+            decoderSupport: .supported,
+            encoderSupport: .supported
+        ),
         DicomTransferSyntaxRegistryEntry(
             syntax: .deflatedExplicitVRLittleEndian,
             name: "Deflated Explicit VR Little Endian",

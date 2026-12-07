@@ -176,6 +176,45 @@ final class DicomSourceMetadataTests: XCTestCase {
         XCTAssertEqual(legacy.dataSet.string(for: .patientName), "SYNTHETIC^RANGE")
     }
 
+    /// Issue #3343: (7FE1,1060) OB with undefined length after Pixel Data (Bioclinica/Clario masking) is a run of
+    /// fragment items. It is kept opaque, and the writer puts it back as it was.
+    func test_undefinedLengthOBAfterPixelData_isKeptAsFragmentsAndRoundTrips() async throws {
+        var encoded = try DicomDataSetWriter.dataSetData(from: .init(elements: [
+            .init(tag: DicomTag.rows.rawValue, vr: .US, value: .unsignedIntegers([2])),
+            .init(tag: DicomTag.columns.rawValue, vr: .US, value: .unsignedIntegers([2])),
+            .init(tag: DicomTag.bitsAllocated.rawValue, vr: .US, value: .unsignedIntegers([8])),
+            .init(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(Data([1, 2, 3, 4])))
+        ]))
+        var trailing = Data([0xE1, 0x7F, 0x10, 0x00, 0x4C, 0x4F, 0x08, 0x00]) + Data("MASKING ".utf8)
+        var fragments = Data([0xFE, 0xFF, 0x00, 0xE0, 0x04, 0x00, 0x00, 0x00, 0xA1, 0xA2, 0xA3, 0xA4])
+        fragments += Data([0xFE, 0xFF, 0x00, 0xE0, 0x02, 0x00, 0x00, 0x00, 0xB1, 0xB2])
+        fragments += Data([0xFE, 0xFF, 0xDD, 0xE0, 0x00, 0x00, 0x00, 0x00])
+        trailing += Data([0xE1, 0x7F, 0x60, 0x10, 0x4F, 0x42, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]) + fragments
+        encoded += trailing
+
+        let dataSet = try DicomDataSetParser.dataSet(from: encoded)
+        let element = try XCTUnwrap(dataSet[0x7FE1_1060])
+        XCTAssertEqual(element.vr, .OB)
+        XCTAssertTrue(element.hasUndefinedLengthFragments)
+        XCTAssertEqual(element.value, .bytes(fragments))
+        XCTAssertEqual(dataSet.string(for: 0x7FE1_0010), "MASKING")
+        let rewritten = try DicomDataSetWriter.dataSetData(from: .init(elements: [
+            try XCTUnwrap(dataSet[0x7FE1_0010]), element
+        ]))
+        XCTAssertEqual(rewritten, trailing)
+
+        let part10 = try DicomDataSetWriter.part10Data(fromEncodedDataSet: encoded,
+                                                      transferSyntax: .explicitVRLittleEndian,
+                                                      mediaStorageSOPClassUID: "1.2.840.10008.5.1.4.1.1.7",
+                                                      mediaStorageSOPInstanceUID: "2.25.3343")
+        let metadata = try await DicomSourceMetadata.readPart10(from: DicomByteSource(data: part10))
+        XCTAssertEqual(metadata.dataSet[0x7FE1_1060], element)
+        XCTAssertEqual(metadata.pixelDataRange?.count, 4)
+
+        // Without its delimiter the element is still refused.
+        XCTAssertThrowsError(try DicomDataSetParser.dataSet(from: encoded.dropLast(8)))
+    }
+
     private func fixtureData() throws -> (part10: Data, dataset: Data) {
         let dataset = DicomDataSet(elements: [
             .init(tag: DicomTag.sopClassUID.rawValue, vr: .UI, value: .strings(["1.2.840.10008.5.1.4.1.1.7"])),

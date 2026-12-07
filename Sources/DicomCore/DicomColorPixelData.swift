@@ -666,7 +666,8 @@ extension DCMDecoder {
             planarConfiguration: descriptor?.planarConfiguration ?? intValue(for: .planarConfiguration),
             bitsAllocated: descriptor?.bitsAllocated ?? bitDepth,
             bitsStored: descriptor?.bitsStored ?? intValue(for: .bitsStored) ?? bitDepth,
-            highBit: descriptor?.highBit ?? intValue(for: .highBit) ?? max(0, bitDepth - 1),
+            highBit: descriptor?.highBit ?? DicomHighBit.effective(
+                declared: intValue(for: .highBit), bitsStored: intValue(for: .bitsStored) ?? bitDepth),
             pixelRepresentation: descriptor?.pixelRepresentation ?? pixelRepresentation,
             paletteColorLookupTable: makePaletteColorLookupTableUnsafe(),
             iccProfile: dataSet.element(for: .iccProfile)?.bytesValue

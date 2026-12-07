@@ -134,8 +134,8 @@ public struct DicomTranscoder: Sendable {
 
         case .decompress:
             try validateDecompressionDestination(source: source, destination: destination)
-            if source == .deflatedImageFrameCompression {
-                return try inflateDeflatedFramesToNative(decoder: decoder, destination: destination)
+            if DicomNativeFrameFragmentCodec.handles(source) {
+                return try inflateDeflatedFramesToNative(decoder: decoder, source: source, destination: destination)
             }
             return try decompressToNative(decoder: decoder, source: source, destination: destination)
 
@@ -144,8 +144,8 @@ public struct DicomTranscoder: Sendable {
                 let descriptor = try prepareRLEDescriptor(decoder: decoder, source: source, intent: .reversible)
                 return try compressToRLESynchronously(decoder: decoder, source: source, descriptor: descriptor)
             }
-            if destination == .deflatedImageFrameCompression {
-                let descriptor = try prepareDeflatedFramesDescriptor(decoder: decoder, source: source, intent: .reversible)
+            if DicomNativeFrameFragmentCodec.handles(destination) {
+                let descriptor = try prepareDeflatedFramesDescriptor(decoder: decoder, source: source, destination: destination, intent: .reversible)
                 return try compressToDeflatedFramesSynchronously(decoder: decoder, source: source, descriptor: descriptor)
             }
             guard destination == .jpegLSLossless else {
@@ -186,8 +186,8 @@ public struct DicomTranscoder: Sendable {
             try Task.checkCancellation()
             return output
         case .decompress:
-            if source == .deflatedImageFrameCompression {
-                return try inflateDeflatedFramesToNative(decoder: decoder, destination: destination)
+            if DicomNativeFrameFragmentCodec.handles(source) {
+                return try inflateDeflatedFramesToNative(decoder: decoder, source: source, destination: destination)
             }
             return try await decompressToNative(decoder: decoder, source: source, destination: destination, environment: environment)
         case .jpegLS(let descriptor):

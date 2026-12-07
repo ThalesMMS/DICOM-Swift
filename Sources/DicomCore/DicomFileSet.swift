@@ -39,10 +39,20 @@ public enum DicomFileSet {
         .union(DicomEncapsulatedDocumentModules.Profile.allCases.map(\.rawValue))
         .union(["1.2.840.10008.5.1.4.1.1.88.11", "1.2.840.10008.5.1.4.1.1.66.1", "1.2.840.10008.5.1.4.1.1.66.5",
                 "1.2.840.10008.5.1.4.1.1.481.2", "1.2.840.10008.5.1.4.1.1.481.3", "1.2.840.10008.5.1.4.1.1.481.5"])
+        .union(waveformPresentationSOPClassUIDs)
+
+    /// Waveform Presentation State and Waveform Acquisition Presentation State Storage (Sup 236).
+    private static let waveformPresentationSOPClassUIDs: Set<String> = [
+        "1.2.840.10008.5.1.4.1.1.9.100.1", "1.2.840.10008.5.1.4.1.1.9.100.2"
+    ]
 
     public static func recordProfile(forSOPClassUID uid: String) -> RecordProfile? {
         let ps = DicomPresentationStateModules.Profile(rawValue: uid) != nil
         if ps { return .init(recordType: "PRESENTATION", directoryComponent: "PS", keyTags: [0x00700082, 0x00700083, 0x00700080, 0x00700081, 0x00700084, 0x00081115, 0x00700402]) }
+        if waveformPresentationSOPClassUIDs.contains(uid) {
+            return .init(recordType: "WF PRESENTATION", directoryComponent: "WFPS",
+                         keyTags: [0x00700082, 0x00700083, 0x00700080, 0x00700081, 0x00700084, 0x00081115])
+        }
         switch uid {
         case "1.2.840.10008.5.1.4.1.1.88.59":
             return .init(recordType: "KEY OBJECT DOC", directoryComponent: "KO", keyTags: [0x00080023, 0x00080033, 0x0040A043])
@@ -161,6 +171,8 @@ public enum DicomFileSet {
             let blending = record.referencedSOPClassUID == DicomPresentationStateModules.Profile.blending.rawValue
             if tag == 0x00081115, blending { continue }
             if tag == 0x00700402, !blending, !dataSet.contains(tag) { continue }
+            // WF PRESENTATION: Content Creator's Name is Type 3 and Referenced Series Sequence Type 1C.
+            if profile.recordType == "WF PRESENTATION", [0x00700084, 0x00081115].contains(tag), !dataSet.contains(tag) { continue }
             if tag == 0x0040E001, record.referencedSOPClassUID != DicomEncapsulatedDocumentModules.Profile.cda.rawValue { continue }
             let type2 = [0x00700081, 0x00700084, 0x30060008, 0x30060009, 0x300A0006, 0x300A0007].contains(tag)
                 || profile.recordType == "ENCAP DOC" && [0x00080023, 0x00080033, 0x00420010, 0x0040A043].contains(tag)

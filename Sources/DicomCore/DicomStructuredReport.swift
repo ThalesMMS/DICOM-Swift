@@ -17,19 +17,25 @@ public struct DicomKeyObjectReference: Equatable, Hashable, Sendable {
     public let referencedSOPClassUID: String?
     public let referencedSOPInstanceUID: String?
     public let referencedFrameNumbers: [Int]
+    /// Retrieve URL (0008,1190) of the series item in the Hierarchical Series Reference Macro (CP-2595).
+    public let retrieveURL: String?
+
+    static let retrieveURLTag = 0x0008_1190
 
     public init(
         studyInstanceUID: String? = nil,
         seriesInstanceUID: String? = nil,
         referencedSOPClassUID: String?,
         referencedSOPInstanceUID: String?,
-        referencedFrameNumbers: [Int] = []
+        referencedFrameNumbers: [Int] = [],
+        retrieveURL: String? = nil
     ) {
         self.studyInstanceUID = studyInstanceUID?.dicomSRNonEmptyValue
         self.seriesInstanceUID = seriesInstanceUID?.dicomSRNonEmptyValue
         self.referencedSOPClassUID = referencedSOPClassUID?.dicomSRNonEmptyValue
         self.referencedSOPInstanceUID = referencedSOPInstanceUID?.dicomSRNonEmptyValue
         self.referencedFrameNumbers = referencedFrameNumbers
+        self.retrieveURL = retrieveURL?.dicomSRNonEmptyValue
     }
 
     public var sourceImageReference: DicomSourceImageReference {
@@ -434,7 +440,7 @@ public struct DicomSRDocument: Equatable, Sendable {
             let contextual = selected.isEmpty ? [evidence] : selected.map {
                 DicomKeyObjectReference(studyInstanceUID: evidence.studyInstanceUID, seriesInstanceUID: evidence.seriesInstanceUID,
                     referencedSOPClassUID: $0.referencedSOPClassUID, referencedSOPInstanceUID: $0.referencedSOPInstanceUID,
-                    referencedFrameNumbers: $0.referencedFrameNumbers)
+                    referencedFrameNumbers: $0.referencedFrameNumbers, retrieveURL: evidence.retrieveURL)
             }
             for reference in contextual where seenReferences.insert(reference).inserted { result.append(reference) }
         }
@@ -758,10 +764,14 @@ public enum DicomStructuredReportBuilder {
                     referencedSOPDataSet($0, includeFrameNumbers:
                         !representedImages.contains(DicomSourceImageReferenceIdentity($0.sourceImageReference)))
                 }
-                return DicomDataSet(elements: [
+                var series = DicomDataSet(elements: [
                     string(.seriesInstanceUID, vr: .UI, seriesUID),
                     sequence(.referencedSOPSequence, sopItems)
                 ])
+                if let url = (groupedBySeries[seriesUID] ?? []).lazy.compactMap(\.retrieveURL).first {
+                    series.set(.init(tag: DicomKeyObjectReference.retrieveURLTag, vr: .UR, value: .strings([url])))
+                }
+                return series
             }
             return DicomDataSet(elements: [
                 string(.studyInstanceUID, vr: .UI, studyUID),
@@ -942,8 +952,9 @@ enum DicomSRParser {
             let studyUID = studyItem.dataSet.string(for: .studyInstanceUID)
             return studyItem.dataSet.sequenceItems(for: .referencedSeriesSequence).flatMap { seriesItem in
                 let seriesUID = seriesItem.dataSet.string(for: .seriesInstanceUID)
+                let retrieveURL = seriesItem.dataSet.string(for: DicomKeyObjectReference.retrieveURLTag)
                 return seriesItem.dataSet.sequenceItems(for: .referencedSOPSequence).map {
-                    keyObjectReference(from: $0.dataSet, studyUID: studyUID, seriesUID: seriesUID)
+                    keyObjectReference(from: $0.dataSet, studyUID: studyUID, seriesUID: seriesUID, retrieveURL: retrieveURL)
                 }
             }
         }
@@ -1125,8 +1136,9 @@ enum DicomSRParser {
             let studyUID = studyItem.dataSet.string(for: .studyInstanceUID)
             return studyItem.dataSet.sequenceItems(for: .referencedSeriesSequence).flatMap { seriesItem in
                 let seriesUID = seriesItem.dataSet.string(for: .seriesInstanceUID)
+                let retrieveURL = seriesItem.dataSet.string(for: DicomKeyObjectReference.retrieveURLTag)
                 return seriesItem.dataSet.sequenceItems(for: .referencedSOPSequence).map {
-                    keyObjectReference(from: $0.dataSet, studyUID: studyUID, seriesUID: seriesUID)
+                    keyObjectReference(from: $0.dataSet, studyUID: studyUID, seriesUID: seriesUID, retrieveURL: retrieveURL)
                 }
             }
         }.removingDuplicateSRElements()
@@ -1135,14 +1147,16 @@ enum DicomSRParser {
     private static func keyObjectReference(
         from dataSet: DicomDataSet,
         studyUID: String?,
-        seriesUID: String?
+        seriesUID: String?,
+        retrieveURL: String?
     ) -> DicomKeyObjectReference {
         DicomKeyObjectReference(
             studyInstanceUID: studyUID,
             seriesInstanceUID: seriesUID,
             referencedSOPClassUID: dataSet.string(for: .referencedSOPClassUID),
             referencedSOPInstanceUID: dataSet.string(for: .referencedSOPInstanceUID),
-            referencedFrameNumbers: dataSet.ints(for: .referencedFrameNumber)
+            referencedFrameNumbers: dataSet.ints(for: .referencedFrameNumber),
+            retrieveURL: retrieveURL
         )
     }
 

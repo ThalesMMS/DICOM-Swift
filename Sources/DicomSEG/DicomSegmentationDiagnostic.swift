@@ -1,6 +1,6 @@
 //
 //  DicomSegmentationDiagnostic.swift
-//  DicomCore
+//  DicomSEG
 //
 //  PHI-free parser findings. Frame and segment indexes are zero-based sequence indexes.
 //

@@ -1,6 +1,6 @@
 //
 //  DicomLabelmapPlane.swift
-//  DicomCore
+//  DicomSEG
 //
 //  Stored labels of one LABELMAP frame, kept at the width the object uses: 8 bits for up to 255
 //  labels, 16 bits above. Keeping the stored width halves the memory of a typical label map;

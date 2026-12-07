@@ -298,7 +298,10 @@ public struct DicomSourceMetadata: Sendable {
             }
             if syntax.isExplicitVR {
                 let vr = bytes.withUnsafeBytes { String(decoding: $0[4..<6], as: UTF8.self) }
-                if DicomVR(code: vr)?.uses32BitLength == true { bytes.append(try await readBytes(4)) }
+                let long = DicomVR(code: vr)?.uses32BitLength ?? bytes.withUnsafeBytes {
+                    DicomVR.unknownExplicitLayout(first: $0[4], second: $0[5], following: ($0[6], $0[7])) == .longLength
+                }
+                if long { bytes.append(try await readBytes(4)) }
             }
             let value = try DicomSequenceValueParser.readElementHeader(bytes, offset: &cursor, tag: tag,
                                                                       littleEndian: little, explicitVR: syntax.isExplicitVR)
@@ -311,6 +314,18 @@ public struct DicomSourceMetadata: Sendable {
                 let value = try await readMetadataBytes(Int(header.length))
                 try append(value, to: &output)
                 return
+            }
+            if header.vr == .OB || header.vr == .OW {
+                // Fragment items outside Pixel Data are copied whole, as the parser keeps them (issue #3343).
+                while true {
+                    let item = try await self.header(syntax: syntax)
+                    try append(item.bytes, to: &output)
+                    if item.tag == 0xFFFEE0DD, item.length == 0 { return }
+                    guard item.tag == 0xFFFEE000, item.length != UInt32.max else {
+                        throw DicomSequenceValueParserError.invalidBounds
+                    }
+                    try append(try await readMetadataBytes(Int(item.length)), to: &output)
+                }
             }
             guard header.vr == .SQ || header.vr == .UN else {
                 throw DicomSequenceValueParserError.unsupportedUndefinedLengthElement(header.tag)

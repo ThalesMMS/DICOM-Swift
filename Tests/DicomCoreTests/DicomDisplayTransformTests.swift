@@ -196,6 +196,22 @@ final class DicomDisplayTransformTests: XCTestCase {
         XCTAssertEqual(profile.displayValue(forStoredPixelValue: 3, selection: .voiLUT(index: 0)), 255)
     }
 
+    func test_voiLUT_nonFiniteOrOutOfRangeModalityValue_yieldsNoResultInsteadOfTrapping() throws {
+        let lut = DicomLookupTable(
+            descriptor: try XCTUnwrap(DicomLUTDescriptor(storedEntryCount: 4, firstMappedValue: 1, bitsPerEntry: 8)),
+            explanation: nil, lutType: nil, data: [0, 64, 128, 255])
+        for slope in [Double.infinity, -.infinity, .nan, 1e300] {
+            let profile = DicomDisplayTransformProfile(
+                rescaleParameters: RescaleParameters(intercept: 0, slope: slope), voiLUTs: [lut])
+            XCTAssertNil(profile.displayValue(forStoredPixelValue: 2, selection: .voiLUT(index: 0)), "slope \(slope)")
+        }
+        let modality = DicomDisplayTransformProfile(modalityLUTs: [lut], voiLUTs: [lut])
+        XCTAssertNil(modality.displayValue(forStoredPixelValue: 1e300, selection: .voiLUT(index: 0)))
+        // The largest representable inputs clamp to the table ends instead of overflowing the index.
+        XCTAssertEqual(lut.value(for: .min), 0)
+        XCTAssertEqual(lut.value(for: .max), 255)
+    }
+
     func testMonochromeAndPresentationShapeInvertDisplayValue() throws {
         let monochromeURL = try makeTemporaryDICOM(
             pixelValues: [0, 50, 100],

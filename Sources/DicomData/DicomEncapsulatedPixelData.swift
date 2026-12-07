@@ -1,6 +1,6 @@
 //
 //  DicomEncapsulatedPixelData.swift
-//  DicomCore
+//  DicomData
 //
 //  Parses encapsulated pixel fragments and resolves the fragment ranges belonging to each frame.
 //
@@ -274,12 +274,12 @@ public struct DicomEncapsulatedPixelDataParser: Sendable {
 }
 
 extension DicomEncapsulatedPixelDataParser {
-    static let itemTag = 0xFFFEE000
-    static let sequenceDelimiterTag = 0xFFFEE0DD
-    static let itemHeaderLength = 8
-    static let undefinedLength = 0xFFFFFFFF
+    package static let itemTag = 0xFFFEE000
+    package static let sequenceDelimiterTag = 0xFFFEE0DD
+    package static let itemHeaderLength = 8
+    package static let undefinedLength = 0xFFFFFFFF
 
-    static func readTag(_ data: Data, at offset: Int) throws -> Int {
+    package static func readTag(_ data: Data, at offset: Int) throws -> Int {
         guard let group = data.dicomIntegerIfPresent(
                   at: offset,
                   as: UInt16.self,
@@ -295,7 +295,7 @@ extension DicomEncapsulatedPixelDataParser {
         return (Int(group) << 16) | Int(element)
     }
 
-    static func readUInt32(_ data: Data, at offset: Int) throws -> UInt32 {
+    package static func readUInt32(_ data: Data, at offset: Int) throws -> UInt32 {
         guard let value = data.dicomIntegerIfPresent(
             at: offset,
             as: UInt32.self,
@@ -306,7 +306,7 @@ extension DicomEncapsulatedPixelDataParser {
         return value
     }
 
-    static func readUInt32Values(
+    package static func readUInt32Values(
         _ data: Data,
         diagnostics: inout [DicomEncapsulatedPixelDataDiagnostic]
     ) -> [UInt32] {
@@ -323,7 +323,7 @@ extension DicomEncapsulatedPixelDataParser {
         }
     }
 
-    static func readUInt64Values(
+    package static func readUInt64Values(
         _ data: Data,
         label: String,
         diagnostics: inout [DicomEncapsulatedPixelDataDiagnostic]
@@ -340,15 +340,15 @@ extension DicomEncapsulatedPixelDataParser {
         }
     }
 
-    static func readUInt32Value(_ data: Data, at offset: Int) -> UInt32 {
+    package static func readUInt32Value(_ data: Data, at offset: Int) -> UInt32 {
         data.dicomIntegerIfPresent(at: offset, as: UInt32.self, littleEndian: true) ?? 0
     }
 
-    static func readUInt64Value(_ data: Data, at offset: Int) -> UInt64 {
+    package static func readUInt64Value(_ data: Data, at offset: Int) -> UInt64 {
         data.dicomIntegerIfPresent(at: offset, as: UInt64.self, littleEndian: true) ?? 0
     }
 
-    static func extendedOffsetTable(
+    package static func extendedOffsetTable(
         offsetsData: Data?,
         lengthsData: Data?,
         diagnostics: inout [DicomEncapsulatedPixelDataDiagnostic]
@@ -375,7 +375,7 @@ extension DicomEncapsulatedPixelDataParser {
         return DicomExtendedOffsetTable(offsets: offsets, lengths: lengths)
     }
 
-    static func mapFrames(
+    package static func mapFrames(
         data: Data,
         numberOfFrames: Int,
         fragments: [DicomEncapsulatedPixelDataFragment],
@@ -467,12 +467,12 @@ extension DicomEncapsulatedPixelDataParser {
         return []
     }
 
-    /// Issue #2814: frames delimited by their codestream markers when no offset table maps them. A frame starts at
+    /// Frames delimited by their codestream markers when no offset table maps them. A frame starts at
     /// a fragment that opens with SOI (FFD8, JPEG and JPEG-LS) or SOC (FF4F, JPEG 2000 and HTJ2K) right after a
     /// fragment that closes with EOI/EOC (FFD9, before at most one pad byte). RLE fragments, whose header never
     /// starts with FF, are not grouped: PS3.5 gives each RLE frame one fragment. Nil when the first fragment opens
     /// no codestream.
-    static func groupByCodestreamMarkers(data: Data, fragments: [DicomEncapsulatedPixelDataFragment]) -> [[Int]]? {
+    package static func groupByCodestreamMarkers(data: Data, fragments: [DicomEncapsulatedPixelDataFragment]) -> [[Int]]? {
         func byte(_ offset: Int) -> UInt8 { data[data.startIndex + offset] }
         func opensCodestream(_ range: Range<Int>) -> Bool {
             range.count >= 2 && byte(range.lowerBound) == 0xFF
@@ -495,7 +495,7 @@ extension DicomEncapsulatedPixelDataParser {
         return frames
     }
 
-    static func mapUsingOffsets(
+    package static func mapUsingOffsets(
         _ offsets: [UInt64],
         fragmentCount: Int,
         fragmentIndexByRelativeItemOffset: [Int: Int],
@@ -552,7 +552,7 @@ extension DicomEncapsulatedPixelDataParser {
         return frameFragments
     }
 
-    static func validateExtendedLengths(
+    package static func validateExtendedLengths(
         _ lengths: [UInt64],
         data: Data,
         frameFragments: [[Int]],

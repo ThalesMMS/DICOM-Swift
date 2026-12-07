@@ -21,6 +21,10 @@ public struct DicomRealWorldValueMap: Equatable, Hashable, Sendable {
     /// False for a linear item without Real World Value First/Last Value Mapped (Type 1, but absent from Philips
     /// MR conversions): it covers every stored value, as GDCM reads it (Isis issue #2842).
     public let declaresMappedRange: Bool
+    /// Double Float Real World Value First/Last Value Mapped (0040,9214)/(0040,9213): the range of a linear map
+    /// over Float or Double Float Pixel Data, which replaces the integer pair (PS3.3 C.7.6.16.2.11.1). When set,
+    /// `firstMappedValue` and `lastMappedValue` are not the declared range.
+    public let doubleFloatMappedRange: ClosedRange<Double>?
 
     public init?(label: String?,
                  explanation: String?,
@@ -30,8 +34,15 @@ public struct DicomRealWorldValueMap: Equatable, Hashable, Sendable {
                  intercept: Double?,
                  slope: Double?,
                  lutData: [Double],
-                 declaresMappedRange: Bool = true) {
+                 declaresMappedRange: Bool = true,
+                 doubleFloatMappedRange: ClosedRange<Double>? = nil) {
         guard firstMappedValue <= lastMappedValue else { return nil }
+        // The double float range belongs to the linear form: a LUT is indexed by integer stored values.
+        if let doubleFloatMappedRange {
+            guard lutData.isEmpty, doubleFloatMappedRange.lowerBound.isFinite,
+                  doubleFloatMappedRange.upperBound.isFinite else { return nil }
+        }
+        self.doubleFloatMappedRange = doubleFloatMappedRange
         if !lutData.isEmpty {
             let (span, overflowed) = lastMappedValue.subtractingReportingOverflow(firstMappedValue)
             guard !overflowed, span == lutData.count - 1 else { return nil }
@@ -52,6 +63,13 @@ public struct DicomRealWorldValueMap: Equatable, Hashable, Sendable {
         let declared = dataSet.int(for: .realWorldValueFirstValueMapped)
             .flatMap { first in dataSet.int(for: .realWorldValueLastValueMapped).map { (first, $0) } }
         let lutData = dataSet.floats(for: .realWorldValueLUTData)
+        // The double float pair stands in for the integer pair when that is absent (issue #3330).
+        var doubleDeclared: ClosedRange<Double>?
+        if declared == nil, let first = dataSet.float(for: .doubleFloatRealWorldValueFirstValueMapped),
+           let last = dataSet.float(for: .doubleFloatRealWorldValueLastValueMapped) {
+            guard first <= last else { return nil }
+            doubleDeclared = first...last
+        }
         // A LUT needs its first value; a complete linear item without a range maps any stored value.
         guard declared != nil || (lutData.isEmpty && dataSet.float(for: .realWorldValueSlope) != nil
                                   && dataSet.float(for: .realWorldValueIntercept) != nil) else {
@@ -69,7 +87,8 @@ public struct DicomRealWorldValueMap: Equatable, Hashable, Sendable {
             intercept: dataSet.float(for: .realWorldValueIntercept),
             slope: dataSet.float(for: .realWorldValueSlope),
             lutData: lutData,
-            declaresMappedRange: declared != nil
+            declaresMappedRange: declared != nil || doubleDeclared != nil,
+            doubleFloatMappedRange: doubleDeclared
         )
     }
 
@@ -81,14 +100,29 @@ public struct DicomRealWorldValueMap: Equatable, Hashable, Sendable {
             return minimum...maximum
         }
         guard let intercept, let slope, intercept.isFinite, slope.isFinite else { return nil }
-        let first = slope * Double(firstMappedValue) + intercept
-        let last = slope * Double(lastMappedValue) + intercept
+        let first = slope * (doubleFloatMappedRange?.lowerBound ?? Double(firstMappedValue)) + intercept
+        let last = slope * (doubleFloatMappedRange?.upperBound ?? Double(lastMappedValue)) + intercept
         guard first.isFinite, last.isFinite else { return nil }
         return min(first, last)...max(first, last)
     }
 
     public func contains(storedPixelValue: Int) -> Bool {
-        firstMappedValue...lastMappedValue ~= storedPixelValue
+        if let doubleFloatMappedRange { return doubleFloatMappedRange.contains(Double(storedPixelValue)) }
+        return firstMappedValue...lastMappedValue ~= storedPixelValue
+    }
+
+    /// Whether a Float or Double Float Pixel Data sample lies in the mapped range.
+    public func contains(storedValue: Double) -> Bool {
+        if let doubleFloatMappedRange { return doubleFloatMappedRange.contains(storedValue) }
+        return Double(firstMappedValue)...Double(lastMappedValue) ~= storedValue
+    }
+
+    /// The physical value of a Float or Double Float Pixel Data sample; linear maps only.
+    public func physicalValue(forStoredValue storedValue: Double) -> Double? {
+        guard lutData.isEmpty, contains(storedValue: storedValue),
+              let intercept, let slope, intercept.isFinite, slope.isFinite else { return nil }
+        let value = slope * storedValue + intercept
+        return value.isFinite ? value : nil
     }
 
     public func physicalValue(forStoredPixelValue storedPixelValue: Int) -> Double? {

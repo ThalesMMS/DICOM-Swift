@@ -121,6 +121,17 @@ public struct DicomDecodedFrameMetadata: Equatable, Sendable {
     public let nominalScannedPixelSpacing: [Double]
     /// Pixel Spacing Calibration Type (0028,0A02), when present.
     public let pixelSpacingCalibrationType: String?
+    /// The pixel attributes the decoder read differently from how the file declares them (issue #3342).
+    public let dataCorrections: [DicomPixelDataCorrection]
+
+    /// Whether the samples went through an irreversible step: a lossy transfer syntax, or a Photometric
+    /// Interpretation whose chroma is subsampled or irreversibly transformed (YBR_FULL_422, YBR_PARTIAL_422,
+    /// YBR_PARTIAL_420, YBR_ICT), as GDCM reports it. Halved chroma is a loss whatever the syntax (issue #3328).
+    public var isLossy: Bool {
+        let photometric = photometricInterpretation.trimmingCharacters(in: .whitespaces).uppercased()
+        return DicomTransferSyntax(uid: transferSyntaxUID)?.isLossy == true
+            || ["YBR_FULL_422", "YBR_PARTIAL_422", "YBR_PARTIAL_420", "YBR_ICT"].contains(photometric)
+    }
 }
 
 /// One decoded frame: typed pixels plus renderer-facing metadata.
@@ -1412,7 +1423,9 @@ public struct DicomDecodedFrameReader: Sendable {
             }
             // RLE and other word-preserving backends return the stored words: keep only Bits Stored, at bit 0.
             pixels = .rgb16(interleaved: Self.rightAligned(interleaved, bitsStored: bitsStored ?? 16,
-                                                           highBit: decoder.intValue(for: Int(DicomTag.highBit.rawValue))))
+                                                           highBit: decoder.intValue(for: Int(DicomTag.highBit.rawValue)).map {
+                                                               DicomHighBit.effective(declared: $0, bitsStored: bitsStored ?? 16)
+                                                           }))
             rightAligned = true
         }
         return DicomDecodedFrame(
@@ -1478,7 +1491,8 @@ public struct DicomDecodedFrameReader: Sendable {
             columns: decoder.width,
             bitsAllocated: bitsAllocated,
             bitsStored: bitsStored,
-            highBit: decoder.intValue(for: Int(DicomTag.highBit.rawValue)) ?? max(0, bitsStored - 1),
+            highBit: DicomHighBit.effective(declared: decoder.intValue(for: Int(DicomTag.highBit.rawValue)),
+                                            bitsStored: bitsStored),
             pixelRepresentation: decoder.pixelRepresentationTagValue,
             samplesPerPixel: decoder.samplesPerPixel,
             photometricInterpretation: decoder.photometricInterpretation,
@@ -1561,7 +1575,8 @@ public struct DicomDecodedFrameReader: Sendable {
             bitsAllocated: bitsAllocated,
             bitsStored: bitsStored,
             highBit: redefinesBits || rightAlignsStoredBits ? bitsStored - 1
-                : decoder.intValue(for: Int(DicomTag.highBit.rawValue)) ?? max(0, bitsStored - 1),
+                : DicomHighBit.effective(declared: decoder.intValue(for: Int(DicomTag.highBit.rawValue)),
+                                         bitsStored: bitsStored),
             pixelRepresentation: decoder.pixelRepresentationTagValue,
             samplesPerPixel: decoder.samplesPerPixel,
             photometricInterpretation: decoder.photometricInterpretation,
@@ -1588,7 +1603,8 @@ public struct DicomDecodedFrameReader: Sendable {
             pixelSpacing: frameSpacing ?? decimals(for: DicomTag.pixelSpacing.rawValue),
             imagerPixelSpacing: decimals(for: 0x0018_1164),
             nominalScannedPixelSpacing: decimals(for: 0x0018_2010),
-            pixelSpacingCalibrationType: optionalString(for: 0x0028_0A02)
+            pixelSpacingCalibrationType: optionalString(for: 0x0028_0A02),
+            dataCorrections: decoder.pixelDataCorrections
         )
     }
 
@@ -1698,6 +1714,7 @@ public struct DicomDecodedFrameReader: Sendable {
         case .nativeJPEGLossless: return "native-jpeg-lossless"
         case .nativeRLELossless: return "native-rle-lossless"
         case .nativeDeflatedFrames: return "native-deflated-frames"
+        case .nativeEncapsulatedUncompressed: return "native-encapsulated-uncompressed"
         case .nativeJPEGLS: return DicomCodecBackendIdentifier.charLSCPU.rawValue
         case .nativeJPEGExtended: return "native-jpeg-extended"
         case .nativeJPEG: return DicomCodecBackendIdentifier.jpegSwift.rawValue

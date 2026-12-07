@@ -44,7 +44,7 @@ extension DicomDIMSEServiceSCU {
         let reader = DicomDIMSEMessageReader()
         let response = try readCommand(using: transport, association: association, reader: reader)
         try expect(response, commandField: DicomDIMSECommandField.cEchoRSP)
-        try validateSuccessStatus(response)
+        try validateSuccessOrWarningStatus(response)
         let result = operationResult(from: response)
         progress?(.completed(operation: operation, status: result.status))
         return result

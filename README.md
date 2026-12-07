@@ -134,8 +134,8 @@ highest stored numeric version, and arriving studies clear their pending referen
   deterministic `DicomDataSetParseError` failures when a limit is exceeded
 - `DicomDataSetParser.read` adds strict VR/VM/encoding checks and bounded scalar recovery with owned UN bytes;
   `DCMDictionary(extendingWith:)` accepts public extensions without shadowing standard definitions, while
-  `DicomPrivateDictionary` resolves creator/block/item scope. The 5,274 standard definitions are generated from
-  a pinned, licensed DICOM 2024d source; run `python3 Scripts/Dictionary/generate_dictionary.py --check` offline.
+  `DicomPrivateDictionary` resolves creator/block/item scope. The 5,354 standard definitions (DICOM 2026e) are
+  generated from a pinned, licensed DICOM 2024d source and an own PS3.6 2026e supplement; run `python3 Scripts/Dictionary/generate_dictionary.py --check` offline.
   The writer preserves all 34 standard VRs and rejects lossy text/numeric conversion. See
   [dataset fidelity](DISTRIBUTION.md) for tested syntax profiles and remaining qualification limits.
   Validated ISO 2022 conversion checks declared escapes, PN and item boundaries, and single-byte/Japanese/Korean/Chinese
@@ -330,6 +330,13 @@ highest stored numeric version, and arriving studies clear their pending referen
   decodes RLE (including unambiguous packed/byte BINARY), frame-deflated, JPEG-LS Lossless, reversible JPEG 2000
   (`.90/.91`) and HTJ2K Lossless (`.201/.202`) SEG frames one at a time as stored values. Unsupported or lossy
   encodings return diagnostics and no frames (Isis issues #2513, #2520)
+- `DicomSegmentationReader` (product `DicomSEG`) reads a Segmentation or Label Map Segmentation Part 10 file without
+  the file decoder: `segmentation(contentsOf:)` with native, RLE Lossless and deflated frames, and
+  `description(contentsOf:)` for the segments, grid, references and per-frame planes without reading the Pixel Data
+- `DicomSegmentation.labelVolume()` assembles the frames into one `DicomLabelVolume` on sorted planes (stored labels of
+  a LABELMAP, segment numbers of BINARY frames, FRACTIONAL frames from half the maximum up), with its geometry and
+  diagnostics for filled planes, uneven spacing and overlap; `DicomLabelVolume.labelMapSegmentation(segments:frameOfReferenceUID:...)`
+  gives the Label Map Segmentation that stores a volume, one frame per plane
 - `DicomSegmentationBuilder.binaryPlan(forLabelmap:)` and
   `binaryDataSet(convertingLabelmap:plan:studyInstanceUID:seriesInstanceUID:sopInstanceUID:contentLabel:options:)`
   turn a LABELMAP segmentation into BINARY Segmentation Storage for a receiver without Label Map Segmentation
@@ -397,6 +404,7 @@ highest stored numeric version, and arriving studies clear their pending referen
   - RLE keeps one fragment per frame;
   - a grouping that does not match Number of Frames is refused as `unusableFrameMap` (issue #2814).
 - Deflated Explicit VR Little Endian dataset read/write support through zlib
+- Encapsulated Uncompressed Explicit VR Little Endian (1.2.840.10008.1.2.1.98) read, write and transcode to and from native: each frame is its native bytes in one fragment
 - Native JPEG Lossless decoding (Process 14, all selection values 0-7) for transfer syntaxes 1.2.840.10008.1.2.4.57 and 1.2.840.10008.1.2.4.70
 - Own sequential JPEG decode supports separate and mixed component scans, per-scan Huffman/restart state and odd block grids; full/reduced pixels match the interleaved equivalent, including `.50`/`.111` recompression routes ([qualification](DISTRIBUTION.md)).
 - Own JPEG SOF0/SOF1/SOF2/SOF3 support through the internal DicomJPEG target, with incorporated-source attribution and current profile qualification; the earlier external JLISwift candidate review remains historical evidence
@@ -610,7 +618,7 @@ Add to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.0.0")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.0")
 ]
 ```
 
@@ -841,7 +849,7 @@ See [USAGE_EXAMPLES.md](USAGE_EXAMPLES.md#type-safe-value-types-v2-apis) for det
 
 1. File -> Add Packages...
 2. Paste `https://github.com/ThalesMMS/DICOM-Swift.git`
-3. Select version `4.0.0` or later
+3. Select version `4.1.0` or later
 4. Add Package
 
 ### Via Package.swift
@@ -849,7 +857,7 @@ See [USAGE_EXAMPLES.md](USAGE_EXAMPLES.md#type-safe-value-types-v2-apis) for det
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.0.0")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.0")
 ],
 targets: [
     .target(
@@ -1400,7 +1408,7 @@ Add DicomSwiftUI to your SwiftUI project:
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.0.0")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.0")
 ],
 targets: [
     .target(
@@ -1730,7 +1738,11 @@ See [Examples/DicomSwiftUIExample/README.md](Examples/DicomSwiftUIExample/README
 `DicomData` owns typed datasets, dictionary resources, text encoding, bounded
 metadata parsing, dataset/Part 10 writing and the declarative syntax catalog.
 `DicomCodecs` contains the own raw JPEG Extended implementation. `DicomObjects`
-contains coded concepts and waveform models/authoring. `DicomNetwork` contains
+contains coded concepts, frame geometry values and waveform models/authoring.
+`DicomSEG` contains the Segmentation and Label Map Segmentation model, reader
+and writer (native, RLE Lossless and deflated frames) and label volumes, without
+the file decoder or the image codecs; its consumers also import `DicomData` and
+`DicomObjects`. `DicomNetwork` contains
 PDU/command encoding, association state and neutral transport contracts.
 Their minimum consumers do not link UI or Raster codec products. The existing
 `DicomCore` product reexports these public APIs and retains the remaining adapters;
@@ -1739,7 +1751,7 @@ Resolving the package's declared dependencies is distinct from linking a product
 
 Run `python3 Scripts/validate_target_boundaries.py` to check the evaluated graph,
 cycles, minimum imports and linkage. `DicomDataTests`, `DicomCodecsTests`,
-`DicomObjectsTests` and `DicomNetworkTests` exercise consumers with only their
+`DicomObjectsTests`, `DicomSEGTests` and `DicomNetworkTests` exercise consumers with only their
 selected product; the existing DicomCore suites check compatibility. The extraction
 does not claim completed codec internalization or new profile qualification.
 
@@ -1793,7 +1805,13 @@ DICOM-Swift/
 |   `-- JPEGExtendedDecoder.swift # Own precision-preserving raw codec
 |-- Sources/DicomObjects/
 |   |-- DicomCodedConcept.swift   # Typed coded values
+|   |-- DicomFrameGeometry.swift  # Frame position, orientation and spacing values
 |   `-- DicomWaveform.swift       # Waveform values and authoring
+|-- Sources/DicomSEG/
+|   |-- DicomSegmentation.swift   # Segmentation and Label Map model
+|   |-- DicomSegmentationReader.swift # Part 10 reader without the file decoder
+|   |-- DicomSegmentationBuilder.swift # Dataset authoring
+|   `-- DicomLabelVolume.swift    # One volume of labels and its Label Map
 |-- Sources/DicomNetwork/
 |   |-- DicomDIMSENetwork.swift   # PDU, command and association contracts
 |   `-- DicomUserIdentity.swift   # Association identity negotiation values
@@ -1827,6 +1845,7 @@ DICOM-Swift/
 |-- Tests/DicomDataTests/
 |-- Tests/DicomCodecsTests/
 |-- Tests/DicomObjectsTests/
+|-- Tests/DicomSEGTests/
 |-- Tests/DicomNetworkTests/
 |-- Tests/DicomCoreTests/
 `-- Tests/DicomAppleMediaTests/

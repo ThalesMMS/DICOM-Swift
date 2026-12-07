@@ -1,6 +1,6 @@
 //
 //  DicomSourceImageReferenceIdentity.swift
-//  DicomCore
+//  DicomObjects
 //
 //  Represents DICOM Source Image Reference Identity metadata and state.
 //
@@ -9,14 +9,14 @@
 
 import Foundation
 
-struct DicomSourceImageReferenceIdentity: Hashable, Sendable {
-    let referencedSOPClassUID: String?
-    let referencedSOPInstanceUID: String?
-    let referencedFrameNumbers: [Int]
-    let referencedSegmentNumbers: [Int]
-    let referencedWaveformChannels: [Int]
+package struct DicomSourceImageReferenceIdentity: Hashable, Sendable {
+    package let referencedSOPClassUID: String?
+    package let referencedSOPInstanceUID: String?
+    package let referencedFrameNumbers: [Int]
+    package let referencedSegmentNumbers: [Int]
+    package let referencedWaveformChannels: [Int]
 
-    init(_ reference: DicomSourceImageReference, includesFrames: Bool = true, includesContentSelectors: Bool = true) {
+    package init(_ reference: DicomSourceImageReference, includesFrames: Bool = true, includesContentSelectors: Bool = true) {
         referencedSOPClassUID = reference.referencedSOPClassUID
         referencedSOPInstanceUID = reference.referencedSOPInstanceUID
         referencedFrameNumbers = includesFrames ? reference.referencedFrameNumbers : []

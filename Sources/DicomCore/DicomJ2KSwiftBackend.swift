@@ -97,7 +97,14 @@ struct DicomJ2KSwiftBackend: DicomFrameCodecBackend {
         try Self.checkSIZ(inspection, descriptor: request.descriptor, partial: request.partialRequest != nil)
         // Issue #3035: subsampled components (SIZ XRsiz/YRsiz above 1) have no place in the full-resolution frame
         // contract. Refuse them by their header instead of failing later inside the entropy decoder.
-        if let index = inspection.components.firstIndex(where: { $0.horizontalSeparation != 1 || $0.verticalSeparation != 1 }) {
+        // Issue #3328: the one shape with a DICOM meaning is kept, YBR_FULL_422 with Cb and Cr halved horizontally;
+        // its chroma is repeated over each pair of pixels.
+        let separations = inspection.components.map { [$0.horizontalSeparation, $0.verticalSeparation] }
+        let chromaIsHalved = request.partialRequest == nil && separations == [[1, 1], [2, 1], [2, 1]]
+            && request.descriptor.photometricInterpretation.trimmingCharacters(in: .whitespaces).uppercased() == "YBR_FULL_422"
+            && request.descriptor.bitsAllocated == 8
+        if !chromaIsHalved,
+           let index = inspection.components.firstIndex(where: { $0.horizontalSeparation != 1 || $0.verticalSeparation != 1 }) {
             let component = inspection.components[index]
             throw DicomJ2KSwiftBackendError.unsupportedShape(
                 transferSyntaxUID: uid,
@@ -131,6 +138,7 @@ struct DicomJ2KSwiftBackend: DicomFrameCodecBackend {
             from: image,
             descriptor: request.descriptor,
             allowsPartialDimensions: request.partialRequest != nil,
+            chromaIsHalved: chromaIsHalved,
             codecBytesAvoided: codecBytesAvoided
         )
     }
@@ -511,6 +519,7 @@ struct DicomJ2KSwiftBackend: DicomFrameCodecBackend {
         from image: J2KImage,
         descriptor: DicomCompressedFrameDescriptor,
         allowsPartialDimensions: Bool = false,
+        chromaIsHalved: Bool = false,
         codecBytesAvoided: Int? = nil
     ) throws -> DicomCodecDecodedFrame {
         let uid = descriptor.transferSyntaxUID
@@ -538,8 +547,9 @@ struct DicomJ2KSwiftBackend: DicomFrameCodecBackend {
         }
 
         for component in image.components {
-            guard component.width == image.width, component.height == image.height,
-                  component.subsamplingX == 1, component.subsamplingY == 1 else {
+            let halved = chromaIsHalved && component.index > 0
+            guard component.width == (halved ? (image.width + 1) / 2 : image.width), component.height == image.height,
+                  component.subsamplingX == (halved ? 2 : 1), component.subsamplingY == 1 else {
                 throw DicomJ2KSwiftBackendError.unsupportedShape(
                     transferSyntaxUID: uid,
                     reason: "component \(component.index) has subsampled or mismatched dimensions"
@@ -592,7 +602,9 @@ struct DicomJ2KSwiftBackend: DicomFrameCodecBackend {
                     reason: "color output above 8 bits per component needs unsigned components and Bits Allocated 16"
                 )
             }
-            bytes = try bitsPerSample <= 8
+            bytes = try chromaIsHalved
+                ? interleavedHalvedChromaBytes(image.components, width: image.width, height: image.height, transferSyntaxUID: uid)
+                : bitsPerSample <= 8
                 ? interleavedColorBytes(image.components, pixelCount: image.width * image.height, transferSyntaxUID: uid)
                 : interleavedDeepColorBytes(image.components, pixelCount: image.width * image.height,
                                             transferSyntaxUID: uid)
@@ -698,6 +710,34 @@ struct DicomJ2KSwiftBackend: DicomFrameCodecBackend {
         for pixelIndex in 0..<pixelCount {
             for componentIndex in 0..<3 {
                 output[pixelIndex * 3 + componentIndex] = components[componentIndex].data[pixelIndex]
+            }
+        }
+        return output
+    }
+
+    /// Y Cb Cr triplets of an 8-bit frame whose Cb and Cr are halved horizontally (issue #3328): both pixels of a
+    /// pair take its chroma, as native YBR_FULL_422 frames are expanded.
+    private static func interleavedHalvedChromaBytes(
+        _ components: [J2KComponent],
+        width: Int,
+        height: Int,
+        transferSyntaxUID: String
+    ) throws -> Data {
+        let chromaWidth = (width + 1) / 2
+        guard components[0].bitDepth <= 8, components[0].data.count == width * height,
+              components[1].data.count == chromaWidth * height, components[2].data.count == chromaWidth * height else {
+            throw DicomJ2KSwiftBackendError.metadataMismatch(
+                transferSyntaxUID: transferSyntaxUID,
+                reason: "8-bit color component byte counts do not match the image dimensions"
+            )
+        }
+        var output = Data(count: width * height * 3)
+        for row in 0..<height {
+            for column in 0..<width {
+                let pixel = row * width + column, chroma = row * chromaWidth + column / 2
+                output[pixel * 3] = components[0].data[pixel]
+                output[pixel * 3 + 1] = components[1].data[chroma]
+                output[pixel * 3 + 2] = components[2].data[chroma]
             }
         }
         return output

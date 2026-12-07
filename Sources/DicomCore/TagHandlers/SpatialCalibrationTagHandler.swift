@@ -139,10 +139,10 @@ internal final class SpatialCalibrationTagHandler: TagHandler {
 
         case Tag.sliceThickness.rawValue, Tag.sliceSpacing.rawValue:
             // Slice Thickness (0018,0050) or Spacing Between Slices (0018,0088)
-            if let depth = Double(valueString) {
+            if let depth = Self.sliceInterval(from: valueString) {
                 context.pixelDepth = depth
             }
-            // Note: If parsing fails, preserve existing pixelDepth value
+            // Note: If parsing fails or the value is not positive, preserve existing pixelDepth value
             addInfo(tag, valueString)
 
         default:
@@ -158,50 +158,42 @@ internal final class SpatialCalibrationTagHandler: TagHandler {
 
     /// Parses the Pixel Spacing string into separate x and y scales
     /// and stores them in the decoder context.  The expected format
-    /// is "row\column" (note the use of backslash).  If the parsing
-    /// fails, the existing pixel dimensions are left unchanged.
-    ///
-    /// This method replicates the logic from DCMDecoder.applySpatialScale()
-    /// to maintain handler independence.  Each handler is self-contained
-    /// and does not rely on decoder internals.
-    ///
-    /// - Parameters:
-    ///   - scale: The Pixel Spacing string (e.g., "0.5\0.5")
-    ///   - context: Decoder context to update with parsed values
+    /// is "row\column" (note the use of backslash); a single value
+    /// applies to both axes, as ITK, DICOM-go and DICOM-Rust read it
+    /// (issue #3325).  If the parsing fails or a value is not positive
+    /// and finite, the existing pixel dimensions are left unchanged
+    /// and the spacing stays uncalibrated.
     ///
     /// **DICOM Standard Convention:**
     ///
-    /// Pixel Spacing uses the format "row\column" where:
     /// - Row spacing (first value) → physical distance between row
     ///   centers → pixelHeight (y-axis)
     /// - Column spacing (second value) → physical distance between
     ///   column centers → pixelWidth (x-axis)
-    ///
-    /// **Example:**
-    ///
-    ///     applySpatialScale("0.5\\0.5", context: context)
-    ///     // Sets: context.pixelHeight = 0.5, context.pixelWidth = 0.5
-    ///
-    ///     applySpatialScale("0.3\\0.4", context: context)
-    ///     // Sets: context.pixelHeight = 0.3, context.pixelWidth = 0.4
-    ///
-    ///     applySpatialScale("invalid", context: context)
-    ///     // No change - preserves existing pixelHeight and pixelWidth
     private func applySpatialScale(_ scale: String, context: DecoderContext) {
-        // Split by backslash separator
-        let components = scale.split(separator: "\\")
+        guard let spacing = Self.pixelSpacing(from: scale) else { return }
+        context.pixelHeight = spacing.row
+        context.pixelWidth = spacing.column
+    }
 
-        // Expect exactly 2 components (row\column)
-        guard components.count == 2,
-              let y = Double(components[0]),  // row spacing → height
-              let x = Double(components[1])   // column spacing → width
-        else {
-            // Parsing failed - preserve existing values
-            return
+    /// Pixel Spacing as positive, finite row and column distances; one value (`0.5` or `0.5\`) is isotropic.
+    /// Nil for anything else, zero and negative values included.
+    static func pixelSpacing(from value: String) -> (row: Double, column: Double)? {
+        var texts = value.split(separator: "\\", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        if texts.count == 2, texts[1].isEmpty { texts.removeLast() }
+        let components = texts.map { Double($0) }
+        guard (1...2).contains(components.count), let row = components[0],
+              let column = components.count == 2 ? components[1] : row,
+              row.isFinite, column.isFinite, row > 0, column > 0 else { return nil }
+        return (row, column)
+    }
+
+    /// Slice Thickness or Spacing Between Slices as a positive, finite distance; nil otherwise (issue #3325).
+    static func sliceInterval(from value: String) -> Double? {
+        guard let interval = Double(value.trimmingCharacters(in: .whitespaces)), interval.isFinite, interval > 0 else {
+            return nil
         }
-
-        // Update context with parsed values
-        context.pixelHeight = y
-        context.pixelWidth = x
+        return interval
     }
 }

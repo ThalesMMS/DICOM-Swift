@@ -2,8 +2,8 @@
 //  DicomDeflatedFrameDecoder.swift
 //  DicomCore
 //
-//  Native frame bytes of one Deflated Image Frame Compression fragment, ready for the shared pixel
-//  readers.
+//  Native frame bytes of one Deflated Image Frame Compression or Encapsulated Uncompressed fragment,
+//  ready for the shared pixel readers.
 //
 //  Thales Matheus Mendonça Santos — September 2026
 //
@@ -11,9 +11,10 @@
 import DicomData
 import Foundation
 
-/// Native frame bytes of one Deflated Image Frame Compression fragment, ready for the shared pixel readers.
+/// Native frame bytes of one Deflated Image Frame Compression or Encapsulated Uncompressed fragment, ready for the
+/// shared pixel readers.
 internal enum DicomDeflatedFrameDecoder {
-    /// Inflates the fragment to the frame length declared by the Image Pixel attributes and, for planar
+    /// Inflates the fragment (or, for Encapsulated Uncompressed, takes it as it is) to the frame length declared by the Image Pixel attributes and, for planar
     /// colour frames (Planar Configuration 1), re-interleaves the planes so the result matches the
     /// interleaved layout the compressed pixel readers expect. Packed YBR_FULL_422 is converted to RGB8.
     /// Byte order is little endian as the syntax mandates.
@@ -24,7 +25,8 @@ internal enum DicomDeflatedFrameDecoder {
         bitsAllocated: Int,
         samplesPerPixel: Int,
         planarConfiguration: Int,
-        photometricInterpretation: String = ""
+        photometricInterpretation: String = "",
+        transferSyntax: DicomTransferSyntax = .deflatedImageFrameCompression
     ) throws -> Data {
         guard let expected = DicomDeflatedFrameCodec.frameByteCount(
             rows: height, columns: width, samplesPerPixel: samplesPerPixel, bitsAllocated: bitsAllocated,
@@ -32,7 +34,7 @@ internal enum DicomDeflatedFrameDecoder {
         ) else {
             throw DicomDeflatedFrameError.invalidFrameShape
         }
-        let native = try DicomDeflatedFrameCodec.decodeFrame(fragment, expectedByteCount: expected)
+        let native = try DicomNativeFrameFragmentCodec.decodeFrame(fragment, expectedByteCount: expected, syntax: transferSyntax)
         if DicomPhotometricInterpretation(photometricInterpretation) == .ybrFull422 {
             guard bitsAllocated == 8, planarConfiguration == 0 else { throw DicomDeflatedFrameError.invalidFrameShape }
             var rgb = Data(capacity: width * height * 3)

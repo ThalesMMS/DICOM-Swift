@@ -28,6 +28,7 @@ let package = Package(
         .library(name: "HL7v2", targets: ["HL7v2"]),
         .library(name: "DicomCodecs", targets: ["DicomCodecs"]),
         .library(name: "DicomObjects", targets: ["DicomObjects"]),
+        .library(name: "DicomSEG", targets: ["DicomSEG"]),
         .library(name: "DicomNetwork", targets: ["DicomNetwork"]),
         .library(name: "DicomData", targets: ["DicomData"]),
         .library(name: "DicomCore", targets: ["DicomCore"]),
@@ -76,6 +77,7 @@ let package = Package(
         .testTarget(name: "DicomDataTests", dependencies: ["DicomData"]),
         .testTarget(name: "DicomCodecsTests", dependencies: ["DicomCodecs"]),
         .testTarget(name: "DicomObjectsTests", dependencies: ["DicomObjects"]),
+        .testTarget(name: "DicomSEGTests", dependencies: ["DicomSEG"]),
         .testTarget(name: "DicomNetworkTests", dependencies: ["DicomNetwork"]),
 
         .target(name: "DicomDocumentContent", dependencies: ["DicomCore"]),
@@ -93,6 +95,9 @@ let package = Package(
         // decoder (#3078).
         .target(name: "DicomJPEG2000NEON", path: "Sources/DicomJPEG2000NEON", publicHeadersPath: "include"),
         .target(name: "DicomObjects", dependencies: ["DicomData"]),
+        // Segmentation and Label Map Segmentation objects: model, reader and writer, without the file decoder or the
+        // image codecs of DicomCore.
+        .target(name: "DicomSEG", dependencies: ["DicomData", "DicomCodecs", "DicomObjects"]),
         .target(name: "DicomNetwork", dependencies: ["DicomData"]),
         .target(
             name: "DicomData",
@@ -107,6 +112,7 @@ let package = Package(
                 "DicomCodecs",
                 "DicomJPEG",
                 "DicomObjects",
+                "DicomSEG",
                 "DicomNetwork",
                 .product(name: "ZIPFoundation", package: "ZIPFoundation"),
                 "DicomJPEG2000",

@@ -21,12 +21,17 @@ struct DicomDIMSEMessage {
 }
 
 final class DicomDIMSEMessageReader {
+    /// The most a command set may hold, as DICOM-Rust and DICOM-go bound it: a command set is a few hundred bytes,
+    /// so a longer one is a peer that keeps sending command fragments (issue #3323).
+    static let maximumCommandSetLength: Int64 = 4 * 1_024 * 1_024
+
     private var pendingPDVs: [DicomPDV] = []
     private var pendingPDVIndex = 0
 
     func readMessage(
         from transport: DicomAssociationTransport,
         maximumDataLength: Int64 = .max,
+        drainsOversizedData: Bool = true,
         reserveData: ((Int64) -> Bool)? = nil,
         releaseData: ((Int64) -> Void)? = nil,
         sink: ((Data) throws -> Void)? = nil
@@ -34,6 +39,7 @@ final class DicomDIMSEMessageReader {
         switch try readNext(
             from: transport,
             maximumDataLength: maximumDataLength,
+            drainsOversizedData: drainsOversizedData,
             reserveData: reserveData,
             releaseData: releaseData,
             sink: sink
@@ -48,9 +54,15 @@ final class DicomDIMSEMessageReader {
     /// With a `sink`, each fragment goes to it as it arrives instead of into the message's `data`, which stays
     /// empty: only one PDU is held at a time (issue #2793). A sink that throws stops receiving the fragments, which
     /// are still read to the end of the message before its error is thrown.
+    ///
+    /// A data set beyond `maximumDataLength` is read to its end without being kept and then refused, so the
+    /// caller can answer and go on; with `drainsOversizedData` false the read stops at once, for a caller that
+    /// ends the association. A command set beyond `maximumCommandSetLength` always stops at once: its end may
+    /// never come (issue #3323).
     func readNext(
         from transport: DicomAssociationTransport,
         maximumDataLength: Int64 = .max,
+        drainsOversizedData: Bool = true,
         reserveData: ((Int64) -> Bool)? = nil,
         releaseData: ((Int64) -> Void)? = nil,
         sink: ((Data) throws -> Void)? = nil
@@ -96,8 +108,15 @@ final class DicomDIMSEMessageReader {
                   isCommand == pdv.isCommand else {
                 throw DicomNetworkError.malformedCommandSet("Mixed PDV fragments in one DIMSE message.")
             }
+            if pdv.isCommand, length + Int64(pdv.data.count) > Self.maximumCommandSetLength {
+                throw DicomStorageSCPAdmissionError.messageTooLarge(limit: Self.maximumCommandSetLength)
+            }
             if admissionError == nil {
                 let fragmentBytes = Int64(pdv.data.count)
+                if !drainsOversizedData, !pdv.isCommand,
+                   fragmentBytes > maximumDataLength || length > maximumDataLength - fragmentBytes {
+                    throw DicomStorageSCPAdmissionError.messageTooLarge(limit: maximumDataLength)
+                }
                 if fragmentBytes > maximumDataLength || length > maximumDataLength - fragmentBytes {
                     admissionError = .messageTooLarge(limit: maximumDataLength)
                     data.removeAll(keepingCapacity: false)

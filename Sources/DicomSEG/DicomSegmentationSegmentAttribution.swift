@@ -1,6 +1,6 @@
 //
 //  DicomSegmentationSegmentAttribution.swift
-//  DicomCore
+//  DicomSEG
 //
 //  LABELMAP frames carry all segments and use `unattributed` with segmentNumber zero. For
 //  BINARY/FRACTIONAL, `unattributed` indicates a missing or unknown segment reference.

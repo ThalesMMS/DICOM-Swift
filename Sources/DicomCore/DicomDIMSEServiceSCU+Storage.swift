@@ -66,7 +66,7 @@ extension DicomDIMSEServiceSCU {
         let reader = DicomDIMSEMessageReader()
         let response = try readCommand(using: transport, association: association, reader: reader)
         try expect(response, commandField: DicomDIMSECommandField.cStoreRSP)
-        try validateSuccessStatus(response)
+        try validateSuccessOrWarningStatus(response)
         let result = operationResult(from: response)
         progress?(.completed(operation: operation, status: result.status))
         return result
@@ -156,7 +156,7 @@ extension DicomDIMSEServiceSCU {
         let reader = DicomDIMSEMessageReader()
         let response = try readCommand(using: transport, association: association, reader: reader)
         try expect(response, commandField: DicomDIMSECommandField.cStoreRSP)
-        try validateSuccessStatus(response)
+        try validateSuccessOrWarningStatus(response)
         let result = operationResult(from: response)
         progress?(.completed(operation: operation, status: result.status))
         return result
@@ -281,7 +281,7 @@ extension DicomDIMSEServiceSCU {
                 do {
                     try Task.checkCancellation()
                     let response = try await send(request)
-                    guard response.status == 0 || response.status & 0xFF00 == 0xB000 else {
+                    guard DicomDIMSEStatusClass(status: response.status).isSuccessOrWarning else {
                         throw DicomNetworkError.dimseStatusFailure(response.status)
                     }
                     attempts.append(.init(transferSyntax: request.transferSyntax, result: .success(response)))
@@ -309,7 +309,7 @@ extension DicomDIMSEServiceSCU {
                         }
                         try Task.checkCancellation()
                         let response = try await send(converted)
-                        guard response.status == 0 || response.status & 0xFF00 == 0xB000 else {
+                        guard DicomDIMSEStatusClass(status: response.status).isSuccessOrWarning else {
                             throw DicomNetworkError.dimseStatusFailure(response.status)
                         }
                         attempts.append(.init(transferSyntax: target, result: .success(response)))
@@ -383,7 +383,7 @@ public extension DicomDIMSEServiceSCU {
                 do {
                     try Task.checkCancellation()
                     let response = try await send(request)
-                    guard response.status == 0 || response.status & 0xFF00 == 0xB000 else {
+                    guard DicomDIMSEStatusClass(status: response.status).isSuccessOrWarning else {
                         throw DicomNetworkError.dimseStatusFailure(response.status)
                     }
                     attempts.append(.init(transferSyntax: request.transferSyntax, result: .success(response)))
@@ -435,7 +435,7 @@ public extension DicomDIMSEServiceSCU {
                     do {
                         try Task.checkCancellation()
                         let response = try await send(converted)
-                        guard response.status == 0 || response.status & 0xFF00 == 0xB000 else {
+                        guard DicomDIMSEStatusClass(status: response.status).isSuccessOrWarning else {
                             throw DicomNetworkError.dimseStatusFailure(response.status)
                         }
                         attempts.append(.init(transferSyntax: syntax, result: .success(response)))

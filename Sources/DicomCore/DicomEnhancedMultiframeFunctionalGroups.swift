@@ -175,46 +175,6 @@ public struct DicomEnhancedFrame: Equatable, Sendable {
     }
 }
 
-/// Frame Content Functional Group values used for spatial and temporal ordering.
-public struct DicomFrameContent: Equatable, Sendable {
-    public let dimensionIndexValues: [Int]
-    public let stackID: String?
-    public let inStackPositionNumber: Int?
-    public let temporalPositionIndex: Int?
-    public let frameAcquisitionNumber: Int?
-
-    public init(
-        dimensionIndexValues: [Int],
-        stackID: String?,
-        inStackPositionNumber: Int?,
-        temporalPositionIndex: Int?,
-        frameAcquisitionNumber: Int?
-    ) {
-        self.dimensionIndexValues = dimensionIndexValues
-        self.stackID = stackID
-        self.inStackPositionNumber = inStackPositionNumber
-        self.temporalPositionIndex = temporalPositionIndex
-        self.frameAcquisitionNumber = frameAcquisitionNumber
-    }
-}
-
-/// Pixel Measures Functional Group values for physical pixel geometry.
-public struct DicomPixelMeasures: Equatable, Sendable {
-    public let pixelSpacing: SIMD2<Double>?
-    public let sliceThickness: Double?
-    public let spacingBetweenSlices: Double?
-
-    public init(
-        pixelSpacing: SIMD2<Double>?,
-        sliceThickness: Double?,
-        spacingBetweenSlices: Double?
-    ) {
-        self.pixelSpacing = pixelSpacing
-        self.sliceThickness = sliceThickness
-        self.spacingBetweenSlices = spacingBetweenSlices
-    }
-}
-
 /// Pixel Value Transformation Functional Group rescale values.
 public struct DicomPixelValueTransformation: Equatable, Sendable {
     public let rescaleIntercept: Double
@@ -229,116 +189,37 @@ public struct DicomPixelValueTransformation: Equatable, Sendable {
     }
 }
 
-/// Plane Position Functional Group values in patient coordinates.
-public struct DicomPlanePosition: Equatable, Sendable {
-    public let imagePositionPatient: SIMD3<Double>
+extension DicomPlaneOrientation {
+    /// The direction cosines scaled to unit length; nil when they are not finite, are more than 1e-2 from unit
+    /// length or more than 1e-3 from orthogonal. These are the limits the classic series loader applies to Image
+    /// Orientation (Patient), and they accept cosines rounded to three decimals (issue #3362).
+    var unitDirections: DicomPlaneOrientation? {
+        let rowLength = simd_length(row), columnLength = simd_length(column)
+        guard rowLength.isFinite, columnLength.isFinite,
+              abs(rowLength - 1) <= 1e-2, abs(columnLength - 1) <= 1e-2 else { return nil }
+        let unit = DicomPlaneOrientation(row: row / rowLength, column: column / columnLength)
+        let dot = simd_dot(unit.row, unit.column)
+        guard dot.isFinite, abs(dot) <= 1e-3 else { return nil }
+        return unit
+    }
 
-    public init(imagePositionPatient: SIMD3<Double>) {
-        self.imagePositionPatient = imagePositionPatient
+    /// Whether two unit orientations point the same way, judged by the angle between their cosines: `1 - cos` at
+    /// most 2e-6, about 0.11 degrees, the most two cosines rounded to three decimals independently can differ. The
+    /// classic series loader compares slices the same way (issue #3324).
+    func hasSameDirections(as other: DicomPlaneOrientation) -> Bool {
+        1 - simd_dot(row, other.row) <= 2e-6 && 1 - simd_dot(column, other.column) <= 2e-6
     }
 }
 
-/// Plane Orientation Functional Group direction cosines in patient coordinates.
-public struct DicomPlaneOrientation: Equatable, Sendable {
-    public let row: SIMD3<Double>
-    public let column: SIMD3<Double>
-
-    public init(row: SIMD3<Double>, column: SIMD3<Double>) {
-        self.row = row
-        self.column = column
-    }
-
-    public var normal: SIMD3<Double> {
-        simd_cross(row, column)
-    }
-}
-
-/// Derivation Image Functional Group source references.
-public struct DicomDerivationImage: Equatable, Sendable {
-    public let sourceImages: [DicomSourceImageReference]
-
-    public init(sourceImages: [DicomSourceImageReference]) {
-        self.sourceImages = sourceImages
-    }
-}
-
-/// Source image reference for a derived Enhanced Multi-frame frame.
-public struct DicomSourceImageReference: Equatable, Sendable {
-    public let referencedSOPClassUID: String?
-    public let referencedSOPInstanceUID: String?
-    public let referencedFrameNumbers: [Int]
-    public let referencedSegmentNumbers: [Int]
-    public let referencedWaveformChannels: [Int]
-    public let derivationCode: DicomCodedConcept?
-    public let purposeOfReferenceCode: DicomCodedConcept?
-
-    public init(
-        referencedSOPClassUID: String?,
-        referencedSOPInstanceUID: String?,
-        referencedFrameNumbers: [Int] = [],
-        referencedSegmentNumbers: [Int] = [],
-        referencedWaveformChannels: [Int] = [],
-        derivationCode: DicomCodedConcept? = nil,
-        purposeOfReferenceCode: DicomCodedConcept? = nil
-    ) {
-        self.referencedSOPClassUID = referencedSOPClassUID
-        self.referencedSOPInstanceUID = referencedSOPInstanceUID
-        self.referencedFrameNumbers = referencedFrameNumbers
-        self.referencedSegmentNumbers = referencedSegmentNumbers
-        self.referencedWaveformChannels = referencedWaveformChannels
-        self.derivationCode = derivationCode
-        self.purposeOfReferenceCode = purposeOfReferenceCode
-    }
-}
-
-/// Resolved frame geometry suitable for volume, MPR, and cine consumers.
-public struct DicomFrameGeometry: Equatable, Sendable {
-    public let frameIndex: Int
-    public let imagePositionPatient: SIMD3<Double>?
-    public let imageOrientationPatient: DicomPlaneOrientation?
-    public let pixelMeasures: DicomPixelMeasures?
-    public let frameContent: DicomFrameContent?
-    public let sourceImageReferences: [DicomSourceImageReference]
-
+extension DicomFrameGeometry {
     public init?(frameIndex: Int, functionalGroups: DicomFrameFunctionalGroups) {
-        guard functionalGroups.planePosition != nil ||
-              functionalGroups.planeOrientation != nil ||
-              functionalGroups.pixelMeasures != nil ||
-              functionalGroups.frameContent != nil ||
-              functionalGroups.derivationImage != nil else {
-            return nil
-        }
-
-        self.frameIndex = frameIndex
-        self.imagePositionPatient = functionalGroups.planePosition?.imagePositionPatient
-        self.imageOrientationPatient = functionalGroups.planeOrientation
-        self.pixelMeasures = functionalGroups.pixelMeasures
-        self.frameContent = functionalGroups.frameContent
-        self.sourceImageReferences = functionalGroups.derivationImage?.sourceImages ?? []
-    }
-
-    public init(
-        frameIndex: Int,
-        imagePositionPatient: SIMD3<Double>? = nil,
-        imageOrientationPatient: DicomPlaneOrientation? = nil,
-        pixelMeasures: DicomPixelMeasures? = nil,
-        frameContent: DicomFrameContent? = nil,
-        sourceImageReferences: [DicomSourceImageReference] = []
-    ) {
-        self.frameIndex = frameIndex
-        self.imagePositionPatient = imagePositionPatient
-        self.imageOrientationPatient = imageOrientationPatient
-        self.pixelMeasures = pixelMeasures
-        self.frameContent = frameContent
-        self.sourceImageReferences = sourceImageReferences
-    }
-
-    public var positionAlongNormal: Double? {
-        guard let position = imagePositionPatient,
-              let normal = imageOrientationPatient?.normal else {
-            return nil
-        }
-        return simd_dot(position, normal)
+        self.init(frameIndex: frameIndex, groups: DicomFrameGeometryGroups(
+            frameContent: functionalGroups.frameContent,
+            pixelMeasures: functionalGroups.pixelMeasures,
+            planePosition: functionalGroups.planePosition,
+            planeOrientation: functionalGroups.planeOrientation,
+            derivationImage: functionalGroups.derivationImage
+        ))
     }
 }
 
@@ -389,12 +270,13 @@ enum DicomEnhancedMultiframeParser {
         from dataSet: DicomDataSet,
         littleEndian: Bool
     ) -> DicomFrameFunctionalGroups {
-        DicomFrameFunctionalGroups(
-            frameContent: dataSet.firstNestedDataSet(for: .frameContentSequence).flatMap(frameContent),
-            pixelMeasures: dataSet.firstNestedDataSet(for: .pixelMeasuresSequence).flatMap(pixelMeasures),
-            planePosition: dataSet.firstNestedDataSet(for: .planePositionSequence).flatMap(planePosition),
-            planeOrientation: dataSet.firstNestedDataSet(for: .planeOrientationSequence).flatMap(planeOrientation),
-            derivationImage: derivationImage(from: dataSet.sequenceItems(for: .derivationImageSequence)),
+        let geometry = DicomFrameGeometryGroups(dataSet: dataSet)
+        return DicomFrameFunctionalGroups(
+            frameContent: geometry.frameContent,
+            pixelMeasures: geometry.pixelMeasures,
+            planePosition: geometry.planePosition,
+            planeOrientation: geometry.planeOrientation,
+            derivationImage: geometry.derivationImage,
             pixelValueTransformation: dataSet.firstNestedDataSet(for: .pixelValueTransformationSequence)
                 .flatMap(pixelValueTransformation),
             frameVOI: dataSet.firstNestedDataSet(for: .frameVOILUTSequence).flatMap {
@@ -439,87 +321,6 @@ enum DicomEnhancedMultiframeParser {
             rescaleSlope: slope ?? 1,
             rescaleType: rescaleType?.isEmpty == false ? rescaleType : nil
         )
-    }
-
-    private static func frameContent(from dataSet: DicomDataSet) -> DicomFrameContent? {
-        let dimensionIndexValues = dataSet.ints(for: .dimensionIndexValues)
-        let stackID = dataSet.string(for: .stackID)
-        let inStackPositionNumber = dataSet.int(for: .inStackPositionNumber)
-        let temporalPositionIndex = dataSet.int(for: .temporalPositionIndex)
-        let frameAcquisitionNumber = dataSet.int(for: .frameAcquisitionNumber)
-        guard !dimensionIndexValues.isEmpty ||
-              stackID != nil ||
-              inStackPositionNumber != nil ||
-              temporalPositionIndex != nil ||
-              frameAcquisitionNumber != nil else {
-            return nil
-        }
-        return DicomFrameContent(
-            dimensionIndexValues: dimensionIndexValues,
-            stackID: stackID,
-            inStackPositionNumber: inStackPositionNumber,
-            temporalPositionIndex: temporalPositionIndex,
-            frameAcquisitionNumber: frameAcquisitionNumber
-        )
-    }
-
-    private static func pixelMeasures(from dataSet: DicomDataSet) -> DicomPixelMeasures? {
-        let spacing = dataSet.decimalStrings(for: .pixelSpacing)
-        let pixelSpacing = spacing.count >= 2 ? SIMD2<Double>(spacing[0], spacing[1]) : nil
-        let sliceThickness = dataSet.decimalString(for: .sliceThickness)
-        let spacingBetweenSlices = dataSet.decimalString(for: .sliceSpacing)
-        guard pixelSpacing != nil || sliceThickness != nil || spacingBetweenSlices != nil else {
-            return nil
-        }
-        return DicomPixelMeasures(
-            pixelSpacing: pixelSpacing,
-            sliceThickness: sliceThickness,
-            spacingBetweenSlices: spacingBetweenSlices
-        )
-    }
-
-    private static func planePosition(from dataSet: DicomDataSet) -> DicomPlanePosition? {
-        guard let position = vector3(from: dataSet.decimalStrings(for: .imagePositionPatient)) else {
-            return nil
-        }
-        return DicomPlanePosition(imagePositionPatient: position)
-    }
-
-    private static func planeOrientation(from dataSet: DicomDataSet) -> DicomPlaneOrientation? {
-        let values = dataSet.decimalStrings(for: .imageOrientationPatient)
-        guard values.count >= 6 else { return nil }
-        return DicomPlaneOrientation(
-            row: SIMD3<Double>(values[0], values[1], values[2]),
-            column: SIMD3<Double>(values[3], values[4], values[5])
-        )
-    }
-
-    private static func derivationImage(from items: [DicomSequenceItem]) -> DicomDerivationImage? {
-        let sources = items.flatMap { item in
-            item.dataSet.sequenceItems(for: .sourceImageSequence).map { source in
-                sourceImageReference(from: source, derivationCode: item.dataSet[0x00089215]?.sequenceItems.first
-                    .flatMap { DicomCodedConcept(dataSet: $0.dataSet) })
-            }
-        }
-        return sources.isEmpty ? nil : DicomDerivationImage(sourceImages: sources)
-    }
-
-    private static func sourceImageReference(from item: DicomSequenceItem, derivationCode: DicomCodedConcept?) -> DicomSourceImageReference {
-        DicomSourceImageReference(
-            referencedSOPClassUID: item.dataSet.string(for: .referencedSOPClassUID),
-            referencedSOPInstanceUID: item.dataSet.string(for: .referencedSOPInstanceUID),
-            referencedFrameNumbers: item.dataSet.ints(for: .referencedFrameNumber),
-            referencedSegmentNumbers: item.dataSet.ints(for: 0x0062000B),
-            referencedWaveformChannels: item.dataSet.ints(for: 0x0040A0B0),
-            derivationCode: derivationCode,
-            purposeOfReferenceCode: item.dataSet[0x0040A170]?.sequenceItems.first
-                .flatMap { DicomCodedConcept(dataSet: $0.dataSet) }
-        )
-    }
-
-    private static func vector3(from values: [Double]) -> SIMD3<Double>? {
-        guard values.count >= 3 else { return nil }
-        return SIMD3<Double>(values[0], values[1], values[2])
     }
 }
 

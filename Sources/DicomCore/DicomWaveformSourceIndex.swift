@@ -108,7 +108,10 @@ public struct DicomWaveformSourceIndex: Sendable {
                 let length = UInt32(bytes[4]) | UInt32(bytes[5]) << 8 | UInt32(bytes[6]) << 16 | UInt32(bytes[7]) << 24
                 return .init(tag: tag, vr: .UN, length: length, bytes: bytes)
             }
-            if syntax.isExplicitVR, DicomVR(code: String(decoding: bytes[4..<6], as: UTF8.self))?.uses32BitLength == true {
+            if syntax.isExplicitVR,
+               DicomVR(code: String(decoding: bytes[4..<6], as: UTF8.self))?.uses32BitLength
+                ?? (DicomVR.unknownExplicitLayout(first: bytes[4], second: bytes[5],
+                                                  following: (bytes[6], bytes[7])) == .longLength) {
                 bytes.append(try await read(4))
             }
             let value = try DicomSequenceValueParser.readElementHeader(bytes, offset: &cursor, tag: tag, littleEndian: true, explicitVR: syntax.isExplicitVR)

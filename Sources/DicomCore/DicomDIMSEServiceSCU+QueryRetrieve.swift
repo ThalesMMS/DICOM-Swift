@@ -97,7 +97,7 @@ extension DicomDIMSEServiceSCU {
                 continue
             }
             try operationHandle?.checkCancellation(operation: operation)
-            try validateSuccessStatus(response)
+            try validateSuccessOrWarningStatus(response)
             var result = operationResult(from: response)
             result.negotiatedQueryModelUID = queryModelUID
             result.acceptedExtendedNegotiation = association.accept.extendedNegotiation(for: queryModelUID)
@@ -459,17 +459,24 @@ extension DicomDIMSEServiceSCU {
             guard let id = response.messageIDBeingRespondedTo, let index = pending[id] else {
                 throw DicomNetworkError.malformedCommandSet("Unexpected FIND response Message ID.")
             }
+            // `correlate` checks only commands that carry the response bit, so a request-shaped
+            // command with a pending Message ID Being Responded To reaches this point (#3347).
             if index == identifiers.count {
-                try validateSuccessStatus(response)
+                try expect(response, commandField: DicomDIMSECommandField.cEchoRSP)
+                try validateSuccessOrWarningStatus(response)
                 pending.removeValue(forKey: id)
                 continue
+            }
+            try expect(response, commandField: DicomDIMSECommandField.cFindRSP)
+            guard let status = response.status else {
+                throw DicomNetworkError.malformedCommandSet("Response is missing Status (0000,0900).")
             }
             if let dataSet = try readOptionalDataSet(response: response,
                 transferSyntax: context.transferSyntax ?? .explicitVRLittleEndian, transport: transport, reader: reader) {
                 matches[index].append(dataSet)
             }
-            if isPending(response.status!) { continue }
-            if operationHandle?.isCancelled != true { try validateSuccessStatus(response) }
+            if isPending(status) { continue }
+            if operationHandle?.isCancelled != true { try validateSuccessOrWarningStatus(response) }
             var result = operationResult(from: response)
             result.negotiatedQueryModelUID = model
             result.acceptedExtendedNegotiation = association.accept.extendedNegotiation(for: model)

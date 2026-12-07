@@ -631,20 +631,13 @@ extension DicomDIMSEServiceSCU {
         }
     }
 
-    func validateSuccessStatus(_ command: DicomDIMSECommandSet) throws {
-        guard let status = command.status else {
-            throw DicomNetworkError.malformedCommandSet("Response is missing Status (0000,0900).")
-        }
-        guard status == 0 else {
-            throw DicomNetworkError.dimseStatusFailure(status)
-        }
-    }
-
+    /// Throws unless the final response reports that the operation was performed: a warning-class Status is a
+    /// result the caller reads from `DicomDIMSEOperationResult.status`, not a failure (issue #3346).
     func validateSuccessOrWarningStatus(_ command: DicomDIMSECommandSet) throws {
         guard let status = command.status else {
             throw DicomNetworkError.malformedCommandSet("Response is missing Status (0000,0900).")
         }
-        guard status == 0 || status & 0xF000 == 0xB000 else {
+        guard DicomDIMSEStatusClass(status: status).isSuccessOrWarning else {
             throw DicomNetworkError.dimseStatusFailure(status)
         }
     }
@@ -664,14 +657,14 @@ extension DicomDIMSEServiceSCU {
         result.failedSOPInstanceUIDs = identifier?.element(for: 0x0008_0058)?.stringValues
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty } ?? []
-        guard status == 0 || status & 0xFF00 == 0xB000 else {
+        guard DicomDIMSEStatusClass(status: status).isSuccessOrWarning else {
             throw DicomRetrieveFailure(result: result)
         }
         return result
     }
 
     func isPending(_ status: UInt16) -> Bool {
-        status == 0xFF00 || status == 0xFF01
+        DicomDIMSEStatusClass(status: status) == .pending
     }
 
     func operationResult(from command: DicomDIMSECommandSet) -> DicomDIMSEOperationResult {
@@ -1164,7 +1157,7 @@ final class DicomPrintExchange {
         let actualUID = kind == .create ? (response.affectedSOPInstanceUID ?? uid) : uid
         guard let status = response.status else { throw DicomNetworkError.malformedCommandSet("Missing print status.") }
         records.append(.init(kind: kind, sopClassUID: sop, sopInstanceUID: actualUID, status: status))
-        guard status == 0 || status & 0xF000 == 0xB000 || status == 0x0107 || status == 0x0116 else {
+        guard DicomDIMSEStatusClass(status: status).isSuccessOrWarning else {
             throw DicomNetworkError.dimseStatusFailure(status)
         }
         guard !actualUID.isEmpty else { throw DicomPrintManagementError.missingCreatedUID(sop) }

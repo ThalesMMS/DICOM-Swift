@@ -835,6 +835,30 @@ public enum DicomDIMSECommandDataSetType {
     public static let noDataSet: UInt16 = 0x0101
 }
 
+/// The class of a DIMSE response Status (PS3.7 Annex C), the one classifier the SCU paths share (issue #3346).
+public enum DicomDIMSEStatusClass: Equatable, Sendable {
+    case success
+    /// 0001H, 0107H (attribute list error, CP-2384), 0116H (attribute value out of range) and the Bxxx class: the
+    /// operation was performed.
+    case warning
+    case pending
+    case cancel
+    case failure
+
+    public init(status: UInt16) {
+        switch status {
+        case 0x0000: self = .success
+        case 0x0001, 0x0107, 0x0116: self = .warning
+        case 0xFF00, 0xFF01: self = .pending
+        case 0xFE00: self = .cancel
+        default: self = status & 0xF000 == 0xB000 ? .warning : .failure
+        }
+    }
+
+    /// Whether the operation was performed: success or warning.
+    public var isSuccessOrWarning: Bool { self == .success || self == .warning }
+}
+
 public enum DicomDIMSECommandField {
     public static let cStoreRQ: UInt16 = 0x0001
     public static let cStoreRSP: UInt16 = 0x8001

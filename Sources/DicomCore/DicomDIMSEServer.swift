@@ -323,6 +323,10 @@ public final class DicomDIMSEServer: @unchecked Sendable {
             // connection closes (PS3.8 AA-1/AA-8, issue #2792): the first PDU of
             // an association must be an A-ASSOCIATE-RQ.
             let abort = DicomAbort.forProtocolError(error) ?? {
+                // A command set or data set beyond its limit ends the association (issue #3323).
+                if case DicomStorageSCPAdmissionError.messageTooLarge = error {
+                    return DicomAbort(source: .serviceProvider, reason: .reasonNotSpecified)
+                }
                 guard case DicomStorageSCPError.associationRequestExpected = error else { return nil }
                 return DicomAbort(source: .serviceProvider, reason: .unexpectedPDU)
             }()

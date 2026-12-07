@@ -1673,6 +1673,41 @@ public enum DicomVR: Int, Sendable {
             return false
         }
     }
+
+    /// How the header of an explicit VR element continues after a VR field that names no known VR.
+    public enum UnknownExplicitLayout: Equatable, Sendable {
+        /// Two reserved bytes and a 32-bit length.
+        case longLength
+        /// A 16-bit length.
+        case shortLength
+    }
+
+    /// The layout of an explicit VR header whose VR field (`first`, `second`) is no known VR, given the two bytes
+    /// that follow it; nil when the field cannot be a VR at all (issue #3344). The rule is DCMTK's, with one
+    /// refinement:
+    /// - two uppercase letters are a future VR, which PS3.5 7.1.2 gives a 32-bit length, when the two following
+    ///   bytes are the zero reserved field; otherwise they are a vendor code with a 16-bit length, as in the
+    ///   files of issue #1235 ("XZ"). A vendor code with a zero-length value is indistinguishable from the long
+    ///   form and is read as it;
+    /// - any other pair of printable ASCII characters, such as `??`, has a 16-bit length.
+    public static func unknownExplicitLayout(first: UInt8, second: UInt8,
+                                             following: (UInt8, UInt8)) -> UnknownExplicitLayout? {
+        let uppercase: ClosedRange<UInt8> = 0x41...0x5A
+        if uppercase.contains(first), uppercase.contains(second) {
+            return following == (0, 0) ? .longLength : .shortLength
+        }
+        let printable: ClosedRange<UInt8> = 0x20...0x7E
+        return printable.contains(first) && printable.contains(second) ? .shortLength : nil
+    }
+
+    /// Whether an explicit VR element whose VR field holds `code` has the 12-byte header: two reserved bytes and
+    /// a 32-bit length (PS3.5 7.1.2). The one predicate for code that walks an encoded data set by hand, so a
+    /// newer VR is not missed by a hard-coded list (issue #3345). False for a code that is not a known VR.
+    public static func explicitHeaderUses32BitLength(code: String) -> Bool {
+        let bytes = Array(code.utf8)
+        guard bytes.count == 2 else { return false }
+        return DicomVR(rawValue: Int(bytes[0]) << 8 | Int(bytes[1]))?.uses32BitLength == true
+    }
 }
 
 // MARK: - DICOM Transfer Syntax UIDs
@@ -1725,6 +1760,7 @@ public enum DicomVR: Int, Sendable {
 ///
 /// - ``implicitVRLittleEndian``
 /// - ``explicitVRLittleEndian``
+/// - ``encapsulatedUncompressedExplicitVRLittleEndian``
 /// - ``explicitVRBigEndian``
 ///
 /// ### JPEG Compressed Transfer Syntaxes
@@ -1783,6 +1819,11 @@ public enum DicomTransferSyntax: String, CaseIterable, Sendable {
     /// Explicit VR Little Endian
     /// UID: 1.2.840.10008.1.2.1
     case explicitVRLittleEndian = "1.2.840.10008.1.2.1"
+
+    /// Encapsulated Uncompressed Explicit VR Little Endian (PS3.5 Annex A.4.11): each frame is carried as its
+    /// native bytes in one encapsulated fragment.
+    /// UID: 1.2.840.10008.1.2.1.98
+    case encapsulatedUncompressedExplicitVRLittleEndian = "1.2.840.10008.1.2.1.98"
 
     /// Deflated Explicit VR Little Endian
     /// UID: 1.2.840.10008.1.2.1.99
@@ -1974,6 +2015,7 @@ public enum DicomTransferSyntax: String, CaseIterable, Sendable {
         switch self {
         case .implicitVRLittleEndian,
              .explicitVRLittleEndian,
+             .encapsulatedUncompressedExplicitVRLittleEndian,
              .explicitVRBigEndian,
              .jpipReferenced,
              .jpipHTJ2KReferenced:

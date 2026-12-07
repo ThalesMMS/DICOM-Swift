@@ -110,7 +110,7 @@ public enum DicomEncodedDataSetValidator {
         case .ambiguousVR:
             code = .ambiguousVR
             severity = .limitation
-        case .incompatibleVR: code = .incompatibleVR
+        case .incompatibleVR, .unknownVR: code = .incompatibleVR
         case .trailingBytesAfterPixelData:
             code = .invalidDataSetStructure
             layer = .structure

@@ -44,7 +44,8 @@ public struct DicomLUTDescriptor: Equatable, Hashable, Sendable {
 
     func clampedIndex(for inputValue: Int, availableEntryCount: Int) -> Int? {
         guard availableEntryCount > 0 else { return nil }
-        let requestedIndex = inputValue - firstMappedValue
+        let (requestedIndex, overflow) = inputValue.subtractingReportingOverflow(firstMappedValue)
+        if overflow { return inputValue < 0 ? 0 : availableEntryCount - 1 }
         return min(max(requestedIndex, 0), availableEntryCount - 1)
     }
 }
@@ -273,8 +274,8 @@ public struct DicomDisplayTransformProfile: Equatable, Sendable {
 
     public func modalityValue(forStoredPixelValue storedValue: Double) -> Double {
         if let lut = modalityLUTs.first,
-           storedValue.isFinite,
-           let mapped = lut.value(for: Int(storedValue.rounded())) {
+           let input = Int(exactly: storedValue.rounded()),
+           let mapped = lut.value(for: input) {
             return Double(mapped)
         }
         return rescaleParameters.apply(to: storedValue)
@@ -292,8 +293,9 @@ public struct DicomDisplayTransformProfile: Equatable, Sendable {
                 ? Self.normalizedWindowValue(modalityValue, settings: windows[index].settings)
                 : nil
         case .voiLUT(let index):
+            // `Int(_:)` traps on a non-finite or out-of-range value (#3326).
             normalized = voiLUTs.indices.contains(index)
-                ? voiLUTs[index].normalizedValue(for: Int(modalityValue.rounded()))
+                ? Int(exactly: modalityValue.rounded()).flatMap { voiLUTs[index].normalizedValue(for: $0) }
                 : nil
         case .preset(let preset):
             normalized = Self.normalizedWindowValue(

@@ -66,7 +66,7 @@ extension DCMDecoder {
         let frames = max(1, nImages)
         let bitsAllocated = bitDepth
         let bitsStored = intValue(for: DicomTag.bitsStored.rawValue) ?? bitsAllocated
-        let highBit = intValue(for: DicomTag.highBit.rawValue) ?? max(0, bitsStored - 1)
+        let highBit = DicomHighBit.effective(declared: intValue(for: DicomTag.highBit.rawValue), bitsStored: bitsStored)
         let planarConfiguration = intValue(for: DicomTag.planarConfiguration.rawValue)
         let photometric = photometricInterpretation.isEmpty ? "MONOCHROME2" : photometricInterpretation
 

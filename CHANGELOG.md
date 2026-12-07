@@ -7,6 +7,129 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-07
+
+Minor release of the reviewed canonical sources since 4.0.0. Swift tools 6.2, Swift 6 language mode and the platform
+minimums (iOS and visionOS 26.0, macOS 15.0) are unchanged. One product is added, `DicomSEG`. No public declaration
+is removed or renamed. Source-compatibility notes:
+
+- Segmentation, encapsulated Pixel Data and frame geometry declarations moved from `DicomCore` to `DicomSEG`,
+  `DicomData` and `DicomObjects`. `DicomCore` reexports the three modules, so code that imports `DicomCore` compiles
+  unchanged.
+- `DicomDataElement`, `DicomRealWorldValueMap`, `DicomKeyObjectReference` and `DicomStorageSCPConfiguration` take one
+  more initializer parameter each, last and with a default, so existing calls compile unchanged.
+- Three enums gain cases, so an exhaustive `switch` over one of them without `default` needs the new case:
+  `DicomTransferSyntax.encapsulatedUncompressedExplicitVRLittleEndian`,
+  `DicomDataSetReadResult.Diagnostic.Reason.unknownVR`, and `csaHeaderScrubbed` and `csaHeaderRemoved` of
+  `DicomDeidentificationReport.Finding.Kind`.
+- A DIMSE warning status is returned as a result and no longer thrown (see Changed).
+
+### Added
+
+- Product `DicomSEG`: the Segmentation and Label Map Segmentation model, `DicomSegmentationBuilder` and the new
+  `DicomSegmentationReader`, which reads a Part 10 object (native, RLE Lossless or deflated frames) without the file
+  decoder. A consumer that selects only this product does not compile `DicomCore` or the image codecs. `DicomCore`
+  reexports it, so existing code compiles unchanged.
+- `DicomSegmentationReader.description(contentsOf:)` and `description(fromPart10:)` return a
+  `DicomSegmentationDescription` (segments, type, size, Frame of Reference, referenced series and instances, each
+  frame's segment and plane) without reading the Pixel Data.
+- `DicomLabelVolume`: `DicomSegmentation.labelVolume()` assembles the frames of a LABELMAP, BINARY or FRACTIONAL
+  object into one volume of labels on sorted planes, with its geometry and diagnostics, and
+  `DicomLabelVolume.labelMapSegmentation(segments:frameOfReferenceUID:referencedSeriesInstanceUID:pixelPaddingValue:contentLabel:contentDescription:contentCreatorName:)`
+  gives the Label Map Segmentation that stores a volume.
+- Encapsulated Uncompressed Explicit VR Little Endian (1.2.840.10008.1.2.1.98) is read, written and transcoded to and
+  from native: `DicomTransferSyntax.encapsulatedUncompressedExplicitVRLittleEndian` and
+  `DicomEncapsulatedUncompressedFrameCodec`, with one fragment per frame holding the native frame padded to even. The
+  frame index reads it frame by frame, the DICOMweb frame retrieval service serves its frames as the uncompressed bulk
+  data of the native object, and `DicomInstanceValidator` checks each fragment against the native frame length. The
+  syntax was unknown before and its Pixel Data was read as contiguous native bytes.
+- JPEG 2000 frames under Photometric Interpretation YBR_FULL_422 with horizontally halved chroma (8 bits) are decoded
+  by the own decoder, for the five progression orders. Other subsampled shapes (4:2:0, or 4:2:2 under RGB or YBR_FULL)
+  keep their refusal.
+- `DicomDecodedFrameMetadata.isLossy`: a lossy transfer syntax, or a Photometric Interpretation with subsampled or
+  irreversibly transformed chroma.
+- Two pixel layouts that were refused are read, and the correction is recorded in `DCMDecoder.pixelDataCorrections`
+  and `DicomDecodedFrameMetadata.dataCorrections` (`DicomPixelDataCorrection`): High Bit 0 with Bits Stored above 1 is
+  read as Bits Stored - 1 (`DicomHighBit`), and native Pixel Data under Bits Allocated 12 is read as 16-bit words or
+  as packed 12-bit samples, told apart by the length of the value, by the file decoder and frame by frame through
+  `DicomSourceFrameIndex`. The stored attribute values stay readable.
+- The standard tag dictionary follows DICOM 2026e: 5,354 definitions, from the pinned 2024d source and an own PS3.6
+  2026e supplement of 80 new data elements and 4 changed ones. `Scripts/Dictionary/extract_docbook_dictionary.py`
+  derives the supplement from the DocBook of an edition.
+- `DicomStorageSOPClassUIDs` names CT Image Storage - For Processing, Enhanced CT Image Storage - For Processing and
+  Legacy Converted Enhanced CT Image Storage - For Processing, and `commonClinicalStorage`, the default of a Storage
+  SCP and of the C-GET roster, includes them.
+- `DicomDIMSEStatusClass` (`DicomNetwork`) classifies a DIMSE Status as success, warning (0001H, 0107H, 0116H and
+  Bxxx), pending, cancel or failure.
+- `DicomStorageSCPConfiguration.maximumNormalizedDataSetBytes` (16 MiB by default) bounds the data sets of N-ACTION and
+  N-EVENT-REPORT, and a command set is bounded at 4 MiB. A peer that exceeds either gets A-ABORT; before, it could
+  keep sending fragments without the last-fragment bit.
+- `SiemensCSAScrubber` zeroes the uninitialised bytes a Siemens CSA header carries after its names, VRs and values.
+  A de-identification with `keepsUnlistedPrivateElements` writes the scrubbed CSA Image and Series Header Info and
+  reports `csaHeaderScrubbed`; a header that cannot be walked is removed and reported as `csaHeaderRemoved`. The
+  default profile still removes private elements.
+- `DicomRealWorldValueMap.doubleFloatMappedRange`: Double Float Real World Value First and Last Value Mapped are read
+  when the integer pair is absent, and `contains(storedValue:)` for a `Double` and
+  `physicalValue(forStoredValue:)` use the range.
+- `DicomKeyObjectReference.retrieveURL`: Retrieve URL (0008,1190) of the series item is read from the evidence
+  sequences and written back.
+- DICOMDIR: the `WF PRESENTATION` directory record is read and written, for Waveform Presentation State Storage and
+  Waveform Acquisition Presentation State Storage. Such leaves were dropped by the reader before.
+- `DicomDataElement.hasUndefinedLengthFragments`: an OB or OW element of undefined length outside Pixel Data, such as
+  a private element written after it, is read as its run of fragment items, kept opaque and written back byte for
+  byte. Before, it failed the whole data set with `unsupportedUndefinedLengthElement`.
+- `DicomVR.unknownExplicitLayout(first:second:following:)` and `DicomVR.explicitHeaderUses32BitLength(code:)` give
+  the header layout of an explicit VR code, for code that walks an encoded data set by hand.
+- Regression tests for malformed input (`UpstreamHostileInputRegressionTests`): value lengths beyond the bytes that
+  remain, a wildcard pattern with many stars, a data set that ends in the middle of a value, 3 x 3 frames through
+  RLE and JPEG, malformed JPEG-LS headers and scans, and single-bit frames declared over too few bytes.
+
+### Changed
+
+- The encapsulated Pixel Data parser and frame reader are declared in `DicomData`, and the frame geometry values
+  (`DicomFrameGeometry`, `DicomPlaneOrientation`, `DicomPlanePosition`, `DicomPixelMeasures`, `DicomFrameContent`,
+  `DicomDerivationImage`, `DicomSourceImageReference`) in `DicomObjects`. `DicomCore` reexports both modules.
+- DIMSE SCU: a warning status is a result, not an error. `store(request:)` returns the result that carries the warning
+  status (B000H, B006H, B007H), and MPPS N-CREATE and N-SET, N-EVENT-REPORT and the storage commitment N-ACTION
+  return on 0001H, 0107H, 0116H and Bxxx. Before, these threw `dimseStatusFailure`. A failure status still throws.
+  `DicomUnifiedProcedureStepResponse.warning` is true for 0107H and 0116H too.
+- Storage SCP: a C-STORE-RQ whose Affected SOP Class UID differs from the abstract syntax of its presentation
+  context, or whose data set arrives on another context than its command, is answered with 0122H and its data set is
+  drained. Before, the request was handled with the SOP class the command named. A data set that does not parse fails
+  that C-STORE with C000H and the association goes on; before, it ended the association.
+- Pixel Spacing with one value applies to both axes. A spacing value that is not positive and finite is rejected and
+  the 1 mm default stays, with the provenance the series loader reports; an invalid Spacing Between Slices no longer
+  replaces a valid Slice Thickness.
+- `DicomSeriesLoader` judges orientation consistency by the angle between the direction cosines (`1 - cos` at most
+  2e-6, about 0.11 degrees), so a series whose cosines are rounded to three or four decimals per slice loads. Every
+  slice is projected with the normal of the series; slices order by position only when every slice has one, else by
+  Instance Number; and an object without Rows, Columns or Pixel Data is skipped. The enhanced multi-frame volume
+  loader and the enhanced-to-classic converter apply the same orientation rules.
+- DICOM JSON and the Native DICOM Model: InlineBinary is little endian for a data set read from Explicit VR Big
+  Endian, as PS3.18 F.2.7 and PS3.19 A.1.5 require, and a document that declares Explicit VR Big Endian is decoded
+  back to that order. `dicomtool convert` writes little-endian values from a Big Endian input.
+- An explicit VR field that names no known VR is read by its layout: two uppercase letters followed by two zero
+  bytes have a 32-bit length (PS3.5 7.1.2), other printable pairs a 16-bit length. `DicomDataSetParser` keeps the
+  element as UN with an `unknownVR` diagnostic when recovering and refuses it when strict; before, it threw
+  `unsupportedVR`. `DCMDecoder` logs a warning that names the tag and the code.
+- `DCMDecoder`: content of a private undefined-length sequence the header walk cannot name as a sequence is no longer
+  returned as top-level values. A nested sequence that ended inside an item let the rest of the item reach the
+  top-level attributes (dimensions, rescale, window, position, spacing, Pixel Data offset), and nested elements
+  appeared in `info(for:)` and `dataSet`.
+- `DicomQueryMatcher` accepts a DT offset from -1200 to +1400 (PS3.5 6.2); it accepted 14 hours for both signs. A
+  single DT key with a negative offset is no longer refused as a malformed range.
+
+### Fixed
+
+- A multiplexed C-FIND trapped on a response without Status, or on a request-shaped command with a pending Message ID
+  Being Responded To. It throws `malformedCommandSet`.
+- The VOI LUT and Modality LUT lookups trapped on a non-finite or out-of-range modality value, which a non-finite
+  Rescale Slope is enough to produce. They yield no result.
+- `DicomDataSetWriter` and `DicomEncapsulatedDocumentBuilder` accepted a defined length of 0xFFFFFFFF, the
+  undefined-length marker. Both refuse it (`elementLengthTooLarge`, `invalidDocumentLength`).
+- The Print SCP streaming scanner read an explicit VR SV or UV element with an 8-byte header and lost its place. It
+  and the legacy multipart decoder use the shared predicate.
+
 ## [4.0.0] - 2026-11-18
 
 Major release of the reviewed canonical sources. Swift tools 6.2, Swift 6 language mode, the platform minimums (iOS and

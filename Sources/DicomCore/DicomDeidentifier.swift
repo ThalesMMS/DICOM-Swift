@@ -39,7 +39,8 @@ public struct DicomDeidentificationProfile: Equatable, Sendable {
     public var burnedInAnnotationPolicy: BurnedInPolicy
     /// Pixel Data present and Burned In Annotation absent or not NO.
     public var unknownBurnedInPolicy: BurnedInPolicy
-    /// Private elements not covered by the Retain Safe Private Option: removed unless the caller keeps them.
+    /// Private elements not covered by the Retain Safe Private Option: removed unless the caller keeps them. A Siemens
+    /// CSA header kept this way is scrubbed of its uninitialised bytes, or removed when its layout cannot be read.
     public var keepsUnlistedPrivateElements: Bool
     /// DA/DT/TM elements Table E.1-1 does not list: removed, shifted with the modified-dates option or kept
     /// with the full-dates option, so an attribute added to the Standard after the table cannot leak a date.
@@ -197,6 +198,8 @@ public struct DicomDeidentificationReport: Equatable, Sendable {
             case burnedInAnnotation, unknownBurnedInAnnotation, descriptorRetained, encapsulatedDocumentReplaced
             case graphicsRemoved, privateRetained, unlistedTemporalRemoved, structuredContentReplaced
             case profileActionOverridden, temporalValueReplaced, pixelDataNotCleaned
+            /// A Siemens CSA header kept by policy: scrubbed of its uninitialised bytes, or removed when it cannot be.
+            case csaHeaderScrubbed, csaHeaderRemoved
         }
 
         public let kind: Kind
@@ -467,6 +470,21 @@ public struct DicomDeidentifier: Sendable {
         if profile.options.contains(.retainSafePrivate), table.isSafePrivate(tag: element.tag, creator: creator) {
             output.set(element)
             state.actions.append(.init(path: path, tag: element.tag, disposition: .kept, note: "safe private attribute"))
+            return
+        }
+        if profile.keepsUnlistedPrivateElements, creator.trimmingCharacters(in: .whitespaces).uppercased() == "SIEMENS CSA HEADER",
+           [0x10, 0x20].contains(element.element & 0xFF) {
+            // The named values stay; only the bytes the CSA writer left uninitialised, which can hold leftovers of
+            // other memory, are cleared. A header that cannot be walked cannot be cleared and is removed.
+            if let scrubbed = element.bytesValue.flatMap(SiemensCSAScrubber.scrub) {
+                output.set(DicomDataElement(tag: element.tag, vr: element.vr, value: .bytes(scrubbed.data), name: element.name))
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .changed, note: "Siemens CSA header scrubbed"))
+                state.findings.append(.init(kind: .csaHeaderScrubbed, path: path,
+                                           detail: "Siemens CSA header retained with \(scrubbed.clearedByteCount) uninitialised byte(s) cleared; its named values are not cleaned"))
+            } else {
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .removed, note: "Siemens CSA header that cannot be scrubbed"))
+                state.findings.append(.init(kind: .csaHeaderRemoved, path: path, detail: "Siemens CSA header removed: its layout cannot be read, so it cannot be scrubbed"))
+            }
             return
         }
         if profile.keepsUnlistedPrivateElements {

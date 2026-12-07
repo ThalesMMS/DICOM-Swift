@@ -25,7 +25,8 @@ extension DicomEncapsulatedPixelDataParser {
         let singleFragment: Bool
         switch transferSyntax {
         case .rleLossless, .htj2kLossless, .htj2kLosslessRPCL, .htj2k,
-             .jpegXLLossless, .jpegXLJPEGRecompression, .jpegXL, .deflatedImageFrameCompression:
+             .jpegXLLossless, .jpegXLJPEGRecompression, .jpegXL, .deflatedImageFrameCompression,
+             .encapsulatedUncompressedExplicitVRLittleEndian:
             singleFragment = true
         case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder,
              .jpegLSLossless, .jpegLSNearLossless, .jpeg2000Lossless, .jpeg2000,

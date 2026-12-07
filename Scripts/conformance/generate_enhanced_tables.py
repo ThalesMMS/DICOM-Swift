@@ -228,7 +228,10 @@ def main() -> None:
              ""]
     # One statement per IOD and per table: one dictionary literal holding all of them took the type checker more
     # than 30 GB per frontend (#3094).
-    lines += ["    static let iods: [String: IOD] = makeIODs()",
+    lines += ["    /// The edition of PS3.3 the tables were generated from.",
+              f'    static let edition = "{args.standard.name}"',
+              "",
+              "    static let iods: [String: IOD] = makeIODs()",
               "",
               "    static let tables: [String: [Row]] = makeTables()",
               "",

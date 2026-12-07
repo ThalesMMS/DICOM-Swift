@@ -15,6 +15,7 @@ internal enum DicomCompressedPixelBackend: Equatable {
     case nativeJPEGLossless
     case nativeRLELossless
     case nativeDeflatedFrames
+    case nativeEncapsulatedUncompressed
     case nativeJPEGLS
     case nativeJPEGExtended
     case nativeJPEG
@@ -57,6 +58,8 @@ internal enum DicomCompressedPixelBackendRegistry {
             return selected(.nativeRLELossless)
         case .deflatedImageFrameCompression:
             return selected(.nativeDeflatedFrames)
+        case .encapsulatedUncompressedExplicitVRLittleEndian:
+            return selected(.nativeEncapsulatedUncompressed)
         case .jpegLSLossless, .jpegLSNearLossless:
             // 16-bit colour is delivered for RGB (issue #3034); other photometrics stay at 8 bits.
             if let samplesPerPixel, samplesPerPixel > 1, let requestedBitDepth, requestedBitDepth > 8,
@@ -221,6 +224,15 @@ internal enum DicomCompressedPixelBackendRegistry {
                 families: [.deflatedFrames],
                 syntaxes: [.deflatedImageFrameCompression],
                 encodeSyntaxes: [.deflatedImageFrameCompression],
+                grayscale: 1...32,
+                color: 1...32,
+                source: .packageLinked
+            ),
+            capability(
+                id: "native-encapsulated-uncompressed",
+                families: [.encapsulatedUncompressed],
+                syntaxes: [.encapsulatedUncompressedExplicitVRLittleEndian],
+                encodeSyntaxes: [.encapsulatedUncompressedExplicitVRLittleEndian],
                 grayscale: 1...32,
                 color: 1...32,
                 source: .packageLinked

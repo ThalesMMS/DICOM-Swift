@@ -33,6 +33,7 @@ enum DicomCodecFamily: String, CaseIterable, Codable, Hashable, Sendable {
     case htj2k
     case jpegXL = "jpeg-xl"
     case deflatedFrames = "deflated-frames"
+    case encapsulatedUncompressed = "encapsulated-uncompressed"
 
     static func family(for transferSyntax: DicomTransferSyntax) -> DicomCodecFamily? {
         switch transferSyntax {
@@ -40,6 +41,8 @@ enum DicomCodecFamily: String, CaseIterable, Codable, Hashable, Sendable {
             return .rle
         case .deflatedImageFrameCompression:
             return .deflatedFrames
+        case .encapsulatedUncompressedExplicitVRLittleEndian:
+            return .encapsulatedUncompressed
         case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder:
             return .jpeg
         case .jpegLSLossless, .jpegLSNearLossless:

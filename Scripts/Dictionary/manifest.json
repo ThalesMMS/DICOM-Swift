@@ -2,7 +2,8 @@
   "schemaVersion": 1,
   "repository": "https://github.com/pydicom/pydicom",
   "commit": "f1eb627599020bcffd1eb171be9d1a71d10652f3",
-  "dicomEdition": "2024d",
+  "snapshotEdition": "2024d",
+  "dicomEdition": "2026e",
   "license": "MIT",
   "inputs": [
     {
@@ -24,10 +25,23 @@
   "ownInputs": [
     {
       "path": "Scripts/Dictionary/Sources/supplement.json",
-      "sha256": "e2d5aaa89f3b9d146dd20b5e9825a2b1bed09f533498591e3b9926550f3feb98",
-      "source": "PS3.6 2026c",
+      "sha256": "c97da569007a3c364d9b1e115a4b904382c71439a8751d612cb423fcd4678108",
+      "source": "PS3.6 2026e",
       "mode": "own-transcription",
-      "materials": []
+      "materials": [],
+      "extractor": "Scripts/Dictionary/extract_docbook_dictionary.py",
+      "docbook": [
+        {
+          "file": "part06.xml",
+          "edition": "PS3.6 2026e",
+          "sha256": "41579cf9cf180d229a411c91dcdf249a1fa47fc0f5a2385a402a16bf79e711f8"
+        },
+        {
+          "file": "part07.xml",
+          "edition": "PS3.7 2026e",
+          "sha256": "63847f5eab09381b592c39c209b62b52ef66a4dcaf1b22aa8bf49aa8f8868910"
+        }
+      ]
     }
   ]
 }

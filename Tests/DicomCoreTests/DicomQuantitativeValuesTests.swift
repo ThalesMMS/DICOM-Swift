@@ -139,6 +139,31 @@ final class DicomQuantitativeValuesTests: XCTestCase {
         XCTAssertEqual(value.source, .realWorldValueMap(label: "LINEAR"))
     }
 
+    func test_doubleFloatMappedRange_isReadWhenTheIntegerPairIsAbsent() throws {
+        let item = DicomDataSet(elements: [
+            fd(.doubleFloatRealWorldValueFirstValueMapped, [0.25]),
+            fd(.doubleFloatRealWorldValueLastValueMapped, [0.75]),
+            fd(.realWorldValueIntercept, [1.0]),
+            fd(.realWorldValueSlope, [2.0])
+        ])
+        let map = try XCTUnwrap(DicomRealWorldValueMap(dataSet: item))
+        XCTAssertEqual(map.doubleFloatMappedRange, 0.25...0.75)
+        XCTAssertTrue(map.declaresMappedRange)
+        XCTAssertEqual(map.physicalRange, 1.5...2.5)
+        XCTAssertEqual(map.physicalValue(forStoredValue: 0.5), 2.0)
+        XCTAssertNil(map.physicalValue(forStoredValue: 0.8))
+        XCTAssertFalse(map.contains(storedPixelValue: 1))
+        // An inverted pair is not a range, and the pair does not turn a LUT without its first value into a map.
+        XCTAssertNil(DicomRealWorldValueMap(dataSet: DicomDataSet(elements: [
+            fd(.doubleFloatRealWorldValueFirstValueMapped, [2]), fd(.doubleFloatRealWorldValueLastValueMapped, [1]),
+            fd(.realWorldValueIntercept, [0]), fd(.realWorldValueSlope, [1])
+        ])))
+        XCTAssertNil(DicomRealWorldValueMap(dataSet: DicomDataSet(elements: [
+            fd(.doubleFloatRealWorldValueFirstValueMapped, [0]), fd(.doubleFloatRealWorldValueLastValueMapped, [1]),
+            fd(.realWorldValueLUTData, [1, 2])
+        ])))
+    }
+
     /// Isis issue #2842: Philips MR conversions write a linear item without First/Last Value Mapped (Type 1). It maps
     /// every stored value, as GDCM reads it, with a diagnostic; a LUT still needs its first value.
     func testLinearMappingWithoutRangeAppliesToEveryStoredValueWithADiagnostic() throws {

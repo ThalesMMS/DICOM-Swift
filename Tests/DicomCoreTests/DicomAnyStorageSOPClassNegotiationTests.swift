@@ -126,6 +126,25 @@ final class DicomAnyStorageSOPClassNegotiationTests: XCTestCase {
         XCTAssertEqual(file.dataSetData, dataSetData, "the object is stored as received, not transcoded")
     }
 
+    /// Issue #3327: the CT For Processing classes of Supplement 252 are negotiated by a default Storage SCP and
+    /// named by the C-GET roster, natively and encapsulated.
+    func test_ctForProcessingClasses_areInTheDefaultStorageAndRetrieveRosters() {
+        let classes = [DicomStorageSOPClassUIDs.ctImageStorageForProcessing,
+                       DicomStorageSOPClassUIDs.enhancedCTImageStorageForProcessing,
+                       DicomStorageSOPClassUIDs.legacyConvertedEnhancedCTImageStorageForProcessing]
+        XCTAssertEqual(classes, ["1.2.840.10008.5.1.4.1.1.2.3", "1.2.840.10008.5.1.4.1.1.2.4", "1.2.840.10008.5.1.4.1.1.2.5"])
+        let configuration = DicomStorageSCPConfiguration(aeTitle: "SCP")
+        let accept = DicomAssociationNegotiator.accept(
+            associationRequest(contexts: classes.map { ($0, [.explicitVRLittleEndian]) }),
+            supportedAbstractSyntaxUIDs: configuration.supportedStorageSOPClassUIDs,
+            preferredTransferSyntaxes: configuration.transferSyntaxes)
+        XCTAssertEqual(accept.presentationContexts.map(\.result), [.acceptance, .acceptance, .acceptance])
+        for uid in classes {
+            XCTAssertTrue(DicomStorageSOPClassUIDs.readableStorage.contains(uid), uid)
+            XCTAssertTrue(DicomStorageSOPClassUIDs.readableImageStorage.contains(uid), uid)
+        }
+    }
+
     func test_readableStorage_namesEveryClassTheViewerReadsWithinOneAssociation() {
         let roster = DicomStorageSOPClassUIDs.readableStorage
         // The classes a listener probe found refused before issue #3218.
@@ -167,7 +186,7 @@ final class DicomAnyStorageSOPClassNegotiationTests: XCTestCase {
                                                     encapsulatedContextSOPClassUIDs: images)
 
         XCTAssertEqual(contexts.count, models.count + roster.count + images.count)
-        XCTAssertEqual(contexts.count, 122, "the count the conformance statement gives")
+        XCTAssertEqual(contexts.count, 128, "the count the conformance statement gives")
         XCTAssertEqual(contexts.map(\.id), contexts.indices.map { UInt8($0 * 2 + 1) })
         XCTAssertEqual(contexts.filter { $0.abstractSyntaxUID == ultrasoundMultiframe }.map(\.transferSyntaxUIDs), [
             [DicomTransferSyntax.explicitVRLittleEndian.rawValue, DicomTransferSyntax.implicitVRLittleEndian.rawValue],

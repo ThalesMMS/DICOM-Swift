@@ -1,6 +1,6 @@
 //
 //  DicomSegmentationFunctionalGroup.swift
-//  DicomCore
+//  DicomSEG
 //
 //  Functional groups whose source placement is preserved when all frames agree.
 //

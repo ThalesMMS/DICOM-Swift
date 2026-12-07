@@ -261,6 +261,15 @@ final class DicomEncapsulatedDocumentTests: XCTestCase {
         XCTAssertThrowsError(try DicomEncapsulatedDocumentBuilder.dataSet(documentData: bytes, options: options))
     }
 
+    func test_declaredLengthOfUndefinedLengthMarker_isRefused() {
+        var options = DicomEncapsulatedDocumentBuildOptions()
+        options.declaredDocumentLength = Int(UInt32.max)
+        XCTAssertThrowsError(try DicomEncapsulatedDocumentBuilder.dataSet(documentData: Data([1, 2, 3, 4]),
+                                                                          options: options)) { error in
+            XCTAssertEqual(error as? DicomEncapsulatedDocumentError, .invalidDocumentLength)
+        }
+    }
+
     func test_envelopeAndPlausibility_areSeparateOutcomes() throws {
         let garbage = try XCTUnwrap(open(documentData: Data("garbage".utf8), options: .init()).encapsulatedDocument)
         let valid = DicomEncapsulatedDocumentEnvelopeValidator.validate(garbage)

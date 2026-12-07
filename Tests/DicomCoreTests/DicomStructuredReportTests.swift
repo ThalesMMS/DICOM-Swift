@@ -67,6 +67,22 @@ final class DicomStructuredReportTests: XCTestCase {
         }
     }
 
+    func test_evidenceSeriesRetrieveURL_roundTrips() throws {
+        let root = try DicomSRMeasurementReportBuilder.build(DicomSRMeasurementReportBuilderTests.fullReport()).root
+        let reference = DicomKeyObjectReference(studyInstanceUID: "2.25.20", seriesInstanceUID: "2.25.21",
+            referencedSOPClassUID: "1.2.840.10008.5.1.4.1.1.2", referencedSOPInstanceUID: "2.25.301",
+            retrieveURL: "https://pacs.example/dicomweb/studies/2.25.20/series/2.25.21")
+        let document = DicomSRDocument(sopClassUID: DicomSRDocument.comprehensive3DSRStorageSOPClassUID,
+            templateIdentifier: "1500", root: root, currentRequestedProcedureEvidence: [reference])
+        let decoder = try open(document: document)
+        let series = try XCTUnwrap(decoder.dataSet.sequenceItems(for: .currentRequestedProcedureEvidenceSequence).first?
+            .dataSet.sequenceItems(for: .referencedSeriesSequence).first?.dataSet)
+        XCTAssertEqual(series.element(for: 0x0008_1190)?.vr, .UR)
+        let parsed = try XCTUnwrap(decoder.structuredReport)
+        XCTAssertEqual(parsed.currentRequestedProcedureEvidence.map(\.retrieveURL), [reference.retrieveURL])
+        XCTAssertEqual(parsed.currentRequestedProcedureEvidence, [reference])
+    }
+
     func test_mixedEvidenceInputs_roundTripRetainsUngroupedReferences() throws {
         let root = try DicomSRMeasurementReportBuilder.build(DicomSRMeasurementReportBuilderTests.fullReport()).root
         let references = (1...3).map { index in

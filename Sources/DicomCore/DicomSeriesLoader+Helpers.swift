@@ -51,12 +51,10 @@ extension DicomSeriesLoader {
         return nil
     }
 
-    /// Whether Pixel Spacing (0028,0030) holds two positive values, so the in-plane spacing comes from the object
-    /// rather than the decoder's 1 mm default (issue #3037).
+    /// Whether Pixel Spacing (0028,0030) holds the positive values the decoder takes, so the in-plane spacing comes
+    /// from the object rather than the decoder's 1 mm default (issues #3037, #3325).
     func hasDeclaredPixelSpacing(_ decoder: any DicomDecoderProtocol) -> Bool {
-        let values = decimalValues(from: decoder.info(for: .pixelSpacing))
-        guard values.count >= 2, let row = values[0], let column = values[1] else { return false }
-        return row.isFinite && column.isFinite && row > 0 && column > 0
+        SpatialCalibrationTagHandler.pixelSpacing(from: decoder.info(for: .pixelSpacing)) != nil
     }
 
     /// The attribute the decoder's slice interval came from: Spacing Between Slices wins over Slice Thickness, as
@@ -64,10 +62,10 @@ extension DicomSeriesLoader {
     func headerSliceSpacingSource(
         _ decoder: any DicomDecoderProtocol
     ) -> DicomSeriesVolumeGeometryProvenance.SliceSpacingSource {
-        if decimalValues(from: decoder.info(for: .sliceSpacing)).first.flatMap({ $0 }) != nil {
+        if SpatialCalibrationTagHandler.sliceInterval(from: decoder.info(for: .sliceSpacing)) != nil {
             return .spacingBetweenSlices
         }
-        return decimalValues(from: decoder.info(for: .sliceThickness)).first.flatMap({ $0 }) != nil
+        return SpatialCalibrationTagHandler.sliceInterval(from: decoder.info(for: .sliceThickness)) != nil
             ? .sliceThickness : .defaultValue
     }
 
@@ -539,5 +537,27 @@ extension DicomSeriesLoader {
         abs(lhs.x - rhs.x) < tolerance &&
         abs(lhs.y - rhs.y) < tolerance &&
         abs(lhs.z - rhs.z) < tolerance
+    }
+
+    /// Whether two unit direction cosines point the same way, judged by the angle between them: `1 - cos` at
+    /// most 2e-6, about 0.11 degrees. That is the most two cosines rounded to three decimals independently can
+    /// differ (0.001 in each component), as GE MR writes them per slice; ITK accepts 1e-6 for the same reason.
+    /// A component-wise 1e-4 refused such series (issue #3324).
+    func hasSameDirection(_ lhs: SIMD3<Double>, _ rhs: SIMD3<Double>, tolerance: Double = 2e-6) -> Bool {
+        1 - simd_dot(lhs, rhs) <= tolerance
+    }
+}
+
+extension DCMDecoder {
+    /// Whether the object declares Rows and Columns and carries pixel values (Pixel Data, Float or Double Float
+    /// Pixel Data, or a Pixel Data Provider URL): what a slice of a volume needs.
+    var declaresImagePixels: Bool {
+        guard intValue(for: DicomTag.rows.rawValue) != nil, intValue(for: DicomTag.columns.rawValue) != nil else {
+            return false
+        }
+        return offset > 0
+            || synchronized { tagMetadataCache[DicomTag.floatPixelData.rawValue] != nil
+                || tagMetadataCache[DicomTag.doubleFloatPixelData.rawValue] != nil }
+            || !info(for: DicomTag.pixelDataProviderURL.rawValue).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
