@@ -254,7 +254,8 @@ public enum DicomSegmentationBuilder {
     private static func currentDicomDateTime() -> (date: String, time: String) {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        // Content Date and Time are local time, as a DA and a TM without a Timezone Offset From UTC are read.
+        formatter.timeZone = .current
         formatter.dateFormat = "yyyyMMdd"
         let now = Date()
         let date = formatter.string(from: now)

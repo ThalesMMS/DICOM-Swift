@@ -488,6 +488,96 @@ final class DicomSegmentationTests: XCTestCase {
         }
     }
 
+    func test_binaryOverlapDiagnostic_flagsEachFrameThatSetsAPixelOfAnotherSegmentOnItsPlane() throws {
+        func frame(_ index: Int, segment: Int, z: Double, _ values: [UInt8]) -> DicomSegmentationFrame {
+            .init(index: index, segmentNumber: segment, geometry: geometry(frameIndex: index, z: z, sourceReference: nil),
+                  pixelData: .binary(values))
+        }
+        let model = DicomSegmentation(segmentationType: .binary, rows: 1, columns: 3,
+            segments: (1...3).map { DicomSegment(number: $0, label: "S\($0)") }, frames: [
+                frame(0, segment: 1, z: 1, [1, 0, 0]),
+                frame(1, segment: 2, z: 1, [1, 0, 0]),  // over segment 1
+                frame(2, segment: 1, z: 1, [1, 0, 0]),  // its own pixel, which segment 2 also set
+                frame(3, segment: 3, z: 1, [0, 1, 0]),
+                frame(4, segment: 3, z: 3, [0, 0, 1]),  // another plane
+                frame(5, segment: 1, z: 3, [0, 0, 1])   // over segment 3 on that plane
+            ], segmentsOverlap: .no)
+        let flagged = try parse(build(model)).diagnostics
+            .filter { $0.code == .segmentsOverlapDeclaredNoButOverlapping }.compactMap(\.frameIndex)
+        XCTAssertEqual(flagged, [1, 2, 5])
+    }
+
+    func test_binaryOverlapDiagnostic_manySegmentsOnEachPlaneAreReadInOnePass() throws {
+        // A hundred segments on each of twenty planes, each setting its own
+        // pixel: comparing every pair of frames of a plane took minutes here.
+        let segments = 100, planes = 20, side = 64
+        var frames: [DicomSegmentationFrame] = []
+        for plane in 0..<planes {
+            for segment in 1...segments {
+                var values = [UInt8](repeating: 0, count: side * side)
+                values[segment] = 1
+                frames.append(.init(index: frames.count, segmentNumber: segment,
+                                    geometry: geometry(frameIndex: frames.count, z: Double(plane), sourceReference: nil),
+                                    pixelData: .binary(values)))
+            }
+        }
+        let model = DicomSegmentation(segmentationType: .binary, rows: side, columns: side,
+            segments: (1...segments).map { DicomSegment(number: $0, label: "S\($0)") }, frames: frames,
+            segmentsOverlap: .no)
+        let parsed = try parse(build(model))
+        XCTAssertEqual(parsed.frames.count, segments * planes)
+        XCTAssertFalse(parsed.diagnostics.contains { $0.code == .segmentsOverlapDeclaredNoButOverlapping })
+    }
+
+    func test_segmentationRead_reportsItsProgressAndStopsWhenCancelled() throws {
+        final class Reports: @unchecked Sendable {
+            let lock = NSLock()
+            var values: [Double] = []
+            var asked = 0
+            func add(_ value: Double) { lock.lock(); values.append(value); lock.unlock() }
+            func ask() -> Int { lock.lock(); defer { lock.unlock() }; asked += 1; return asked }
+        }
+        let frames = (0..<300).map { index in
+            DicomSegmentationFrame(index: index, segmentNumber: index % 3 + 1,
+                                   geometry: geometry(frameIndex: index, z: Double(index / 3), sourceReference: nil),
+                                   pixelData: .binary([index % 2 == 0 ? 1 : 0, 0, 0, 1]))
+        }
+        let model = DicomSegmentation(segmentationType: .binary, rows: 2, columns: 2,
+            segments: (1...3).map { DicomSegment(number: $0, label: "S\($0)") }, frames: frames, segmentsOverlap: .no)
+        let bytes = try DicomDataSetWriter.part10Data(from: build(model))
+
+        let reports = Reports()
+        let read = try XCTUnwrap(DicomSegmentationReader.segmentation(
+            fromPart10: bytes, progress: DicomSegmentationReadProgress(report: { reports.add($0) })))
+        XCTAssertEqual(read, try XCTUnwrap(DicomSegmentationReader.segmentation(fromPart10: bytes)))
+        XCTAssertGreaterThan(reports.values.count, 10)
+        XCTAssertEqual(reports.values, reports.values.sorted())
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(reports.values.last), 0.9)
+        XCTAssertLessThan(try XCTUnwrap(reports.values.last), 1)
+
+        let cancelling = Reports()
+        XCTAssertThrowsError(try DicomSegmentationReader.segmentation(
+            fromPart10: bytes, progress: DicomSegmentationReadProgress(isCancelled: { cancelling.ask() > 50 }))) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        XCTAssertEqual(cancelling.asked, 51)
+    }
+
+    func test_builder_writesContentDateAndTimeInLocalTime() throws {
+        let model = DicomSegmentation(segmentationType: .binary, rows: 1, columns: 1,
+            segments: [.init(number: 1, label: "One")],
+            frames: [.init(index: 0, segmentNumber: 1, pixelData: .binary([1]))])
+        let before = Date()
+        let dataSet = build(model)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyyMMddHHmmss"
+        let written = try XCTUnwrap(formatter.date(from: try XCTUnwrap(dataSet[0x00080023]?.stringValue)
+            + (try XCTUnwrap(dataSet[0x00080033]?.stringValue))))
+        XCTAssertLessThan(abs(written.timeIntervalSince(before)), 120)
+    }
+
     private func build(_ model: DicomSegmentation) -> DicomDataSet {
         DicomSegmentationBuilder.dataSet(from: model, studyInstanceUID: "2.25.100", seriesInstanceUID: "2.25.101")
     }

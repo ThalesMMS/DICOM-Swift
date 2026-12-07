@@ -45,6 +45,24 @@ public enum DicomSegmentationReader {
         return DicomSegmentationParser.makeSegmentation(from: object.source)
     }
 
+    /// As `segmentation(contentsOf:limits:)`, reporting the frames decoded and checked to `progress`, which can
+    /// stop the read.
+    /// - Throws: when the file cannot be read or is not a parseable Part 10 file; `CancellationError` when
+    ///   `progress` asks to stop.
+    public static func segmentation(contentsOf url: URL, limits: DicomDataSetParseLimits = defaultLimits,
+                                    progress: DicomSegmentationReadProgress) throws -> DicomSegmentation? {
+        try segmentation(fromPart10: Data(contentsOf: url, options: .mappedIfSafe), limits: limits, progress: progress)
+    }
+
+    /// As `segmentation(fromPart10:limits:)`, reporting the frames decoded and checked to `progress`, which can
+    /// stop the read.
+    /// - Throws: when `data` is not a parseable Part 10 file; `CancellationError` when `progress` asks to stop.
+    public static func segmentation(fromPart10 data: Data, limits: DicomDataSetParseLimits = defaultLimits,
+                                    progress: DicomSegmentationReadProgress) throws -> DicomSegmentation? {
+        let object = try ParsedObject(part10: data, limits: limits)
+        return try DicomSegmentationParser.makeSegmentation(from: object.source, progress: progress)
+    }
+
     /// What the segmentation in the Part 10 file at `url` says before its Pixel Data: its segments, type, size,
     /// Frame of Reference, referenced series and instances, and each frame's segment and plane. The file is mapped
     /// and its Pixel Data is neither read nor decoded. Nil when the file is not a segmentation object.

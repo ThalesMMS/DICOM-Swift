@@ -17,12 +17,20 @@ package enum DicomSegmentationParser {
     /// The segmentation `source` holds; nil when it is not a segmentation object or its native Pixel Data is
     /// missing or too short for its frames.
     package static func makeSegmentation(from source: DicomSegmentationSource) -> DicomSegmentation? {
-        make(from: source, decodingFrames: true)
+        // Without a progress nothing cancels the read.
+        try? make(from: source, decodingFrames: true, progress: nil)
+    }
+
+    /// As `makeSegmentation(from:)`, reporting the frames decoded and checked to `progress`.
+    /// - Throws: `CancellationError` when `progress` asks to stop.
+    package static func makeSegmentation(from source: DicomSegmentationSource,
+                                         progress: DicomSegmentationReadProgress) throws -> DicomSegmentation? {
+        try make(from: source, decodingFrames: true, progress: progress)
     }
 
     /// What `source` says before its Pixel Data, which is not read; nil when it is not a segmentation object.
     package static func makeDescription(from source: DicomSegmentationSource) -> DicomSegmentationDescription? {
-        make(from: source, decodingFrames: false).map {
+        (try? make(from: source, decodingFrames: false, progress: nil)).map {
             DicomSegmentationDescription($0, transferSyntaxUID: source.transferSyntaxUID,
                                          numberOfFrames: max(1, source.numberOfFrames),
                                          bitsAllocated: source.bitsAllocated)
@@ -31,7 +39,9 @@ package enum DicomSegmentationParser {
 
     /// The segmentation of `source`. Without `decodingFrames` the Pixel Data is not read: the frames carry what
     /// their functional groups say and no stored values, and the checks that need the values are left out.
-    private static func make(from source: DicomSegmentationSource, decodingFrames: Bool) -> DicomSegmentation? {
+    /// - Throws: `CancellationError` when `progress` asks to stop; nothing else.
+    private static func make(from source: DicomSegmentationSource, decodingFrames: Bool,
+                             progress: DicomSegmentationReadProgress?) throws -> DicomSegmentation? {
         guard isSegmentationObject(source) else { return nil }
         let rows = source.rows
         let columns = source.columns
@@ -70,10 +80,15 @@ package enum DicomSegmentationParser {
         }
         var frames: [DicomSegmentationFrame] = []
         frames.reserveCapacity(frameCount)
+        // The frames are most of the read; checking them for overlap, the rest.
+        let checksOverlap = decodingFrames && (segmentationType == .binary || segmentationType == .fractional)
+            && DicomSegmentsOverlap(rawValue: source.text(0x00620013).dicomSegTrimmedValue) == .no
+        let steps = checksOverlap ? 2 * frameCount : frameCount
         for frameIndex in 0..<frameCount {
             if refused { break }
             var pixelData = DicomSegmentationPixelData.uninterpreted(Data())
             if decodingFrames {
+                try progress?.step(frameIndex, of: steps)
                 do {
                     guard let decoded = try framePixelData(
                         source: source,
@@ -182,24 +197,7 @@ package enum DicomSegmentationParser {
             if !present { diagnostics.append(.init(code: .segmentWithoutFrames, segmentIndex: index)) }
         }
         if decodingFrames, overlap == .no, segmentationType == .binary || segmentationType == .fractional {
-            for (index, frame) in frames.enumerated() {
-                guard frame.segmentAttribution != .unattributed, let geometry = frame.geometry,
-                      geometry.imagePositionPatient != nil, geometry.imageOrientationPatient != nil,
-                      geometry.pixelMeasures?.pixelSpacing != nil else { continue }
-                for other in frames.prefix(index) where other.segmentNumber != frame.segmentNumber
-                    && other.segmentAttribution != .unattributed {
-                    guard let otherGeometry = other.geometry,
-                          geometry.imagePositionPatient == otherGeometry.imagePositionPatient,
-                          geometry.imageOrientationPatient == otherGeometry.imageOrientationPatient,
-                          geometry.pixelMeasures == otherGeometry.pixelMeasures,
-                          geometry.frameContent?.temporalPositionIndex == otherGeometry.frameContent?.temporalPositionIndex
-                    else { continue }
-                    if zip(frame.pixelData.storedValues, other.pixelData.storedValues).contains(where: { $0 != 0 && $1 != 0 }) {
-                        diagnostics.append(.init(code: .segmentsOverlapDeclaredNoButOverlapping, frameIndex: frame.index))
-                        break
-                    }
-                }
-            }
+            diagnostics += try overlapDiagnostics(frames) { try progress?.step(frameCount + $0, of: steps) }
         }
         let sharedGroups = Set(DicomSegmentationFunctionalGroup.allCases.filter {
             sharedItems.first?.dataSet.contains($0.rawValue) == true
@@ -232,6 +230,74 @@ package enum DicomSegmentationParser {
             pixelPaddingValue: source.integer(0x00280120).flatMap(UInt16.init(exactly:)),
             paletteColorElements: paletteElements
         )
+    }
+
+    /// A frame that sets a pixel an earlier frame of another segment also sets,
+    /// on the same plane (position, orientation, pixel measures and temporal
+    /// position): the segments overlap although the object says they do not.
+    /// One diagnostic per such frame.
+    ///
+    /// One pass over the frames: each plane keeps, for every pixel, the segment
+    /// that set it, or that more than one did. Comparing each frame with every
+    /// earlier one grew with the square of the frames on a plane: a binary
+    /// object with a hundred segments on each of a hundred planes took hours.
+    private static func overlapDiagnostics(_ frames: [DicomSegmentationFrame],
+                                           step: (Int) throws -> Void) throws -> [DicomSegmentationDiagnostic] {
+        struct PlaneKey: Hashable {
+            let position: SIMD3<Double>
+            let temporalPositionIndex: Int?
+        }
+        final class Plane {
+            let orientation: DicomPlaneOrientation
+            let measures: DicomPixelMeasures
+            /// The segment that set each pixel; `unset` or `several`.
+            var owners: [Int] = []
+            init(orientation: DicomPlaneOrientation, measures: DicomPixelMeasures) {
+                self.orientation = orientation
+                self.measures = measures
+            }
+        }
+        // Segment numbers are unsigned 16-bit values: these two are never one.
+        let unset = Int.min, several = Int.max
+        var planes: [PlaneKey: [Plane]] = [:]
+        var diagnostics: [DicomSegmentationDiagnostic] = []
+        for (done, frame) in frames.enumerated() {
+            try step(done)
+            guard frame.segmentAttribution != .unattributed, let geometry = frame.geometry,
+                  let position = geometry.imagePositionPatient, let orientation = geometry.imageOrientationPatient,
+                  let measures = geometry.pixelMeasures, measures.pixelSpacing != nil else { continue }
+            let key = PlaneKey(position: position, temporalPositionIndex: geometry.frameContent?.temporalPositionIndex)
+            let plane: Plane
+            if let found = planes[key]?.first(where: { $0.orientation == orientation && $0.measures == measures }) {
+                plane = found
+            } else {
+                plane = Plane(orientation: orientation, measures: measures)
+                planes[key, default: []].append(plane)
+            }
+            let values = frame.pixelData.storedValues
+            if plane.owners.count < values.count {
+                plane.owners += [Int](repeating: unset, count: values.count - plane.owners.count)
+            }
+            let segment = frame.segmentNumber
+            var overlaps = false
+            values.withUnsafeBufferPointer { values in
+                plane.owners.withUnsafeMutableBufferPointer { owners in
+                    for pixel in values.indices where values[pixel] != 0 {
+                        let owner = owners[pixel]
+                        if owner == unset {
+                            owners[pixel] = segment
+                        } else if owner != segment {
+                            overlaps = true
+                            owners[pixel] = several
+                        }
+                    }
+                }
+            }
+            if overlaps {
+                diagnostics.append(.init(code: .segmentsOverlapDeclaredNoButOverlapping, frameIndex: frame.index))
+            }
+        }
+        return diagnostics
     }
 
     /// Series Instance UIDs of the Referenced Series Sequence items.

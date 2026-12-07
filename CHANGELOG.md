@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.1] - 2026-12-07
+
+Patch release of 4.1.0 that changes only `DicomSEG`.
+
+### Added
+
+- `DicomSegmentationReadProgress` and `DicomSegmentationReader.segmentation(contentsOf:limits:progress:)` / `segmentation(fromPart10:limits:progress:)`: the read reports the fraction of frames decoded and checked, and stops with `CancellationError` when asked; the existing signatures are unchanged
+
+### Fixed
+
+- `DicomSegmentationParser`: the check of a binary or fractional segmentation that declares no overlap reads each frame once, keeping per plane which segment set each pixel, instead of comparing every pair of frames on a plane; an object with a hundred segments on each of a hundred planes no longer takes hours. Frames and diagnostics are unchanged
+- `DicomSegmentationBuilder` writes the default Content Date and Content Time in local time, as a DA and a TM without a Timezone Offset From UTC are read; they were written in UTC
+
 ## [4.1.0] - 2026-12-07
 
 Minor release of the reviewed canonical sources since 4.0.0. Swift tools 6.2, Swift 6 language mode and the platform

@@ -1,3 +1,34 @@
+# 4.1.1
+
+This patch release of 4.1.0 changes only `DicomSEG`. Swift tools 6.2, Swift 6
+language mode, the platform minimums (iOS and visionOS 26.0, macOS 15.0) and
+the products are unchanged. No public declaration is removed or renamed.
+
+## Fixed
+
+- Reading a binary or fractional segmentation that declares no segment
+  overlap checks the overlap in one pass over its frames, keeping per plane
+  which segment set each pixel. Each frame was compared with every earlier
+  frame of its plane: an object with a hundred segments on each of a hundred
+  planes did not finish. Frames and diagnostics are unchanged.
+- `DicomSegmentationBuilder` writes the default Content Date and Content Time
+  in local time, as a DA and a TM without a Timezone Offset From UTC are read;
+  they were written in UTC.
+
+## Added
+
+- `DicomSegmentationReadProgress`, and the reader overloads
+  `DicomSegmentationReader.segmentation(contentsOf:limits:progress:)` and
+  `segmentation(fromPart10:limits:progress:)`: the read reports the fraction
+  of frames decoded and checked, and stops with `CancellationError` when
+  asked. The existing signatures are unchanged.
+
+## Tested
+
+Focused `DicomSegmentationTests` and `DicomSegmentationParametricMapCorpusTests`
+(overlap per frame, many segments on each plane, read progress and
+cancellation, local content time) and the minimal consumer of the export.
+
 # 4.1.0
 
 This minor release synchronizes the reviewed canonical sources since 4.0.0.

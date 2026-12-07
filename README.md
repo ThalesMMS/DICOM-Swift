@@ -618,7 +618,7 @@ Add to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.0")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.1")
 ]
 ```
 
@@ -849,7 +849,7 @@ See [USAGE_EXAMPLES.md](USAGE_EXAMPLES.md#type-safe-value-types-v2-apis) for det
 
 1. File -> Add Packages...
 2. Paste `https://github.com/ThalesMMS/DICOM-Swift.git`
-3. Select version `4.1.0` or later
+3. Select version `4.1.1` or later
 4. Add Package
 
 ### Via Package.swift
@@ -857,7 +857,7 @@ See [USAGE_EXAMPLES.md](USAGE_EXAMPLES.md#type-safe-value-types-v2-apis) for det
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.0")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.1")
 ],
 targets: [
     .target(
@@ -1408,7 +1408,7 @@ Add DicomSwiftUI to your SwiftUI project:
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.0")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.1")
 ],
 targets: [
     .target(
