@@ -1239,6 +1239,10 @@ struct DecoderPipeline: Sendable {
         // Code-block dimensions
         let cbWidthExp = Int(try reader.readUInt8()) + 2
         let cbHeightExp = Int(try reader.readUInt8()) + 2
+        // Table A.18: exponents of 2...10 whose sum is at most 12 (#3399).
+        guard cbWidthExp <= 10, cbHeightExp <= 10, cbWidthExp + cbHeightExp <= 12 else {
+            throw J2KError.decodingError("Code-block size exponents \(cbWidthExp) and \(cbHeightExp) are outside Table A.18")
+        }
         config.codeBlockSize = (width: 1 << cbWidthExp, height: 1 << cbHeightExp)
 
         // Code-block style (Table A.19)
@@ -1318,6 +1322,10 @@ struct DecoderPipeline: Sendable {
         // Code-block dimensions
         let cbWidthExp = Int(try reader.readUInt8()) + 2
         let cbHeightExp = Int(try reader.readUInt8()) + 2
+        // Table A.18: exponents of 2...10 whose sum is at most 12 (#3399).
+        guard cbWidthExp <= 10, cbHeightExp <= 10, cbWidthExp + cbHeightExp <= 12 else {
+            throw J2KError.decodingError("Code-block size exponents \(cbWidthExp) and \(cbHeightExp) are outside Table A.18")
+        }
         config.codeBlockSize = (width: 1 << cbWidthExp, height: 1 << cbHeightExp)
 
         // Code-block style (Table A.19)

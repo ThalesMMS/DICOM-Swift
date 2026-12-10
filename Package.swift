@@ -29,6 +29,7 @@ let package = Package(
         .library(name: "DicomCodecs", targets: ["DicomCodecs"]),
         .library(name: "DicomObjects", targets: ["DicomObjects"]),
         .library(name: "DicomSEG", targets: ["DicomSEG"]),
+        .library(name: "DicomJPEGXLCodec", targets: ["DicomJPEGXLCodec"]),
         .library(name: "DicomNetwork", targets: ["DicomNetwork"]),
         .library(name: "DicomData", targets: ["DicomData"]),
         .library(name: "DicomCore", targets: ["DicomCore"]),
@@ -78,6 +79,7 @@ let package = Package(
         .testTarget(name: "DicomCodecsTests", dependencies: ["DicomCodecs"]),
         .testTarget(name: "DicomObjectsTests", dependencies: ["DicomObjects"]),
         .testTarget(name: "DicomSEGTests", dependencies: ["DicomSEG"]),
+        .testTarget(name: "DicomJPEGXLCodecTests", dependencies: ["DicomJPEGXLCodec"]),
         .testTarget(name: "DicomNetworkTests", dependencies: ["DicomNetwork"]),
 
         .target(name: "DicomDocumentContent", dependencies: ["DicomCore"]),
@@ -89,6 +91,9 @@ let package = Package(
         .target(name: "DicomJPEGLS", path: "Sources/DicomJPEGLS"),
         // Vendored JPEG XL codec: Raster-Lab/JXLSwift 1.4.0 (MIT), see ThirdPartyNotices.txt. Issue #2332.
         .target(name: "DicomJPEGXL", path: "Sources/DicomJPEGXL", swiftSettings: [.enableExperimentalFeature("StrictConcurrency")]),
+        // Synchronous frame-level JPEG XL decode and lossless encode under the DICOM frame contract, for consumers
+        // that do not link DicomCore.
+        .target(name: "DicomJPEGXLCodec", dependencies: ["DicomJPEGXL"], swiftSettings: [.enableExperimentalFeature("StrictConcurrency")]),
         // Vendored JPEG 2000 Part 1/15 CPU codec: Raster-Lab/J2KSwift 11.0.2 J2KCore+J2KCodec without GPU/NEON/MJ2 (MIT; BSD-2-Clause), plus later upstream fixes listed in ThirdPartyNotices.txt.
         .target(name: "DicomJPEG2000", dependencies: ["DicomJPEG2000NEON"], path: "Sources/DicomJPEG2000"),
         // Tier-1 hot paths of the same J2KSwift core in plain C, no unsafe flags: the HT block coder and the EBCOT block
@@ -117,7 +122,8 @@ let package = Package(
                 .product(name: "ZIPFoundation", package: "ZIPFoundation"),
                 "DicomJPEG2000",
                 "DicomJPEGLS",
-                "DicomJPEGXL"
+                "DicomJPEGXL",
+                "DicomJPEGXLCodec"
             ],
             path: "Sources/DicomCore",
             exclude: [

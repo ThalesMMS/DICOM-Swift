@@ -57,7 +57,7 @@ with reversible intent and .81 with an explicit NEAR value.
 JPEG XL .110/.111/.112 runs on the vendored `DicomJPEGXL` target (the JXLSwift
 1.4.0 core, issue #2332) whose Modular decoder was rewritten reference-exact
 against libjxl: Bits Stored 1–16 grayscale with a Pixel Representation level
-shift, RGB8 (colour above 8 bits at codec level only), palette/Squeeze/RCT streams, groups and passes, and the DICOM
+shift, RGB8 (RGB of 9–16 bits is decoded to 16-bit RGB, never written; #3398), palette/Squeeze/RCT streams, groups and passes, and the DICOM
 ICC Profile carried inside the codestream as a passthrough. Since its
 qualification against libjxl 0.12 (issue #3245) the rollout defaults to
 `DICOM_JXLSWIFT_MODE=preferred`; `disabled` rolls it back. `.111` verifies JPEG

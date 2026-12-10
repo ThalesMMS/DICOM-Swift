@@ -51,7 +51,9 @@ final class DicomFrameCodecBackendTests: XCTestCase {
     func test_currentCapabilityCatalogIncludesLinkedAndRuntimeBackends() throws {
         let capabilities = DicomCodecCapabilities.frameBackends(environment: [:])
 
-        XCTAssertEqual(capabilities.count, 14)
+        // Fifteen since Encapsulated Uncompressed joined the catalog (issue #3348).
+        XCTAssertEqual(capabilities.count, 15)
+        XCTAssertNotNil(capabilities.first { $0.identifier == "native-encapsulated-uncompressed" })
         XCTAssertEqual(
             capabilities.first { $0.identifier == "native-deflated-frames" }?.encodeTransferSyntaxUIDs,
             [DicomTransferSyntax.deflatedImageFrameCompression.rawValue]

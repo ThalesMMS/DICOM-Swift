@@ -834,6 +834,37 @@ extension JBRDBox {
     ///   metadata boxes).
     /// - `com_data`, `inter_marker_data`, `tail_data` — full payload
     ///   from Brotli.
+    /// The exact length of the Brotli payload that
+    /// `distributeBrotliPayload` consumes: the unknown APP markers,
+    /// the COM markers, the inter-marker data and the tail, as this
+    /// Bundle declares them. A payload of any other length is refused
+    /// there, so the decoder can stop at this length.
+    package var brotliPayloadSize: Int {
+        var size = tailData.count
+        for i in 0..<appData.count where appMarkerType[i] == .unknown {
+            size += appData[i].count
+        }
+        for data in comData { size += data.count }
+        for data in interMarkerData { size += data.count }
+        return size
+    }
+
+    /// The largest Exif box (its 4-byte TIFF header offset included)
+    /// and XMP box that the kExif and kXMP markers of this Bundle can
+    /// hold; zero when there is no such marker.
+    package var metadataBoxCapacity: (exif: Int, xmp: Int) {
+        var exif = 0
+        var xmp = 0
+        for i in 0..<appData.count {
+            switch appMarkerType[i] {
+            case .exif: exif += max(0, appData[i].count - 9)
+            case .xmp: xmp += max(0, appData[i].count - 32)
+            default: break
+            }
+        }
+        return (exif > 0 ? exif + 4 : 0, xmp)
+    }
+
     package mutating func distributeBrotliPayload(
         _ decoded: Data,
         external: ExternalMetadata = ExternalMetadata()

@@ -123,8 +123,14 @@ package enum ICCStream {
         var stream = TokenStreamReader(header: header, codebook: codebook)
         var decompressed = [UInt8]()
         let n = Int(encSize)
-        decompressed.reserveCapacity(n)
+        decompressed.reserveCapacity(min(n, 1 << 20))
+        let firstBit = r.position
         for i in 0..<n {
+            // libjxl `ICCReader::Process`: every 65536 bytes, a declared size the bits read so far cannot account
+            // for (more than 256 bytes per byte read) is a corrupted stream, not a profile to wait for (#3399).
+            if i > 0, i & 0xFFFF == 0, i > (r.position - firstBit) * 32 {
+                throw ICCStreamError.malformed("encoded ICC size is not backed by the stream")
+            }
             let b1 = i >= 1 ? Int(decompressed[i - 1]) : 0
             let b2 = i >= 2 ? Int(decompressed[i - 2]) : 0
             let ctx = iccANSContext(i: i, b1: b1, b2: b2)

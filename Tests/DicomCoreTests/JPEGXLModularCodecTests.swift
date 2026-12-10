@@ -335,14 +335,9 @@ final class JPEGXLModularCodecTests: XCTestCase {
             let codestream = try Data(contentsOf: jxl)
             let descriptor = Self.descriptor(Self.lossless, width: c.width, height: c.height, precision: c.precision, signed: c.signed, channels: c.channels)
             if c.channels == 3 && c.precision > 8 {
-                // The codec covers RGB up to 16 bits; the DICOM frame contract carries RGB8 only.
+                // RGB above 8 bits is decoded by the DICOM adapter too (16-bit RGB), and checked below.
                 let frame = try JXLDecoder().decodeModularFrame(codestream)
                 for ch in 0..<3 { XCTAssertEqual(frame.planes[ch], planes[ch], "\(c.name) channel \(ch)") }
-                do {
-                    _ = try await backend.decode(DicomFrameDecodeRequest(frameData: codestream, descriptor: descriptor, frameIndex: 0))
-                    XCTFail("\(c.name): colour above 8 bits must be refused by the DICOM adapter")
-                } catch is DicomJXLSwiftBackendError {}
-                continue
             }
             let decoded = try await backend.decode(DicomFrameDecodeRequest(frameData: codestream, descriptor: descriptor, frameIndex: 0))
             XCTAssertEqual(decoded.buffer.data, Self.stored(planes, bitsAllocated: descriptor.bitsAllocated), c.name)

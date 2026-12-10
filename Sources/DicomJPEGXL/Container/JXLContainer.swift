@@ -218,7 +218,8 @@ package func extractCodestream(from boxes: [JXLBox], in data: Data) throws -> Da
 /// throw `notImplemented` (consistent with `BrotliDecoder`).
 package func extractMetadataBox(
     type wantedType: String,
-    from boxes: [JXLBox], in data: Data
+    from boxes: [JXLBox], in data: Data,
+    maxDecompressedSize: Int? = nil
 ) throws -> Data? {
     let data = data.startIndex == 0 ? data : Data(data)
     // Direct box match.
@@ -239,8 +240,9 @@ package func extractMetadataBox(
             let brotliPayload = data.subdata(
                 in: (brob.payloadRange.lowerBound + 4)
                     ..< brob.payloadRange.upperBound)
-            // Decompress.
-            return try BrotliDecoder.decode(brotliPayload)
+            // Decompress, no further than the caller's limit.
+            return try BrotliDecoder.decode(
+                brotliPayload, maxOutputSize: maxDecompressedSize)
         }
     }
     return nil

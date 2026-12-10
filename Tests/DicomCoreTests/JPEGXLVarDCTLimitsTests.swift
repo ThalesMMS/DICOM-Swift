@@ -124,19 +124,20 @@ final class JPEGXLVarDCTLimitsTests: XCTestCase {
         assertRefused("more than 8 frames before the image") { try JXLDecoder().decode(beyond) }
     }
 
-    func test_highDepthRGBIsRefusedByDICOMAdapterBeforeReadingPixels() async throws {
+    /// High-depth RGB is decoded to 16-bit RGB since issue #3398 (`DicomJXLDeepColourFrameTests`); writing it stays
+    /// refused, for both routes.
+    func test_highDepthRGBEncodingIsRefusedByDICOMAdapter() throws {
         for bits in [9, 12, 16] {
             let descriptor = DicomCompressedFrameDescriptor(
                 transferSyntaxUID: DicomTransferSyntax.jpegXL.rawValue, rows: 13, columns: 17,
                 bitsAllocated: 16, bitsStored: bits, highBit: bits - 1, pixelRepresentation: 0,
                 samplesPerPixel: 3, photometricInterpretation: "RGB", planarConfiguration: 0)
-            do {
-                _ = try await DicomJXLSwiftBackend().decode(
-                    DicomFrameDecodeRequest(frameData: Data(), descriptor: descriptor, frameIndex: 0))
-                XCTFail("High-depth RGB must not be truncated to RGB8")
-            } catch let error as DicomJXLSwiftBackendError {
-                guard case .unsupportedShape = error else { return XCTFail("\(error)") }
-                XCTAssertTrue("\(error)".lowercased().contains("bit"), "\(error)")
+            for intent in [DicomEncodingIntent.reversible, .irreversible(quality: 0.9)] {
+                XCTAssertThrowsError(try DicomJXLSwiftBackend.validateEncoding(
+                    descriptor: descriptor, targetTransferSyntaxUID: descriptor.transferSyntaxUID, intent: intent)) { error in
+                    guard case DicomJXLSwiftBackendError.unsupportedShape = error else { return XCTFail("\(error)") }
+                    XCTAssertTrue("\(error)".lowercased().contains("bit"), "\(error)")
+                }
             }
         }
     }

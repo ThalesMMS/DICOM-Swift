@@ -12,7 +12,7 @@ import XCTest
 #if canImport(Metal)
 import Metal
 #endif
-@testable import DicomCore
+import DicomCore
 
 public enum DicomRuntimeCapability: String, CaseIterable, Codable, Sendable {
     case bundledSyntheticFixtures

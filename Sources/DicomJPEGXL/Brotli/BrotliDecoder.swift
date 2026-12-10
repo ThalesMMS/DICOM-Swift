@@ -34,15 +34,21 @@ package enum BrotliDecoder {
     ///   the output buffer; ignored if nil. Useful when the caller
     ///   knows the size from a containing format (e.g. `jbrd` box
     ///   payload sizing).
+    /// - Parameter maxOutputSize: optional limit on the decoded size.
+    ///   A meta-block that would take the output past it is refused
+    ///   with `outputBufferOverflow` before it is decoded, so a small
+    ///   stream cannot expand without bound. Nil means no limit.
     /// - Returns: the fully decompressed output bytes.
     /// - Throws: a `BrotliError` describing the failure (bitstream
     ///   wrap, malformed code, not-implemented path, etc.).
     package static func decode(
-        _ input: Data, expectedOutputSize: Int? = nil
+        _ input: Data, expectedOutputSize: Int? = nil,
+        maxOutputSize: Int? = nil
     ) throws -> Data {
         var r = BitReader(input)
         return try decode(reader: &r,
-            expectedOutputSize: expectedOutputSize)
+            expectedOutputSize: expectedOutputSize,
+            maxOutputSize: maxOutputSize)
     }
 
     /// Decode from a `BitReader` (caller-supplied). Used by the
@@ -52,7 +58,8 @@ package enum BrotliDecoder {
     /// Brotli stream.
     package static func decode(
         reader r: inout BitReader,
-        expectedOutputSize: Int? = nil
+        expectedOutputSize: Int? = nil,
+        maxOutputSize: Int? = nil
     ) throws -> Data {
         var output = Data()
         if let n = expectedOutputSize {
@@ -85,6 +92,12 @@ package enum BrotliDecoder {
                 try r.skip(bits: count * 8)
                 if mh.isLast { break }
                 continue
+            }
+            // Each meta-block declares its length (MLEN) up front:
+            // refuse one that would pass the limit before decoding it.
+            if let limit = maxOutputSize, mh.payloadSize > limit - output.count {
+                throw BrotliError.outputBufferOverflow(
+                    needed: output.count + mh.payloadSize, capacity: limit)
             }
             if mh.isUncompressed {
                 // Normal uncompressed meta-block.

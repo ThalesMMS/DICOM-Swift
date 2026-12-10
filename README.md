@@ -618,7 +618,7 @@ Add to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.1")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.2.0")
 ]
 ```
 
@@ -849,7 +849,7 @@ See [USAGE_EXAMPLES.md](USAGE_EXAMPLES.md#type-safe-value-types-v2-apis) for det
 
 1. File -> Add Packages...
 2. Paste `https://github.com/ThalesMMS/DICOM-Swift.git`
-3. Select version `4.1.1` or later
+3. Select version `4.2.0` or later
 4. Add Package
 
 ### Via Package.swift
@@ -857,7 +857,7 @@ See [USAGE_EXAMPLES.md](USAGE_EXAMPLES.md#type-safe-value-types-v2-apis) for det
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.1")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.2.0")
 ],
 targets: [
     .target(
@@ -1408,7 +1408,7 @@ Add DicomSwiftUI to your SwiftUI project:
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.1.1")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.2.0")
 ],
 targets: [
     .target(
@@ -1744,14 +1744,20 @@ and writer (native, RLE Lossless and deflated frames) and label volumes, without
 the file decoder or the image codecs; its consumers also import `DicomData` and
 `DicomObjects`. `DicomNetwork` contains
 PDU/command encoding, association state and neutral transport contracts.
+`DicomJPEGXLCodec` is a synchronous frame-level JPEG XL codec for consumers that
+do not link `DicomCore`: `DicomJPEGXLFrameCodec` decodes one frame of the three
+JPEG XL transfer syntaxes to native pixels (or, for JPEG recompression, to the
+rebuilt JPEG) and encodes lossless frames, under the DICOM frame contract and with
+typed failures; it depends only on `DicomJPEGXL`. `DicomCore` uses it for that
+contract and does not reexport it.
 Their minimum consumers do not link UI or Raster codec products. The existing
-`DicomCore` product reexports these public APIs and retains the remaining adapters;
+`DicomCore` product reexports these public APIs, except `DicomJPEGXLCodec`, and retains the remaining adapters;
 `DicomAppleMedia` and `DicomSwiftUI` remain optional. Deployment floors are unchanged.
 Resolving the package's declared dependencies is distinct from linking a product.
 
 Run `python3 Scripts/validate_target_boundaries.py` to check the evaluated graph,
 cycles, minimum imports and linkage. `DicomDataTests`, `DicomCodecsTests`,
-`DicomObjectsTests`, `DicomSEGTests` and `DicomNetworkTests` exercise consumers with only their
+`DicomObjectsTests`, `DicomSEGTests`, `DicomJPEGXLCodecTests` and `DicomNetworkTests` exercise consumers with only their
 selected product; the existing DicomCore suites check compatibility. The extraction
 does not claim completed codec internalization or new profile qualification.
 
@@ -1812,6 +1818,10 @@ DICOM-Swift/
 |   |-- DicomSegmentationReader.swift # Part 10 reader without the file decoder
 |   |-- DicomSegmentationBuilder.swift # Dataset authoring
 |   `-- DicomLabelVolume.swift    # One volume of labels and its Label Map
+|-- Sources/DicomJPEGXLCodec/
+|   |-- DicomJPEGXLFrameCodec.swift # Synchronous JPEG XL frame decode and lossless encode
+|   |-- DicomJPEGXLFrameCodec+Decoding.swift # Frame contract, routing and sample conversion
+|   `-- DicomJPEGXLFrameCodec+Failure.swift # Typed unsupported, mismatch and malformed failures
 |-- Sources/DicomNetwork/
 |   |-- DicomDIMSENetwork.swift   # PDU, command and association contracts
 |   `-- DicomUserIdentity.swift   # Association identity negotiation values
@@ -1846,6 +1856,7 @@ DICOM-Swift/
 |-- Tests/DicomCodecsTests/
 |-- Tests/DicomObjectsTests/
 |-- Tests/DicomSEGTests/
+|-- Tests/DicomJPEGXLCodecTests/
 |-- Tests/DicomNetworkTests/
 |-- Tests/DicomCoreTests/
 `-- Tests/DicomAppleMediaTests/
@@ -2025,7 +2036,7 @@ autoreleasepool {
 
 - Compressed and referenced transfer syntaxes: inspect `DicomTransferSyntaxRegistry.standard.compressedPixelSupportMatrix` for the explicit status of every compressed pixel syntax. JPEG Lossless, RLE, JPEG Extended 12-bit grayscale, and JPEG 2000 Part 2 (.92/.93, own Annex J codec in DicomJPEG2000) are `decoded` natively. JPEG Baseline, JPEG Extended <=8-bit, JPEG-LS, and JPEG 2000 are `delegated` to ImageIO, JLSwift, CharLS, J2KSwift, OpenJPEG, or `DicomJP3DVolumeDocument` with documented limits. JLSwift 0.9.1 is qualified for async JPEG-LS .80/.81 on aligned 8–16-bit grayscale and RGB8, defaults to the own DicomJPEGLS backend, and can be disabled with `DICOM_JLSWIFT_MODE=disabled`; lower-depth grayscale and >8-bit color remain typed exclusions. J2KSwift 11.0.2 is qualified for the two JPEG 2000 frame UIDs through the async reader, defaults to the own DicomJPEG2000 backend, and can be disabled with `DICOM_J2KSWIFT_MODE=disabled`. `DicomSeriesLoader` volume builds (series, Enhanced and classic multi-frame) decode .90/.91 and HTJ2K slices through that same async selection (issue #3050), so the full build equals the stream and needs no OpenJPEG runtime. The same .90/.91 path supports ROI, resolution and cumulative quality-layer requests, including the qualified combined profiles recorded in the partial-decode evidence. These operations consume a complete local codestream and are not JPIP or arbitrary-prefix streaming. HTJ2K .201–.203 decode uses the own qualified CPU backend; OpenJPEG is an optional fallback for other eligible profiles. Encoding is a separate CPU-only qualification: the async `DicomTranscoder` accepts reversible or explicit NEAR intent for JPEG-LS .80/.81 and explicit reversible or irreversible intent for JPEG 2000 .90/.91 and HTJ2K .201-.203; JPEG 2000 Part 2 .92/.93 uses the bounded multi-component profiles described by `DicomJ2KPart2Profile`; arbitrary Part 2 transforms are not implied. JPIP `.94/.95/.204/.205` uses the bounded stateless complete-entity profile documented in `DISTRIBUTION.md`; JPIP and video syntaxes are `streamed-only`, and Deflated Explicit VR Little Endian is dataset-level zlib compression.
 - The external Raster-Lab packages are absent from the production and test resolution graph. Selected JLISwift source is incorporated as DicomJPEG; the previous candidate DEFER review retains historical GDCM EOT-only evidence. Current JPEG support and refusals are documented in `DISTRIBUTION.md`. `DISTRIBUTION.md` records preserved Apache-2.0, libjxl and IJG materials and distinguishes the unknown original libjpeg port revision from the retained comparison snapshot.
-- JPEG XL UIDs .110/.111/.112 are decoded by the vendored DicomJPEGXL codec, preferred by default since its qualification against libjxl 0.12 (issue #3245; `DICOM_JXLSWIFT_MODE=disabled` rolls it back); the own Modular lossless routes cover Bits Stored 1–16 grayscale (signed through a Pixel Representation level shift), RGB8 (colour above 8 bits at codec level only), the DICOM ICC Profile embedded in the codestream, and byte-identical JPEG recompression (own reconstruction reader/writer for SOF0/SOF1/SOF2 Huffman JPEG, exact against the source and `djxl` in every direction, `.111` ↔ `.50`/`.51` without decoding for SOF0/SOF1 respectively; progressive SOF2 is refused under both UIDs), exact against libjxl in both directions; the own VarDCT decoder reads lossy `.112` streams (progressive DC/AC, resampling, noise, lossy Modular, custom quantisation) within one code of libjxl and lossy output is written only for an explicit `DicomEncodingIntent.jpegXL(options:)` distance with the derivation record; the 8/12/16-bit grayscale and RGB8 encoder meets size ≤ 1.25× cjxl and PSNR ≥ cjxl − 0.5 dB on the declared 68-case corpus at the same distance and effort 7 (`DISTRIBUTION.md`). The decoder meets the eight-case single-thread Release budget of ≤ 3× `djxl` (maximum 2.464×, process/PNM IO included for `djxl`), preserving all 68 decoded output hashes and DC/AC group cancellation. The `.111` bridge also meets its eight-case Release budget of ≤ 5× cjxl/djxl (maximum 4.727× to recompress and 2.925× to reconstruct), with 25/25 accepted JXL output hashes unchanged and exact JPEG reconstruction (`DISTRIBUTION.md`). The #2378 matrix cell `codec.jxl.vardct.excluded-profiles` lists tested refusals for patches/splines, nonzero AC in six DCT128/256 strategies, upsampled extra channels, custom geometry/opsin, standalone DC extraction, more than eight DC frames, lossy animation beyond its first image, blending and Modular XYB EPF; RGB above 8 bits stays outside the DICOM frame contract. Implicit DIMSE negotiation and sole clinical archive use remain excluded.
+- JPEG XL UIDs .110/.111/.112 are decoded by the vendored DicomJPEGXL codec, preferred by default since its qualification against libjxl 0.12 (issue #3245; `DICOM_JXLSWIFT_MODE=disabled` rolls it back); the own Modular lossless routes cover Bits Stored 1–16 grayscale (signed through a Pixel Representation level shift), RGB8 (RGB of 9–16 bits is decoded to 16-bit RGB, never written; #3398), the DICOM ICC Profile embedded in the codestream, and byte-identical JPEG recompression (own reconstruction reader/writer for SOF0/SOF1/SOF2 Huffman JPEG, exact against the source and `djxl` in every direction, `.111` ↔ `.50`/`.51` without decoding for SOF0/SOF1 respectively; progressive SOF2 is refused under both UIDs), exact against libjxl in both directions; the own VarDCT decoder reads lossy `.112` streams (progressive DC/AC, resampling, noise, lossy Modular, custom quantisation) within one code of libjxl and lossy output is written only for an explicit `DicomEncodingIntent.jpegXL(options:)` distance with the derivation record; the 8/12/16-bit grayscale and RGB8 encoder meets size ≤ 1.25× cjxl and PSNR ≥ cjxl − 0.5 dB on the declared 68-case corpus at the same distance and effort 7 (`DISTRIBUTION.md`). The decoder meets the eight-case single-thread Release budget of ≤ 3× `djxl` (maximum 2.464×, process/PNM IO included for `djxl`), preserving all 68 decoded output hashes and DC/AC group cancellation. The `.111` bridge also meets its eight-case Release budget of ≤ 5× cjxl/djxl (maximum 4.727× to recompress and 2.925× to reconstruct), with 25/25 accepted JXL output hashes unchanged and exact JPEG reconstruction (`DISTRIBUTION.md`). The #2378 matrix cell `codec.jxl.vardct.excluded-profiles` lists tested refusals for patches/splines, nonzero AC in six DCT128/256 strategies, upsampled extra channels, custom geometry/opsin, standalone DC extraction, more than eight DC frames, lossy animation beyond its first image, blending and Modular XYB EPF; RGB above 8 bits stays outside the DICOM frame contract. Implicit DIMSE negotiation and sole clinical archive use remain excluded.
 - Color display conversion: inspect `DicomColorDisplayConversionMatrix.standard` separately from compressed pixel support. `displayRGBPixelBuffer(frame:)` converts supported MONOCHROME1, MONOCHROME2, RGB, PALETTE COLOR, YBR_FULL, and YBR_FULL_422 native frames to interleaved RGB8 display data. Unsupported YBR variants, alpha/extra samples, unsupported planar layouts, and unsupported bit depths throw `DicomColorConversionError.unsupportedColorPath` with photometric interpretation, samples per pixel, planar configuration, bits allocated, and transfer syntax context.
 - Dataset and file writing: inspect `DicomTransferSyntaxRegistry.standard.writeSupportMatrix` before writing. `DicomDataSetWriter` writes native and Deflated datasets, writes referenced JPIP metadata only when Pixel Data Provider URL is present, and preserves already encapsulated Pixel Data for compressed/video syntaxes. It does not recompress native pixels or decompress encapsulated payloads during reserialization; those attempts return stable `DicomDataSetWriterError` values before Part 10 output is generated.
 - Safe metadata rewrite: `DicomPart10Rewriter` accepts only recognized writable source transfer syntaxes and top-level non-structural edits. It recursively replaces exact UI values while preserving path order and multiplicity, SOP Class, file-meta implementation identity, and native or encapsulated Pixel Data bytes. Other element ordering, padding, and the Deflated zlib bitstream can be normalized by reserialization.

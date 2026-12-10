@@ -13,6 +13,7 @@ MINIMUM = {
     "DicomCodecs": set(),
     "DicomObjects": {"DicomData"},
     "DicomSEG": {"DicomData", "DicomCodecs", "DicomObjects"},
+    "DicomJPEGXLCodec": {"DicomJPEGXL"},
     "DicomNetwork": {"DicomData"},
 }
 SYSTEM_IMPORTS = {
@@ -20,6 +21,7 @@ SYSTEM_IMPORTS = {
     "DicomCodecs": {"Foundation"},
     "DicomObjects": {"Foundation", "simd"},
     "DicomSEG": {"Foundation"},
+    "DicomJPEGXLCodec": {"Foundation"},
     "DicomNetwork": {"Foundation"},
 }
 LEGACY_PRODUCTS = {"DicomCore", "DicomAppleMedia", "DicomSwiftUI", "dicomtool", "DicomSwiftUIExample"}

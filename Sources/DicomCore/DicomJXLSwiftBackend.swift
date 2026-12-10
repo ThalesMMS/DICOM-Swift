@@ -8,12 +8,15 @@
 //  driven by Pixel Representation (never inferred from the codestream), MONOCHROME1/2 and
 //  interleaved RGB, and the DICOM ICC Profile carried inside the codestream as a passthrough (no
 //  colorimetric application). The irreversible .112 VarDCT route and the .111 JPEG recompression
-//  bridge keep the vendored JXLSwift paths.
+//  bridge keep the vendored JXLSwift paths. The frame contract itself (descriptor rules, padding
+//  byte, routing, sample conversion) is DicomJPEGXLCodec's; this adapter adds the capability
+//  check, cancellation, the ICC Profile, VarDCT encoding and the JPEG decode of a rebuilt JPEG.
 //
 //  Thales Matheus Mendonça Santos — July 2026
 //
 
 import DicomJPEGXL
+import DicomJPEGXLCodec
 import Foundation
 
 extension DicomCodecBackendIdentifier {
@@ -22,11 +25,9 @@ extension DicomCodecBackendIdentifier {
 
 struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
     static let version = "1.4.0-vendored"
-    static let maximumDimension = 16_384
     static let maximumVarDCTDimension = 8_192
-    static let maximumCompressedFrameBytes = 512 * 1_024 * 1_024
-    /// Decoded samples per frame (1 GiB of 16-bit containers).
-    static let maximumDecodedSamples = 512 * 1_024 * 1_024
+    /// Decoded samples per frame (1 GiB of 16-bit containers), the limit of the shared frame contract.
+    static let maximumDecodedSamples = DicomJPEGXLFrameCodec.maximumDecodedSamples
     static let rasterTransferSyntaxes: Set<String> = [
         DicomTransferSyntax.jpegXLLossless.rawValue,
         DicomTransferSyntax.jpegXL.rawValue
@@ -42,10 +43,9 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
         encodeTransferSyntaxUIDs: rasterTransferSyntaxes,
         operations: [.decode, .encode],
         supportedGrayscaleBitDepths: 1...16,
-        // The codec codes RGB up to 16 bits, but the decoded-frame contract of
-        // DicomDecodedFrameReader carries interleaved RGB8 only (as for the
-        // other own backends); colour above 8 bits stays a typed refusal.
-        supportedColorBitDepths: 8...8,
+        // RGB above 8 bits is decoded to 16-bit RGB (issue #3398); `validateEncoding`
+        // keeps every colour encode at 8 bits.
+        supportedColorBitDepths: 8...16,
         maximumComponents: 3,
         supportsSignedSamples: true,
         executionClass: .cpu,
@@ -55,8 +55,9 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
 
     // MARK: - Decode
 
-    /// Decodes one JPEG XL frame with the own codec, routing JPEG recompression (.111) to its reconstruction path;
-    /// refuses unsupported shapes and frames above the 512 MiB limit.
+    /// Decodes one JPEG XL frame with the own codec through the shared frame contract of `DicomJPEGXLFrameCodec`;
+    /// a JPEG recompression frame (.111, or .112 with reconstruction data) decodes through the rebuilt JPEG.
+    /// Refuses unsupported shapes and frames above the 512 MiB limit.
     func decode(_ request: DicomFrameDecodeRequest) async throws -> DicomCodecDecodedFrame {
         try Task.checkCancellation()
         if let reason = capabilities.unsupportedReason(for: request) {
@@ -65,89 +66,23 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
                 reason: reason
             )
         }
-        try Self.validateDescriptor(request.descriptor)
-        guard request.frameData.count <= Self.maximumCompressedFrameBytes else {
-            throw DicomJXLSwiftBackendError.unsupportedShape(
-                transferSyntaxUID: request.descriptor.transferSyntaxUID,
-                reason: "the compressed frame exceeds the 512 MiB safety limit"
-            )
-        }
-        if request.descriptor.transferSyntaxUID == DicomTransferSyntax.jpegXLJPEGRecompression.rawValue {
-            return try await decodeJPEGRecompression(request)
-        }
-        let decoder = JXLDecoder()
-        let frameData: Data
-        do {
-            frameData = try Self.decodingInput(request.frameData) { data in
-                _ = try decoder.inspect(data)
-            }
-        } catch let error as DecoderError {
-            throw Self.mapDecoderError(error, transferSyntaxUID: request.descriptor.transferSyntaxUID)
-        } catch {
-            throw DicomJXLSwiftBackendError.unsupportedShape(
-                transferSyntaxUID: request.descriptor.transferSyntaxUID,
-                reason: "the frame is not a JPEG XL codestream or container: \(error)"
-            )
-        }
-        // Issue #3245: features the DICOM frame contract cannot carry are refused rather than rendered differently
-        // from libjxl (official conformance vectors: embedded-ICC XYB, orientation, layers). The check runs before
-        // the JPEG reconstruction route too: a `.112` frame's pixels are the JPEG XL image, which libjxl orients,
-        // while the rebuilt JPEG is unoriented, so a `.112` frame with `jbrd` data and a non-identity orientation
-        // is refused instead of being shown rotated or mirrored.
-        if let refusal = decoder.dicomFrameContractRefusal(frameData) {
-            throw DicomJXLSwiftBackendError.unsupportedShape(
-                transferSyntaxUID: request.descriptor.transferSyntaxUID,
-                reason: refusal
-            )
-        }
-        // A `.112` frame that carries JPEG reconstruction data decodes as the JPEG it rebuilds, the way `.111` does.
-        if request.descriptor.transferSyntaxUID == DicomTransferSyntax.jpegXL.rawValue,
-           decoder.carriesJPEGReconstruction(frameData) {
-            return try await decodeJPEGRecompression(request)
-        }
-        let structure = decoder.inspectFrameStructure(frameData)
-        let general = structure.encoding == .varDCT || decoder.requiresGeneralDecode(frameData)
-        if request.descriptor.transferSyntaxUID == DicomTransferSyntax.jpegXLLossless.rawValue, general {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: request.descriptor.transferSyntaxUID,
-                reason: "the lossless-only transfer syntax does not contain a reversible Modular frame"
-            )
-        }
-        if general {
-            // VarDCT, progressive DC sequences and XYB Modular frames take the
-            // general decoder; the image header must agree with the descriptor
-            // before anything is allocated.
-            let header = try decoder.inspect(frameData)
-            guard Int(header.xsize) == request.descriptor.columns, Int(header.ysize) == request.descriptor.rows else {
-                throw DicomJXLSwiftBackendError.metadataMismatch(
-                    transferSyntaxUID: request.descriptor.transferSyntaxUID,
-                    reason: "codestream dimensions \(header.xsize)x\(header.ysize) do not match the DICOM descriptor "
-                        + "\(request.descriptor.columns)x\(request.descriptor.rows)"
-                )
-            }
-            let image: ImageFrame
-            do {
-                image = try await decoder.decode(frameData)
-            } catch let error as DecoderError {
-                throw Self.mapDecoderError(error, transferSyntaxUID: request.descriptor.transferSyntaxUID)
-            }
-            try Task.checkCancellation()
-            return try Self.decodedFrame(
-                from: image, descriptor: request.descriptor,
-                codedBits: Int(header.metadata?.bitDepth.bitsPerSample ?? 0))
-        }
-        let frame: MDModularFrame
-        do {
-            frame = try decoder.decodeModularFrame(
-                frameData,
-                expectedSize: (request.descriptor.columns, request.descriptor.rows),
-                maximumSamples: Self.maximumDecodedSamples
-            )
-        } catch let error as DecoderError {
-            throw Self.mapDecoderError(error, transferSyntaxUID: request.descriptor.transferSyntaxUID)
+        let descriptor = request.descriptor
+        let decoded = try Self.frameContract(descriptor.transferSyntaxUID) {
+            try DicomJPEGXLFrameCodec.decode(request.frameData, descriptor: Self.frameDescriptor(descriptor))
         }
         try Task.checkCancellation()
-        return try Self.decodedFrame(from: frame, descriptor: request.descriptor)
+        switch decoded {
+        case .pixels(let pixels):
+            return DicomCodecDecodedFrame(
+                buffer: .owned(pixels),
+                width: descriptor.columns,
+                height: descriptor.rows,
+                bitsPerSample: descriptor.bitsStored,
+                componentCount: descriptor.samplesPerPixel
+            )
+        case .jpeg(let jpeg):
+            return try decodeReconstructedJPEG(jpeg, descriptor: descriptor)
+        }
     }
 
     /// Facts about a JPEG XL frame that validators and reports use.
@@ -166,8 +101,9 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
     /// the header layer for Modular) without producing pixels.
     static func inspectFrame(_ data: Data) throws -> ModularInspection {
         let decoder = JXLDecoder()
-        let input = try decodingInput(data) { candidate in _ = try decoder.inspect(candidate) }
-        let inspection = try decoder.inspect(input)
+        let (input, inspection) = try DicomJPEGXLFrameCodec.decodingInput(data) { candidate in
+            try decoder.inspect(candidate)
+        }
         guard let metadata = inspection.metadata else {
             throw DicomJXLSwiftBackendError.metadataMismatch(
                 transferSyntaxUID: "", reason: "the JPEG XL image metadata could not be parsed"
@@ -214,25 +150,17 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
                 try Self.validateICCProfile(icc, samplesPerPixel: request.descriptor.samplesPerPixel,
                                             transferSyntaxUID: request.targetTransferSyntaxUID)
             }
-            let planes = try Self.planes(from: request)
-            do {
-                let encoded = try SpecModularEncoder.encodePlanes(
-                    width: request.descriptor.columns,
-                    height: request.descriptor.rows,
-                    planes: planes,
-                    bitsPerSample: UInt32(request.descriptor.bitsStored),
+            try Self.checkFrameShape(request)
+            let codestream = try Self.frameContract(request.targetTransferSyntaxUID) {
+                try DicomJPEGXLFrameCodec.encodeModular(
+                    request.frame.buffer.data,
+                    descriptor: Self.frameDescriptor(request.descriptor),
                     iccProfile: request.iccProfile,
-                    applyRCT: true,
                     effort: effort
                 )
-                try Task.checkCancellation()
-                return encoded.codestream
-            } catch let error as SpecModularEncoderError {
-                throw DicomJXLSwiftBackendError.unsupportedShape(
-                    transferSyntaxUID: request.targetTransferSyntaxUID,
-                    reason: "\(error)"
-                )
             }
+            try Task.checkCancellation()
+            return codestream
         case .varDCT(let options):
             guard request.iccProfile == nil else {
                 throw DicomJXLSwiftBackendError.unsupportedShape(
@@ -347,11 +275,13 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
                 reason: "the request descriptor names transfer syntax \(descriptor.transferSyntaxUID)"
             )
         }
-        try validateDescriptor(descriptor)
+        try frameContract(targetTransferSyntaxUID) {
+            try DicomJPEGXLFrameCodec.validateEncodable(frameDescriptor(descriptor))
+        }
         switch (targetTransferSyntaxUID, intent) {
         case (DicomTransferSyntax.jpegXLLossless.rawValue, .reversible),
              (DicomTransferSyntax.jpegXL.rawValue, .reversible):
-            return .modularLossless(effort: 7)
+            return .modularLossless(effort: DicomJPEGXLFrameCodec.losslessEffort)
         case (DicomTransferSyntax.jpegXLLossless.rawValue, .jpegXL(let options)),
              (DicomTransferSyntax.jpegXL.rawValue, .jpegXL(let options)):
             return try route(for: options, descriptor: descriptor, targetTransferSyntaxUID: targetTransferSyntaxUID)
@@ -395,13 +325,11 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
     func reconstructJPEG(_ jxlData: Data) async throws -> Data {
         try Task.checkCancellation()
         do {
-            let decoder = JXLDecoder()
-            let input = try Self.decodingInput(jxlData) { data in
-                _ = try decoder.inspect(data)
-            }
-            let decoded = try await decoder.decodeLosslessJPEG(input)
+            let decoded = try DicomJPEGXLFrameCodec.reconstructJPEG(jxlData)
             try Task.checkCancellation()
             return decoded
+        } catch let failure as DicomJPEGXLFrameCodec.Failure {
+            throw DicomJXLSwiftBackendError.jpegRecompressionFailed(reason: failure.backendReason)
         } catch {
             throw DicomJXLSwiftBackendError.jpegRecompressionFailed(
                 reason: (error as? LocalizedError)?.errorDescription ?? "\(error)"
@@ -409,14 +337,11 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
         }
     }
 
-    private func decodeJPEGRecompression(
-        _ request: DicomFrameDecodeRequest
-    ) async throws -> DicomCodecDecodedFrame {
-        let jpeg = try await reconstructJPEG(request.frameData)
-        try Task.checkCancellation()
-        // The reconstructed JPEG decodes through the same own JPEG backend
-        // as a `.50`/`.51` object, so `.111` and its source agree pixel
-        // for pixel.
+    /// Decodes the JPEG a recompressed frame rebuilt through the same own JPEG backend as a `.50`/`.51` object, so
+    /// `.111` and its source agree pixel for pixel.
+    private func decodeReconstructedJPEG(
+        _ jpeg: Data, descriptor: DicomCompressedFrameDescriptor
+    ) throws -> DicomCodecDecodedFrame {
         let process = Self.jpegProcess(of: jpeg)
         let syntax: DicomTransferSyntax
         switch process {
@@ -426,15 +351,14 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
             throw DicomJXLSwiftBackendError.jpegRecompressionFailed(
                 reason: "the reconstructed JPEG uses process 0x\(String(process, radix: 16)); only SOF0/SOF1/SOF2 decode")
         }
-        var descriptor = request.descriptor
-        descriptor = DicomCompressedFrameDescriptor(
+        let jpegDescriptor = DicomCompressedFrameDescriptor(
             transferSyntaxUID: syntax.rawValue, rows: descriptor.rows, columns: descriptor.columns,
             bitsAllocated: 8, bitsStored: 8, highBit: 7, pixelRepresentation: 0,
             samplesPerPixel: descriptor.samplesPerPixel,
             photometricInterpretation: descriptor.photometricInterpretation,
             planarConfiguration: descriptor.planarConfiguration)
         do {
-            return try DicomJPEGSwiftBackend.decodeSynchronously(jpeg, descriptor: descriptor)
+            return try DicomJPEGSwiftBackend.decodeSynchronously(jpeg, descriptor: jpegDescriptor)
         } catch {
             throw DicomJXLSwiftBackendError.jpegRecompressionFailed(
                 reason: "the reconstructed JPEG frame could not be decoded: \((error as? LocalizedError)?.errorDescription ?? "\(error)")"
@@ -444,89 +368,43 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
 
     /// The SOFn marker byte of a JPEG interchange stream (0 when absent).
     static func jpegProcess(of jpeg: Data) -> UInt8 {
-        var i = jpeg.startIndex + 2
-        while i + 3 < jpeg.endIndex {
-            guard jpeg[i] == 0xFF else { i += 1; continue }
-            let marker = jpeg[i + 1]
-            if marker == 0xFF { i += 1; continue }
-            if (0xC0...0xCF).contains(marker), marker != 0xC4, marker != 0xC8, marker != 0xCC { return marker }
-            if marker == 0xDA || marker == 0xD9 { return 0 }
-            if (0xD0...0xD8).contains(marker) || marker == 0x01 { i += 2; continue }
-            let length = Int(jpeg[i + 2]) << 8 | Int(jpeg[i + 3])
-            i += 2 + length
-        }
-        return 0
+        DicomJPEGXLFrameCodec.jpegFrameHeaderIndex(in: jpeg).map { jpeg[$0 + 1] } ?? 0
     }
 
-    // MARK: - Descriptor rules (PS3.5 Table 8.2.15-1)
+    // MARK: - Frame contract (shared with DicomJPEGXLCodec)
 
+    /// The PS3.5 Table 8.2.15-1 rules of the shared frame contract.
     static func validateDescriptor(_ descriptor: DicomCompressedFrameDescriptor) throws {
-        let uid = descriptor.transferSyntaxUID
-        guard descriptor.rows > 0,
-              descriptor.columns > 0,
-              descriptor.rows <= maximumDimension,
-              descriptor.columns <= maximumDimension else {
-            throw DicomJXLSwiftBackendError.unsupportedShape(
-                transferSyntaxUID: uid,
-                reason: "Rows and Columns must be within 1...\(maximumDimension)"
-            )
+        try frameContract(descriptor.transferSyntaxUID) {
+            try DicomJPEGXLFrameCodec.validate(frameDescriptor(descriptor))
         }
-        let photometric = descriptor.photometricInterpretation.uppercased()
-        if uid == DicomTransferSyntax.jpegXLJPEGRecompression.rawValue {
-            let monochrome = descriptor.samplesPerPixel == 1 && photometric == "MONOCHROME2"
-            let color = descriptor.samplesPerPixel == 3
-                && ["RGB", "YBR_FULL_422"].contains(photometric)
-                && descriptor.planarConfiguration == 0
-            guard descriptor.bitsAllocated == 8,
-                  descriptor.bitsStored == 8,
-                  descriptor.highBit == 7,
-                  descriptor.pixelRepresentation == 0,
-                  monochrome || color else {
-                throw DicomJXLSwiftBackendError.unsupportedShape(
-                    transferSyntaxUID: uid,
-                    reason: "JPEG recompression is qualified only for unsigned JPEG Baseline 8-bit MONOCHROME2 or RGB/YBR_FULL_422"
-                )
-            }
-            return
-        }
-        guard descriptor.bitsAllocated == 8 || descriptor.bitsAllocated == 16 else {
-            throw DicomJXLSwiftBackendError.unsupportedShape(
-                transferSyntaxUID: uid,
-                reason: "Bits Allocated must be 8 or 16 (1-bit and 24-bit containers are outside the own frame model)"
-            )
-        }
-        guard descriptor.bitsStored >= 1,
-              descriptor.bitsStored <= descriptor.bitsAllocated,
-              descriptor.highBit == descriptor.bitsStored - 1 else {
-            throw DicomJXLSwiftBackendError.unsupportedShape(
-                transferSyntaxUID: uid,
-                reason: "Bits Stored must be 1...Bits Allocated with High Bit = Bits Stored - 1"
-            )
-        }
-        guard descriptor.pixelRepresentation == 0 || descriptor.pixelRepresentation == 1 else {
-            throw DicomJXLSwiftBackendError.unsupportedShape(
-                transferSyntaxUID: uid,
-                reason: "Pixel Representation must be 0 or 1"
-            )
-        }
-        if descriptor.samplesPerPixel == 1 {
-            guard photometric.isEmpty || photometric == "MONOCHROME1" || photometric == "MONOCHROME2" else {
-                throw DicomJXLSwiftBackendError.unsupportedShape(
-                    transferSyntaxUID: uid,
-                    reason: "single-component JPEG XL does not accept \(descriptor.photometricInterpretation)"
-                )
-            }
-        } else {
-            guard descriptor.samplesPerPixel == 3,
-                  descriptor.bitsStored == 8,
-                  descriptor.bitsAllocated == 8,
-                  descriptor.pixelRepresentation == 0,
-                  photometric == "RGB",
-                  descriptor.planarConfiguration == 0 else {
-                throw DicomJXLSwiftBackendError.unsupportedShape(
-                    transferSyntaxUID: uid,
-                    reason: "multi-component JPEG XL is qualified for unsigned interleaved RGB8 (Planar Configuration 0); the frame reader carries no colour above 8 bits"
-                )
+    }
+
+    private static func frameDescriptor(
+        _ descriptor: DicomCompressedFrameDescriptor
+    ) -> DicomJPEGXLFrameCodec.FrameDescriptor {
+        DicomJPEGXLFrameCodec.FrameDescriptor(
+            transferSyntaxUID: descriptor.transferSyntaxUID, rows: descriptor.rows, columns: descriptor.columns,
+            bitsAllocated: descriptor.bitsAllocated, bitsStored: descriptor.bitsStored, highBit: descriptor.highBit,
+            pixelRepresentation: descriptor.pixelRepresentation, samplesPerPixel: descriptor.samplesPerPixel,
+            photometricInterpretation: descriptor.photometricInterpretation,
+            planarConfiguration: descriptor.planarConfiguration)
+    }
+
+    /// Runs a step of the shared frame contract and reports its failure under this backend's error cases: a
+    /// rebuilt-JPEG failure as `jpegRecompressionFailed`, a codec failure as `unsupportedShape`, and a contract
+    /// failure as `metadataMismatch` or `unsupportedShape` by its kind.
+    private static func frameContract<Value>(_ transferSyntaxUID: String, _ body: () throws -> Value) throws -> Value {
+        do {
+            return try body()
+        } catch let failure as DicomJPEGXLFrameCodec.Failure {
+            switch failure.origin {
+            case .jpegReconstruction:
+                throw DicomJXLSwiftBackendError.jpegRecompressionFailed(reason: failure.backendReason)
+            case .frameContract where failure.kind == .mismatch:
+                throw DicomJXLSwiftBackendError.metadataMismatch(transferSyntaxUID: transferSyntaxUID, reason: failure.backendReason)
+            case .frameContract, .codestream:
+                throw DicomJXLSwiftBackendError.unsupportedShape(transferSyntaxUID: transferSyntaxUID, reason: failure.backendReason)
             }
         }
     }
@@ -555,11 +433,8 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
 
     // MARK: - Sample packing
 
-    /// Unpacks the stored-pixel container into integer planes coded as
-    /// unsigned `bitsStored`-bit samples (signed samples are level-shifted
-    /// by `2^(bitsStored - 1)`, which the decoder reverses from Pixel
-    /// Representation alone).
-    private static func planes(from request: DicomFrameEncodeRequest) throws -> [[Int32]] {
+    /// The input frame of an encode request must have the descriptor's shape.
+    private static func checkFrameShape(_ request: DicomFrameEncodeRequest) throws {
         let descriptor = request.descriptor
         let frame = request.frame
         guard frame.width == descriptor.columns,
@@ -571,119 +446,15 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
                 reason: "the input frame shape does not match the DICOM descriptor"
             )
         }
-        let expectedBytes = try checkedByteCount(descriptor)
-        let bytes = frame.buffer.data
-        guard bytes.count == expectedBytes else {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: request.targetTransferSyntaxUID,
-                reason: "the input frame contains \(bytes.count) bytes, expected \(expectedBytes)"
-            )
-        }
-        let count = descriptor.rows * descriptor.columns
-        let components = descriptor.samplesPerPixel
-        let bits = descriptor.bitsStored
-        let signed = descriptor.pixelRepresentation == 1
-        let shift: Int32 = signed ? Int32(1) << Int32(bits - 1) : 0
-        let low: Int32 = signed ? -shift : 0
-        let high: Int32 = signed ? shift - 1 : (Int32(1) << Int32(bits)) - 1
-        var planes = [[Int32]](repeating: [Int32](repeating: 0, count: count), count: components)
-        var outOfRange = 0
-        try bytes.withUnsafeBytes { raw in
-            let p = raw.bindMemory(to: UInt8.self)
-            for i in 0..<count {
-                for c in 0..<components {
-                    let index = i * components + c
-                    var value: Int32
-                    if descriptor.bitsAllocated == 8 {
-                        let v = p[index]
-                        value = signed ? Int32(Int8(bitPattern: v)) : Int32(v)
-                    } else {
-                        let v = UInt16(p[index * 2]) | (UInt16(p[index * 2 + 1]) << 8)
-                        value = signed ? Int32(Int16(bitPattern: v)) : Int32(v)
-                    }
-                    if value < low || value > high {
-                        outOfRange += 1
-                        if outOfRange == 1 {
-                            throw DicomJXLSwiftBackendError.metadataMismatch(
-                                transferSyntaxUID: request.targetTransferSyntaxUID,
-                                reason: "sample \(value) at index \(i) exceeds the \(bits)-bit Bits Stored range \(low)...\(high)"
-                            )
-                        }
-                    }
-                    planes[c][i] = value &+ shift
-                }
-            }
-        }
-        return planes
     }
 
-    /// Converts a decoded JPEG XL Modular frame into a codec frame after checking it against the pixel descriptor.
-    /// Throws on mismatched dimensions, channel count or bit depth, and on extra channels.
-    private static func decodedFrame(
-        from frame: MDModularFrame,
-        descriptor: DicomCompressedFrameDescriptor
-    ) throws -> DicomCodecDecodedFrame {
-        let uid = descriptor.transferSyntaxUID
-        guard frame.width == descriptor.columns, frame.height == descriptor.rows else {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: uid,
-                reason: "codestream dimensions \(frame.width)x\(frame.height) do not match Rows/Columns \(descriptor.rows)x\(descriptor.columns)"
-            )
+    /// Unpacks the stored-pixel container into integer planes coded as unsigned `bitsStored`-bit samples (signed
+    /// samples are level-shifted by `2^(bitsStored - 1)`, which the decoder reverses from Pixel Representation alone).
+    private static func planes(from request: DicomFrameEncodeRequest) throws -> [[Int32]] {
+        try checkFrameShape(request)
+        return try frameContract(request.targetTransferSyntaxUID) {
+            try DicomJPEGXLFrameCodec.planes(from: request.frame.buffer.data, descriptor: frameDescriptor(request.descriptor))
         }
-        guard frame.colourChannels == descriptor.samplesPerPixel else {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: uid,
-                reason: "codestream carries \(frame.colourChannels) colour channel(s) but Samples per Pixel is \(descriptor.samplesPerPixel)"
-            )
-        }
-        guard frame.metadata.extraChannels.isEmpty else {
-            throw DicomJXLSwiftBackendError.unsupportedShape(
-                transferSyntaxUID: uid,
-                reason: "extra channels (alpha, depth, spot colours) are not admissible in the DICOM profile"
-            )
-        }
-        let bits = Int(frame.metadata.bitDepth.bitsPerSample)
-        guard bits == descriptor.bitsStored else {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: uid,
-                reason: "codestream declares \(bits)-bit samples but Bits Stored is \(descriptor.bitsStored)"
-            )
-        }
-        let expectedBytes = try checkedByteCount(descriptor)
-        let count = frame.width * frame.height
-        let components = descriptor.samplesPerPixel
-        let signed = descriptor.pixelRepresentation == 1
-        let shift: Int32 = signed ? Int32(1) << Int32(bits - 1) : 0
-        let maxCoded: Int32 = (Int32(1) << Int32(bits)) - 1
-        var out = Data(count: expectedBytes)
-        out.withUnsafeMutableBytes { raw in
-            let p = raw.bindMemory(to: UInt8.self)
-            for c in 0..<components {
-                frame.planes[c].withUnsafeBufferPointer { plane in
-                    for i in 0..<count {
-                        // libjxl's output stage clamps to the coded range (lossy Modular planes can overshoot
-                        // it, #3254); djxl shows the clamped sample, so the adapter does too.
-                        let coded = min(max(plane[i], 0), maxCoded)
-                        let value = coded &- shift
-                        let index = i * components + c
-                        if descriptor.bitsAllocated == 8 {
-                            p[index] = UInt8(truncatingIfNeeded: value)
-                        } else {
-                            let v = UInt16(truncatingIfNeeded: value)
-                            p[index * 2] = UInt8(v & 0xFF)
-                            p[index * 2 + 1] = UInt8(v >> 8)
-                        }
-                    }
-                }
-            }
-        }
-        return DicomCodecDecodedFrame(
-            buffer: .owned(out),
-            width: frame.width,
-            height: frame.height,
-            bitsPerSample: descriptor.bitsStored,
-            componentCount: components
-        )
     }
 
     // MARK: - VarDCT legacy paths
@@ -691,16 +462,10 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
     private static func image(from request: DicomFrameEncodeRequest) throws -> ImageFrame {
         let descriptor = request.descriptor
         let frame = request.frame
-        guard frame.width == descriptor.columns,
-              frame.height == descriptor.rows,
-              frame.bitsPerSample == descriptor.bitsStored,
-              frame.componentCount == descriptor.samplesPerPixel else {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: request.targetTransferSyntaxUID,
-                reason: "the input frame shape does not match the DICOM descriptor"
-            )
+        try checkFrameShape(request)
+        let expectedBytes = try frameContract(descriptor.transferSyntaxUID) {
+            try DicomJPEGXLFrameCodec.checkedByteCount(frameDescriptor(descriptor))
         }
-        let expectedBytes = try checkedByteCount(descriptor)
         guard frame.buffer.data.count == expectedBytes else {
             throw DicomJXLSwiftBackendError.metadataMismatch(
                 transferSyntaxUID: request.targetTransferSyntaxUID,
@@ -734,113 +499,5 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
         )
         image.data = Array(frame.buffer.data)
         return image
-    }
-
-    /// VarDCT / XYB output (`ImageFrame` at the codestream bit depth) into the
-    /// frame contract: Bits Stored equals the coded depth, samples are clamped to
-    /// the declared range, signed samples take the same reversible
-    /// `2^(Bits Stored − 1)` level shift as the Modular route.
-    private static func decodedFrame(
-        from image: ImageFrame,
-        descriptor: DicomCompressedFrameDescriptor,
-        codedBits: Int
-    ) throws -> DicomCodecDecodedFrame {
-        let uid = descriptor.transferSyntaxUID
-        guard image.width == descriptor.columns,
-              image.height == descriptor.rows,
-              image.channels == descriptor.samplesPerPixel else {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: uid,
-                reason: "codestream dimensions or component count do not match the DICOM descriptor"
-            )
-        }
-        guard codedBits == descriptor.bitsStored else {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: uid,
-                reason: "codestream declares \(codedBits)-bit samples but Bits Stored is \(descriptor.bitsStored)"
-            )
-        }
-        let expectedType: PixelType = descriptor.bitsAllocated == 8 ? .uint8 : .uint16
-        guard image.pixelType == expectedType else {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: uid,
-                reason: "codestream pixel type \(image.pixelType) does not match the DICOM sample representation"
-            )
-        }
-        let expectedBytes = try checkedByteCount(descriptor)
-        guard image.data.count == expectedBytes else {
-            throw DicomJXLSwiftBackendError.metadataMismatch(
-                transferSyntaxUID: uid,
-                reason: "decoded byte count is \(image.data.count), expected \(expectedBytes)"
-            )
-        }
-        let bits = descriptor.bitsStored
-        let signed = descriptor.pixelRepresentation == 1
-        let maxCoded = (1 << bits) - 1
-        let shift = signed ? (1 << (bits - 1)) : 0
-        var data = Data(image.data)
-        data.withUnsafeMutableBytes { raw in
-            if descriptor.bitsAllocated == 8 {
-                let p = raw.bindMemory(to: UInt8.self)
-                for i in 0..<p.count {
-                    p[i] = min(p[i], UInt8(truncatingIfNeeded: maxCoded)) &- UInt8(truncatingIfNeeded: shift)
-                }
-            } else {
-                let p = raw.bindMemory(to: UInt16.self)
-                for i in 0..<p.count {
-                    let v = min(UInt16(littleEndian: p[i]), UInt16(truncatingIfNeeded: maxCoded))
-                    p[i] = (v &- UInt16(truncatingIfNeeded: shift)).littleEndian
-                }
-            }
-        }
-        return DicomCodecDecodedFrame(
-            buffer: .owned(data),
-            width: image.width,
-            height: image.height,
-            bitsPerSample: descriptor.bitsStored,
-            componentCount: image.channels
-        )
-    }
-
-    private static func mapDecoderError(_ error: DecoderError, transferSyntaxUID: String) -> Error {
-        DicomJXLSwiftBackendError.unsupportedShape(
-            transferSyntaxUID: transferSyntaxUID,
-            reason: error.errorDescription ?? "\(error)"
-        )
-    }
-
-    private static func checkedByteCount(_ descriptor: DicomCompressedFrameDescriptor) throws -> Int {
-        let pixels = descriptor.rows.multipliedReportingOverflow(by: descriptor.columns)
-        let samples = pixels.partialValue.multipliedReportingOverflow(by: descriptor.samplesPerPixel)
-        let bytes = samples.partialValue.multipliedReportingOverflow(by: descriptor.bitsAllocated / 8)
-        guard !pixels.overflow, !samples.overflow, !bytes.overflow,
-              samples.partialValue <= maximumDecodedSamples else {
-            throw DicomJXLSwiftBackendError.unsupportedShape(
-                transferSyntaxUID: descriptor.transferSyntaxUID,
-                reason: "the frame dimensions exceed the addressable sample range"
-            )
-        }
-        return bytes.partialValue
-    }
-
-    static func decodingInput(
-        _ data: Data,
-        validate: (Data) throws -> Void
-    ) throws -> Data {
-        do {
-            try validate(data)
-            return data
-        } catch let originalError {
-            guard data.last == 0, !data.isEmpty else {
-                throw originalError
-            }
-            let withoutPadding = Data(data.dropLast())
-            do {
-                try validate(withoutPadding)
-                return withoutPadding
-            } catch {
-                throw originalError
-            }
-        }
     }
 }

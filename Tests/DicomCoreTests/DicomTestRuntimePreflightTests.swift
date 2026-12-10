@@ -99,14 +99,13 @@ final class DicomTestRuntimePreflightTests: XCTestCase {
         XCTAssertTrue(DicomTestRuntimePreflight.failureMessage(for: missing).contains("is required but unavailable"))
     }
 
+    /// The root is three levels above this file (`Tests/DicomCoreTests/<file>`), whatever
+    /// the checkout folder is called: a mirror clone or a SwiftPM checkout has another name.
     private func packageRoot() -> URL {
-        var current = URL(fileURLWithPath: #filePath)
-        while current.lastPathComponent != "DICOM-Swift" {
-            let next = current.deletingLastPathComponent()
-            precondition(next.path != current.path, "Could not find DICOM-Swift package root from \(#filePath)")
-            current = next
-        }
-        return current
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
     }
 }
 

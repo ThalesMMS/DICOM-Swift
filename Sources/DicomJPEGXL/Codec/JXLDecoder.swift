@@ -4402,8 +4402,13 @@ extension JXLDecoder {
                         var treeStream = TokenStreamReader(
                             header: treeHdr, codebook: treeCB
                         )
+                        // libjxl's bound on the global tree, as the frame decoder applies it: without it a
+                        // corrupted stream of zero-bit symbols walks four million nodes here (#3399).
+                        // (The factors are clamped so the product cannot overflow; the bound saturates at 1 << 22.)
+                        let samples = min(Int(inspection.xsize), 1 << 20) * min(Int(inspection.ysize), 1 << 20)
+                            * min(3 + m.extraChannels.count, 1 << 12)
                         if let tree = try? ModularTree.decode(
-                            from: &r, stream: &treeStream
+                            from: &r, stream: &treeStream, treeSizeLimit: min(1 << 22, 1024 + samples / 16)
                         ) {
                             leafCount = tree.leafCount
                             // Try the post-tree section for usePrefix info.

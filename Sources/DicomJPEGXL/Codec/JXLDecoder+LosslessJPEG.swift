@@ -94,9 +94,17 @@ extension JXLDecoder {
         }
         let brotliStart = (r.position + 7) / 8
         let brotliBytes = jbrdPayload.suffix(from: brotliStart)
+        // The Bundle declares how long the payload is; a longer one is
+        // refused at that length instead of being expanded in full.
         let decoded: Data
-        do { decoded = try BrotliDecoder.decode(Data(brotliBytes)) }
-        catch let e as BrotliError {
+        do {
+            decoded = try BrotliDecoder.decode(
+                Data(brotliBytes), maxOutputSize: box.brotliPayloadSize)
+        } catch BrotliError.outputBufferOverflow {
+            throw DecoderError.notImplemented(
+                "decodeLosslessJPEG: jbrd Brotli payload is longer than the "
+                + "\(box.brotliPayloadSize) bytes its markers declare")
+        } catch let e as BrotliError {
             throw DecoderError.notImplemented(
                 "decodeLosslessJPEG: jbrd Brotli payload — \(e). Compressed "
                 + "payloads (large EXIF/XMP/ICC metadata) are not supported "
@@ -105,13 +113,22 @@ extension JXLDecoder {
 
         // 3. Extract optional metadata boxes (Exif / xml — direct or
         //    `brob`-wrapped) so kExif / kXMP markers reconstruct exactly.
+        //    Only the markers' room is ever copied, so a box is read
+        //    only when a marker takes it, and decompressed no further.
+        let capacity = box.metadataBoxCapacity
         let exifBox: Data?
         let xmpBox: Data?
         do {
-            exifBox = try extractMetadataBox(
-                type: "Exif", from: boxes, in: jxlBytes)
-            xmpBox = try extractMetadataBox(
-                type: "xml ", from: boxes, in: jxlBytes)
+            exifBox = capacity.exif == 0 ? nil : try extractMetadataBox(
+                type: "Exif", from: boxes, in: jxlBytes,
+                maxDecompressedSize: capacity.exif)
+            xmpBox = capacity.xmp == 0 ? nil : try extractMetadataBox(
+                type: "xml ", from: boxes, in: jxlBytes,
+                maxDecompressedSize: capacity.xmp)
+        } catch BrotliError.outputBufferOverflow {
+            throw DecoderError.notImplemented(
+                "decodeLosslessJPEG: an Exif or XMP box is longer than its "
+                + "markers can hold")
         } catch let e as BrotliError {
             throw DecoderError.notImplemented(
                 "decodeLosslessJPEG: metadata box (Exif/xml) uses unsupported "

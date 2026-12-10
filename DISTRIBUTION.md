@@ -42,6 +42,15 @@ Core, the image codecs, DIMSE, UI and ZIPFoundation. Its reader decodes native,
 RLE Lossless and deflated frames; JPEG-LS and JPEG 2000 family frames need the
 `DicomCore` file decoder.
 
+For the `DicomJPEGXLCodec` product, import `DicomJPEGXLCodec` alone. Its
+`DicomJPEGXLFrameCodec` takes one compressed frame and its shape (rows, columns,
+Bits Allocated, Bits Stored, Samples per Pixel, signedness) and synchronously
+returns native little-endian pixels, or the rebuilt JPEG of a JPEG recompression
+frame, and encodes lossless frames; refusals are typed as unsupported, mismatch or
+malformed. Selecting only that product compiles the vendored JPEG XL core and the
+frame contract, without Core, the other codecs, DIMSE, UI or ZIPFoundation. The
+rebuilt JPEG of a `.111` frame is the caller's to decode.
+
 Basic package checks use the existing `Scripts/validate_target_boundaries.py`,
 SwiftPM builds and focused XCTest. Client-specific examples and test selectors
 ship with the client extraction. Validation records must identify the actual

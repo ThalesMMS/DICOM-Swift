@@ -275,3 +275,18 @@ Regenerate from `DICOM-Swift/`, with these tool versions installed:
 ```bash
 python3 Scripts/conformance/seg_compressed_fixtures.py Tests/DicomCoreTests/Fixtures/Segmentation --dcmjs /path/to/dcmjs
 ```
+
+## Codec fuzzing reproducers (Isis issue #3399)
+
+`CodecFuzz/fuzz-<target>-s<seed>-i<iteration>.bin` are mutated codestreams that once brought an own decoder down
+(a trap or a decode beyond the time bound), written by `CodecFuzzCampaignTests` from synthetic seed codestreams:
+no patient data. The name is the reproduction: `<target>` selects the seed codestream and the decoder, and the same
+seed and iteration regenerate the bytes. `test_regressionFixtures_areRefusedWithATypedError` decodes each one and
+expects a thrown error. A new reproducer is copied here with its name unchanged.
+
+- `fuzz-htj2k-lossless-rpcl-signed12-s3399-i176.bin`: COD code-block height exponent 0xFF; the block size became
+  zero and the packet walk divided by it.
+- `fuzz-jxl-lossless-mono16-s3399-i8944.bin`: a flipped header bit announces an ICC profile of a size the stream
+  does not hold; the ICC decoder read zero-bit symbols for hundreds of millions of bytes.
+- `fuzz-jxl-lossless-mono16-s20261207-i2998.bin`: a global Modular tree of zero-bit symbols; the frame probe walked
+  four million nodes before refusing it.

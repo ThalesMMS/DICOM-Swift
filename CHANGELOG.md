@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-10
+
+Minor release of 4.1.1 that adds the `DicomJPEGXLCodec` product and the JPEG XL fixes made since.
+
+### Added
+
+- Product `DicomJPEGXLCodec`: `DicomJPEGXLFrameCodec` decodes one JPEG XL frame (`.110`, `.111`, `.112`) to native little-endian pixels, or to the rebuilt JPEG of a JPEG recompression frame, and encodes lossless frames, synchronously and without `DicomCore`. Refusals are typed `Failure`s of kind unsupported, mismatch or malformed, or cancelled when the calling task is cancelled. It depends only on the vendored `DicomJPEGXL` core. The DICOM frame contract (descriptor rules, padding byte, routing, signed level shift) moved there from the `DicomCore` JPEG XL backend, which forwards to it with unchanged public errors. `DicomCore` does not reexport it
+
+### Changed
+
+- JPEG XL RGB of 9–16 bits is decoded to 16-bit RGB in the DICOM frame path under `.110` and `.112` instead of being refused; it is never written. Lossless frames are exact against cjxl/djxl (libjxl 0.13) both ways, and VarDCT RGB16 under `.112` stays within two codes (of 65535) of djxl
+- The JPEG XL backend checks the codestream header against the frame descriptor before decoding: a frame of another size, channel count or integer bit depth is refused at once instead of after a full decode, and a `.111` frame (or a `.112` frame with JPEG reconstruction data) of another size is refused before its JPEG is rebuilt. When a frame both disagrees with its descriptor and is damaged, the disagreement is reported
+- A `.111` decode cancelled while its JPEG is rebuilt throws `CancellationError` instead of a JPEG recompression failure
+
+### Fixed
+
+- The JPEG recompression rebuild decompresses the `jbrd` Brotli payload no further than the length its markers declare, and an Exif or XMP `brob` box no further than its markers can hold; `BrotliDecoder` takes a `maxOutputSize` and refuses the meta-block that would pass it. An 809-byte payload in a 1,337-byte `.111` frame expanded to 1 GiB before the frame was refused
+- Seeded mutation fuzzing of the own codec decoders found three inputs that brought a decoder down; each is now refused with a typed error:
+  - JPEG 2000/HTJ2K: a COD or COC code-block exponent outside Table A.18 made the block size zero and the packet walk divide by zero
+  - JPEG XL: an ICC profile size the stream cannot hold made the ICC decoder read for up to 2^28 bytes
+  - JPEG XL: the frame probe decoded the global Modular tree without the frame decoder's size bound
+- Package tests: `swift build -c release` of the whole package builds `DicomTestSupport` again (it imported `DicomCore` with `@testable`), and the runtime preflight test finds the package root from its own path, so a checkout under another folder name no longer stops the `xctest` process
+
 ## [4.1.1] - 2026-12-07
 
 Patch release of 4.1.0 that changes only `DicomSEG`.

@@ -1,3 +1,46 @@
+# 4.2.0
+
+This minor release of 4.1.1 adds the `DicomJPEGXLCodec` product and the JPEG XL
+fixes made since 4.1.1. Swift tools 6.2, Swift 6 language mode and the platform
+minimums (iOS and visionOS 26.0, macOS 15.0) are unchanged. No public
+declaration is removed or renamed.
+
+## Added
+
+- `DicomJPEGXLCodec`, a library product that depends only on the vendored
+  JPEG XL core. `DicomJPEGXLFrameCodec` decodes one frame of JPEG XL Lossless
+  (1.2.840.10008.1.2.4.110), JPEG XL JPEG Recompression (.111) or JPEG XL
+  (.112) to native little-endian samples in the Bits Allocated container, or
+  returns the byte-identical JPEG of a recompressed frame; it encodes a frame
+  losslessly as .110. Every refusal is a typed `Failure` (unsupported,
+  mismatch, malformed, cancelled) with a reason. An application that decodes
+  pixel data with another toolkit can add JPEG XL without linking `DicomCore`;
+  the product's release object is about 150 KB on top of the 4.4 MB core.
+
+## Changed
+
+- RGB JPEG XL of 9 to 16 bits is decoded to 16-bit RGB under .110 and .112;
+  it was refused. It is not written.
+- The codestream header is checked against the frame descriptor before a
+  frame is decoded or its JPEG rebuilt, so a frame that disagrees is refused
+  without decoding it.
+
+## Fixed
+
+- A recompressed JPEG XL frame could carry a Brotli payload that expanded to
+  any size before the frame was refused. The payload is now decompressed no
+  further than the length the frame declares.
+- Three inputs found by fuzzing the own decoders (a JPEG 2000 code-block size
+  of zero, a JPEG XL ICC size the stream cannot hold, an unbounded JPEG XL
+  Modular tree in the frame probe) are refused with a typed error.
+
+## Tested
+
+Focused `DicomJPEGXLCodecTests` and the DicomCore JPEG XL classes (backend,
+Modular, VarDCT, recompression, deep colour, Brotli regressions, codec fuzz
+campaign, codec resolution), and a consumer that links only
+`DicomJPEGXLCodec`.
+
 # 4.1.1
 
 This patch release of 4.1.0 changes only `DicomSEG`. Swift tools 6.2, Swift 6
