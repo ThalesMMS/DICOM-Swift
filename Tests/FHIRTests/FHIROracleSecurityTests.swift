@@ -135,6 +135,7 @@ final class FHIROracleSecurityTests: XCTestCase {
 
     func test_authorizationRedirect_validatesParsedAuthorityAndRegisteredPath() async throws {
         for (prefix, valid) in [("http://127.0.0.1", "http://127.0.0.1:8123/callback"),
+                                ("http://127.0.0.1", "http://127.0.0.1:8123/callback?next=a%20b"),
                                 ("http://127.0.0.1:8123/callback", "http://127.0.0.1:8123/callback"),
                                 ("isis://callback", "isis://callback"),
                                 ("https://client.example.test/callback", "https://client.example.test/callback")] {
@@ -142,6 +143,7 @@ final class FHIROracleSecurityTests: XCTestCase {
             defer { server.stop() }
             let invalid = ["http://127.0.0.1.evil.example/callback", "http://127.0.0.1@evil.example/callback", "http://127.0.0.1/callback#fragment",
                            "isis://callback.evil", "https://client.example.test/callback.evil"] +
+                ["\r", "\n", "\r\n", "\t", "\0"].map { valid + $0 } +
                 (prefix.contains("8123") ? ["http://127.0.0.1:8124/callback", "http://127.0.0.1:8123/callback.evil"] : [])
             for redirect in invalid + [valid] {
                 var url = URLComponents(url: server.baseURL.appendingPathComponent("auth/authorize"), resolvingAgainstBaseURL: false)!
@@ -150,7 +152,12 @@ final class FHIROracleSecurityTests: XCTestCase {
                                   URLQueryItem(name: "state", value: "test-state"), URLQueryItem(name: "redirect_uri", value: redirect)]
                 let response = try await HL7v3URLSessionTransport().send(DicomWebHTTPRequest(method: .get, url: url.url!, timeout: 5))
                 XCTAssertEqual(response.statusCode, invalid.contains(redirect) ? 400 : 302, redirect)
-                if invalid.contains(redirect) { XCTAssertNil(response.headers.first { $0.key.lowercased() == "location" }) }
+                let location = response.headers.first { $0.key.lowercased() == "location" }?.value
+                if invalid.contains(redirect) {
+                    XCTAssertNil(location)
+                } else {
+                    XCTAssertTrue(try XCTUnwrap(location).hasPrefix(valid + (valid.contains("?") ? "&" : "?")))
+                }
             }
         }
     }

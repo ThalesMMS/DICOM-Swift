@@ -222,6 +222,9 @@ def loopback_origin(url):
 
 
 def redirect_allowed(redirect, configured):
+    # urlsplit can discard controls that would survive in the original Location.
+    if not re.fullmatch(r"[\x21-\x7e]+", redirect):
+        return False
     try:
         target, expected = urllib.parse.urlsplit(redirect), urllib.parse.urlsplit(configured)
         if any(url.username is not None or url.password is not None or url.fragment for url in (target, expected)):
@@ -320,12 +323,20 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length) if length else b""
 
     def send_json(self, status, body, extra=None):
+        # Validate the entire set before starting the response. Never silently
+        # rewrite a redirect or a resource URL that contained a line break.
+        headers = []
+        for key, value in (extra or {}).items():
+            single_line = value.replace("\r", "").replace("\n", "")
+            if key not in ("Location", "ETag", "Last-Modified", "Cache-Control", "WWW-Authenticate") or single_line != value:
+                return self.send_json(400, {"error": "invalid_header"})
+            headers.append((key, single_line))
         data = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else b""
         self.send_response(status)
         if data:
             self.send_header("Content-Type", "application/fhir+json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        for key, value in (extra or {}).items():
+        for key, value in headers:
             self.send_header(key, value)
         self.end_headers()
         if data:
@@ -401,10 +412,7 @@ class Handler(BaseHTTPRequestHandler):
             SMART["codes"][code] = {"challenge": get("code_challenge"), "redirect": redirect, "scope": get("scope"), "nonce": get("nonce"),
                                     "client_id": get("client_id"), "expires": time.time() + 120}
             location = redirect + separator + urllib.parse.urlencode({"code": code, "state": get("state"), "iss": config.get("issuer_override") or self.base()})
-        self.send_response(302)
-        self.send_header("Location", location)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        return self.send_json(302, None, {"Location": location})
 
     def smart_issue(self, scope, patient, nonce, client_id, config):
         access = b64url(hashlib.sha256(str(time.time_ns()).encode() + b"a").digest())
