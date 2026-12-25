@@ -67,7 +67,7 @@ struct VideoCommand: AsyncParsableCommand {
         mutating func run() async throws {
             #if canImport(DicomAppleMedia)
             let video = try await VideoCommand.load(file)
-            let timeline = try DicomVideoTimeline(video: video)
+            let timeline = try DicomVideoTimeline(video: DicomVideoRemuxer.unwrappingTransportStream(video))
             guard let scale = timeline.timescale, let duration = timeline.accessUnits.first?.duration, duration > 0,
                   timeline.accessUnits.allSatisfy({ $0.duration == duration }) else {
                 throw ValidationError("Remux requires known constant timing.")

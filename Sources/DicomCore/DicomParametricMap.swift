@@ -612,7 +612,7 @@ public enum DicomParametricMapRejectionReason: Equatable, Sendable {
         case let .invalidDimensions(rows, columns, frameCount):
             return "Parametric Map dimensions are invalid (rows=\(rows), columns=\(columns), frames=\(frameCount))."
         case .unreadablePixelPayload:
-            return "Parametric Map requires Float, Double Float, or integer Pixel Data covering every declared frame."
+            return "Parametric Map requires readable Float, Double Float, or integer Pixel Data covering every declared frame."
         case .missingRealWorldValueMapping:
             return "Parametric Map requires at least one Real World Value Mapping item."
         case .missingMeasurementUnits:
@@ -726,15 +726,34 @@ extension DCMDecoder {
     /// honestly (bad dimensions or payload, no mapping or units, ambiguous
     /// mapping on every frame, or not a single valid pixel).
     public func decodeParametricMap() throws -> DicomParametricMap {
-        try synchronized {
-            try DicomParametricMapParser.makeParametricMap(from: self)
+        try DicomParametricMapParser.withLayout(of: self) { layout in
+            try DicomParametricMapParser.makeParametricMap(from: self, layout: layout)
+        }
+    }
+
+    /// Decodes the frames one at a time, in stored order, with the values and the refusals of
+    /// `decodeParametricMap()`. Only the frame being visited is held, so a map of many frames can be measured in the
+    /// memory of one. A refusal that depends on every pixel is thrown after the last frame.
+    public func forEachParametricMapFrame(_ visit: (DicomParametricMapFrame) throws -> Void) throws {
+        try DicomParametricMapParser.withLayout(of: self) { layout in
+            try DicomParametricMapParser.visitFrames(of: self, layout: layout, visit)
+        }
+    }
+
+    /// Decodes one frame, with the values it has in `decodeParametricMap()`, or answers `nil` when the object has no
+    /// such frame. The pixels of the other frames are not read, so an object refused because of all of its pixels is
+    /// not refused here.
+    public func decodeParametricMapFrame(at index: Int) throws -> DicomParametricMapFrame? {
+        try DicomParametricMapParser.withLayout(of: self) { layout in
+            guard (0..<layout.frameCount).contains(index) else { return nil }
+            return try DicomParametricMapParser.frame(at: index, of: self, layout: layout).frame
         }
     }
 }
 
 private enum DicomParametricMapParser {
     /// How a frame's mapping was resolved before any pixel was classified.
-    private enum FrameMappingResolution {
+    enum FrameMappingResolution {
         /// No candidate mapping at any scope.
         case missing
         /// Candidates exist at this scope but none declares units.
@@ -748,7 +767,29 @@ private enum DicomParametricMapParser {
         case partitioned([DicomParametricMapRealWorldValueMap])
     }
 
-    static func makeParametricMap(from decoder: DCMDecoder) throws -> DicomParametricMap {
+    /// What the object declares once for all of its frames.
+    struct Layout {
+        let rows: Int
+        let columns: Int
+        let frameCount: Int
+        fileprivate let payload: Payload
+        fileprivate let padding: DicomParametricMapPixelPaddingRule?
+        fileprivate let topLevelMaps: [DicomParametricMapRealWorldValueMap]
+        fileprivate let sharedMaps: [DicomParametricMapRealWorldValueMap]
+        fileprivate let perFrameMaps: [[DicomParametricMapRealWorldValueMap]]
+        fileprivate let functionalGroups: DicomEnhancedMultiframeFunctionalGroups?
+    }
+
+    /// Runs `body` with what the object declares. The frame decoders of encapsulated Pixel Data may work on another
+    /// thread, which reads this decoder: the lock is not held for them.
+    static func withLayout<T>(of decoder: DCMDecoder, _ body: (Layout) throws -> T) throws -> T {
+        guard let frames = try encapsulatedFrames(of: decoder) else {
+            return try decoder.synchronized { try body(layout(of: decoder, encapsulatedFrames: nil)) }
+        }
+        return try body(decoder.synchronized { try layout(of: decoder, encapsulatedFrames: frames) })
+    }
+
+    private static func layout(of decoder: DCMDecoder, encapsulatedFrames: DicomDecodedFrameReader?) throws -> Layout {
         guard matches(decoder) else {
             throw DicomParametricMapDecodeError(reason: .notParametricMap)
         }
@@ -778,40 +819,59 @@ private enum DicomParametricMapParser {
         guard totalPixelCount <= Int.max / MemoryLayout<UInt64>.size else {
             throw DicomParametricMapDecodeError(reason: .unreadablePixelPayload)
         }
-        guard let payload = scalarValues(from: decoder, count: totalPixelCount) else {
+        guard let payload = Self.payload(of: decoder, encapsulatedFrames: encapsulatedFrames),
+              payload.encapsulatedFrames != nil || payload.range.count >= totalPixelCount * payload.element.byteCount else {
             throw DicomParametricMapDecodeError(reason: .unreadablePixelPayload)
         }
-        let scalarValues = payload.values
-        let padding = pixelPaddingRule(in: decoder, element: payload.element)
 
-        let topLevelMaps = parseItems(in: decoder, for: .realWorldValueMappingSequence)
-            .compactMap { DicomParametricMapRealWorldValueMap(dataSet: $0.dataSet) }
         let sharedItems = parseItems(in: decoder, for: .sharedFunctionalGroupsSequence)
         let perFrameItems = parseItems(in: decoder, for: .perFrameFunctionalGroupsSequence)
-        let sharedMaps = sharedItems.flatMap { realWorldValueMaps(from: $0.dataSet) }
-        let perFrameMaps = perFrameItems.map { realWorldValueMaps(from: $0.dataSet) }
-        let functionalGroups = DicomEnhancedMultiframeParser.makeFunctionalGroups(
-            sharedItems: sharedItems,
-            perFrameItems: perFrameItems,
-            declaredFrameCount: frameCount
+        return Layout(
+            rows: rows,
+            columns: columns,
+            frameCount: frameCount,
+            payload: payload,
+            padding: pixelPaddingRule(in: decoder, element: payload.element),
+            topLevelMaps: parseItems(in: decoder, for: .realWorldValueMappingSequence)
+                .compactMap { DicomParametricMapRealWorldValueMap(dataSet: $0.dataSet) },
+            sharedMaps: sharedItems.flatMap { realWorldValueMaps(from: $0.dataSet) },
+            perFrameMaps: perFrameItems.map { realWorldValueMaps(from: $0.dataSet) },
+            functionalGroups: DicomEnhancedMultiframeParser.makeFunctionalGroups(
+                sharedItems: sharedItems,
+                perFrameItems: perFrameItems,
+                declaredFrameCount: frameCount
+            )
         )
+    }
 
+    static func makeParametricMap(from decoder: DCMDecoder, layout: Layout) throws -> DicomParametricMap {
         var frames: [DicomParametricMapFrame] = []
-        frames.reserveCapacity(frameCount)
+        frames.reserveCapacity(layout.frameCount)
+        try visitFrames(of: decoder, layout: layout) { frames.append($0) }
+        return DicomParametricMap(
+            sopInstanceUID: decoder.info(for: .sopInstanceUID),
+            rows: layout.rows,
+            columns: layout.columns,
+            frameCount: layout.frameCount,
+            frames: frames,
+            realWorldValueMaps: (layout.topLevelMaps + layout.sharedMaps + layout.perFrameMaps.flatMap { $0 })
+                .removingDuplicatePMValues(),
+            pixelPadding: layout.padding
+        )
+    }
+
+    static func visitFrames(
+        of decoder: DCMDecoder,
+        layout: Layout,
+        _ visit: (DicomParametricMapFrame) throws -> Void
+    ) throws {
+        var counts = DicomParametricMapValidityCounts.empty
         var sawCandidate = false
         var sawUnits = false
         var resolvedFrameCount = 0
         var ambiguousFrames: [Int] = []
-        for frameIndex in 0..<frameCount {
-            let start = frameIndex * pixelCount
-            let values = Array(scalarValues[start..<(start + pixelCount)])
-            let candidates = mapsForFrame(
-                frameIndex,
-                perFrameMaps: perFrameMaps,
-                sharedMaps: sharedMaps,
-                topLevelMaps: topLevelMaps
-            )
-            let resolution = resolveMapping(candidates: candidates)
+        for frameIndex in 0..<layout.frameCount {
+            let (frame, resolution) = try Self.frame(at: frameIndex, of: decoder, layout: layout)
             switch resolution {
             case .missing:
                 break
@@ -826,35 +886,12 @@ private enum DicomParametricMapParser {
                 sawUnits = true
                 resolvedFrameCount += 1
             }
-
-            let mapped = classify(values: values, resolution: resolution, padding: padding)
-            let geometry = functionalGroups?.geometry(forFrame: frameIndex)
-
-            frames.append(DicomParametricMapFrame(
-                index: frameIndex,
-                geometry: geometry,
-                sourceImageReferences: geometry?.sourceImageReferences ?? [],
-                scalarValues: values,
-                physicalValues: mapped.physicalValues,
-                pixelValidity: mapped.validity,
-                units: mapped.units,
-                quantityDefinitions: mapped.quantityDefinitions,
-                realWorldValueMap: mapped.selectedMap
-            ))
+            counts = counts.merging(frame.validityCounts)
+            try visit(frame)
         }
 
-        let map = DicomParametricMap(
-            sopInstanceUID: decoder.info(for: .sopInstanceUID),
-            rows: rows,
-            columns: columns,
-            frameCount: frameCount,
-            frames: frames,
-            realWorldValueMaps: (topLevelMaps + sharedMaps + perFrameMaps.flatMap { $0 }).removingDuplicatePMValues(),
-            pixelPadding: padding
-        )
-
         // Object-level policy: refuse only when nothing can be interpreted honestly.
-        if map.validityCounts.validCount == 0 {
+        if counts.validCount == 0 {
             if !sawCandidate {
                 throw DicomParametricMapDecodeError(reason: .missingRealWorldValueMapping)
             }
@@ -864,9 +901,43 @@ private enum DicomParametricMapParser {
             if resolvedFrameCount == 0, !ambiguousFrames.isEmpty {
                 throw DicomParametricMapDecodeError(reason: .ambiguousRealWorldValueMapping(frameIndices: ambiguousFrames))
             }
-            throw DicomParametricMapDecodeError(reason: .allPixelsInvalid(map.validityCounts))
+            throw DicomParametricMapDecodeError(reason: .allPixelsInvalid(counts))
         }
-        return map
+    }
+
+    static func frame(
+        at frameIndex: Int,
+        of decoder: DCMDecoder,
+        layout: Layout
+    ) throws -> (frame: DicomParametricMapFrame, resolution: FrameMappingResolution) {
+        let pixelCount = layout.rows * layout.columns
+        let values = if let frames = layout.payload.encapsulatedFrames {
+            try storedValues(of: frames, at: frameIndex, count: pixelCount)
+        } else {
+            scalarValues(from: decoder, payload: layout.payload, start: frameIndex * pixelCount, count: pixelCount)
+        }
+        let resolution = resolveMapping(candidates: mapsForFrame(
+            frameIndex,
+            perFrameMaps: layout.perFrameMaps,
+            sharedMaps: layout.sharedMaps,
+            topLevelMaps: layout.topLevelMaps
+        ))
+        let mapped = classify(values: values, resolution: resolution, padding: layout.padding)
+        let geometry = layout.functionalGroups?.geometry(forFrame: frameIndex)
+        return (
+            DicomParametricMapFrame(
+                index: frameIndex,
+                geometry: geometry,
+                sourceImageReferences: geometry?.sourceImageReferences ?? [],
+                scalarValues: values,
+                physicalValues: mapped.physicalValues,
+                pixelValidity: mapped.validity,
+                units: mapped.units,
+                quantityDefinitions: mapped.quantityDefinitions,
+                realWorldValueMap: mapped.selectedMap
+            ),
+            resolution
+        )
     }
 
     private static func matches(_ decoder: DCMDecoder) -> Bool {
@@ -1009,39 +1080,103 @@ private enum DicomParametricMapParser {
 
     // MARK: Pixel payload
 
-    private enum PixelElement {
+    fileprivate enum PixelElement {
         case integer(bitsAllocated: Int, signed: Bool)
         case float
         case doubleFloat
+
+        var byteCount: Int {
+            switch self {
+            case let .integer(bitsAllocated, _): bitsAllocated / 8
+            case .float: 4
+            case .doubleFloat: 8
+            }
+        }
     }
 
-    private struct Payload {
-        let values: [Double]
+    /// Where the samples of every frame are, and what they are.
+    fileprivate struct Payload {
+        let range: Range<Int>
         let element: PixelElement
+        /// The frames of encapsulated Pixel Data, whose element holds items and not samples.
+        var encapsulatedFrames: DicomDecodedFrameReader?
     }
 
-    private static func scalarValues(from decoder: DCMDecoder, count: Int) -> Payload? {
+    /// The reader of an integer map with encapsulated Pixel Data. Nil for a map read from its native element, and for
+    /// dimensions `layout` refuses.
+    private static func encapsulatedFrames(of decoder: DCMDecoder) throws -> DicomDecodedFrameReader? {
+        let isEncapsulated = decoder.synchronized {
+            decoder.compressedImage && matches(decoder)
+                && pixelDataRange(in: decoder, tag: .floatPixelData) == nil
+                && pixelDataRange(in: decoder, tag: .doubleFloatPixelData) == nil
+        }
+        let frameCount = decoder.nImages
+        guard isEncapsulated, frameCount > 0, decoder.height > 0, decoder.width > 0 else { return nil }
+        let reader = DicomDecodedFrameReader(decoder: decoder)
+        // The frame decoders deliver samples of 8 and 16 bits.
+        guard [8, 16].contains(decoder.intValue(for: .bitsAllocated) ?? decoder.bitDepth),
+              reader.frameCount == frameCount else {
+            throw DicomParametricMapDecodeError(reason: .unreadablePixelPayload)
+        }
+        return reader
+    }
+
+    private static func storedValues(of frames: DicomDecodedFrameReader, at index: Int, count: Int) throws -> [Double] {
+        guard let samples = (try? frames.volumeFrame(at: index))?.storedGrayValues(), samples.count == count else {
+            throw DicomParametricMapDecodeError(reason: .unreadablePixelPayload)
+        }
+        return samples.map { Double($0) }
+    }
+
+    private static func payload(of decoder: DCMDecoder, encapsulatedFrames: DicomDecodedFrameReader?) -> Payload? {
         if let range = pixelDataRange(in: decoder, tag: .floatPixelData) {
-            return readFloat32Values(decoder.dicomData, range: range, count: count, littleEndian: decoder.littleEndian)
-                .map { Payload(values: $0, element: .float) }
+            return Payload(range: range, element: .float)
         }
         if let range = pixelDataRange(in: decoder, tag: .doubleFloatPixelData) {
-            return readFloat64Values(decoder.dicomData, range: range, count: count, littleEndian: decoder.littleEndian)
-                .map { Payload(values: $0, element: .doubleFloat) }
-        }
-        guard let range = pixelDataRange(in: decoder, tag: .pixelData) ?? legacyPixelDataRange(in: decoder) else {
-            return nil
+            return Payload(range: range, element: .doubleFloat)
         }
         let bitsAllocated = decoder.intValue(for: .bitsAllocated) ?? decoder.bitDepth
         let signed = decoder.pixelRepresentation == 1
-        return readIntegerValues(
-            decoder.dicomData,
+        if decoder.compressedImage {
+            return encapsulatedFrames.map {
+                Payload(range: 0..<0, element: .integer(bitsAllocated: bitsAllocated, signed: signed), encapsulatedFrames: $0)
+            }
+        }
+        guard let range = pixelDataRange(in: decoder, tag: .pixelData) ?? legacyPixelDataRange(in: decoder),
+              [8, 16, 32].contains(bitsAllocated) else {
+            return nil
+        }
+        return Payload(
             range: range,
-            count: count,
-            bitsAllocated: bitsAllocated,
-            signed: signed,
-            littleEndian: decoder.littleEndian
-        ).map { Payload(values: $0, element: .integer(bitsAllocated: bitsAllocated, signed: signed)) }
+            element: .integer(bitsAllocated: bitsAllocated, signed: signed)
+        )
+    }
+
+    /// The samples `start..<start + count` of the payload, which `layout(of:)` found long enough for every frame.
+    private static func scalarValues(
+        from decoder: DCMDecoder,
+        payload: Payload,
+        start: Int,
+        count: Int
+    ) -> [Double] {
+        let data = decoder.dicomData
+        let littleEndian = decoder.littleEndian
+        let offset = payload.range.lowerBound + start * payload.element.byteCount
+        switch payload.element {
+        case let .integer(bitsAllocated, signed):
+            return readIntegerValues(
+                data, at: offset, count: count, bitsAllocated: bitsAllocated, signed: signed, littleEndian: littleEndian
+            )
+        // IEEE values are read exactly, including NaN and the infinities; classification happens per pixel afterwards.
+        case .float:
+            return (0..<count).map {
+                Double(Float(bitPattern: readUInt32(data, at: offset + $0 * 4, littleEndian: littleEndian)))
+            }
+        case .doubleFloat:
+            return (0..<count).map {
+                Double(bitPattern: readUInt64(data, at: offset + $0 * 8, littleEndian: littleEndian))
+            }
+        }
     }
 
     /// Pixel Padding Value / Range Limit for the pixel element actually used:
@@ -1108,86 +1243,33 @@ private enum DicomParametricMapParser {
     }
 
     private static func parseItems(in decoder: DCMDecoder, for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = decoder.tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= decoder.dicomData.count else {
-            return []
-        }
-
-        let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) ?? .explicitVRLittleEndian
-        return (try? DicomSequenceValueParser.parseItems(
-            in: decoder.dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: decoder.littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: decoder.activeCharacterSet
-        )) ?? []
+        decoder.sequenceItemsUnsafe(for: tag)
     }
 
     private static func readIntegerValues(
         _ data: Data,
-        range: Range<Int>,
+        at offset: Int,
         count: Int,
         bitsAllocated: Int,
         signed: Bool,
         littleEndian: Bool
-    ) -> [Double]? {
+    ) -> [Double] {
         switch bitsAllocated {
         case 8:
-            guard range.lowerBound + count <= range.upperBound else { return nil }
             return (0..<count).map {
-                let value = data[range.lowerBound + $0]
+                let value = data[offset + $0]
                 return signed ? Double(Int8(bitPattern: value)) : Double(value)
             }
         case 16:
-            let requiredBytes = count * 2
-            guard range.lowerBound + requiredBytes <= range.upperBound else { return nil }
             return (0..<count).map {
-                let value = readUInt16(data, at: range.lowerBound + $0 * 2, littleEndian: littleEndian)
+                let value = readUInt16(data, at: offset + $0 * 2, littleEndian: littleEndian)
                 return signed ? Double(Int16(bitPattern: value)) : Double(value)
             }
-        case 32:
-            let requiredBytes = count * 4
-            guard range.lowerBound + requiredBytes <= range.upperBound else { return nil }
+        default:
             return (0..<count).map {
-                let value = readUInt32(data, at: range.lowerBound + $0 * 4, littleEndian: littleEndian)
+                let value = readUInt32(data, at: offset + $0 * 4, littleEndian: littleEndian)
                 return signed ? Double(Int32(bitPattern: value)) : Double(value)
             }
-        default:
-            return nil
-        }
-    }
-
-    /// Reads IEEE single-precision values exactly, including NaN and the
-    /// infinities; classification happens per pixel afterwards.
-    private static func readFloat32Values(
-        _ data: Data,
-        range: Range<Int>,
-        count: Int,
-        littleEndian: Bool
-    ) -> [Double]? {
-        let requiredBytes = count * 4
-        guard range.lowerBound + requiredBytes <= range.upperBound else { return nil }
-        return (0..<count).map {
-            let value = readUInt32(data, at: range.lowerBound + $0 * 4, littleEndian: littleEndian)
-            return Double(Float(bitPattern: value))
-        }
-    }
-
-    /// Reads IEEE double-precision values exactly, including NaN and the
-    /// infinities; classification happens per pixel afterwards.
-    private static func readFloat64Values(
-        _ data: Data,
-        range: Range<Int>,
-        count: Int,
-        littleEndian: Bool
-    ) -> [Double]? {
-        let requiredBytes = count * 8
-        guard range.lowerBound + requiredBytes <= range.upperBound else { return nil }
-        return (0..<count).map {
-            Double(bitPattern: readUInt64(data, at: range.lowerBound + $0 * 8, littleEndian: littleEndian))
         }
     }
 

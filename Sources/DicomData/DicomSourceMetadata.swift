@@ -32,6 +32,32 @@ public struct DicomSourceMetadata: Sendable {
     public let dataSetDiagnostics: [DicomDataSetReadResult.Diagnostic]
     /// Offsets are relative to the separate File Meta Information buffer.
     public let fileMetaDiagnostics: [DicomDataSetReadResult.Diagnostic]
+    /// Partial reads only: the offset in the source of the header of the root element that could not be read, where
+    /// the data set returned ends. `dataSetDiagnostics` then ends with `unreadableElement`, which names its tag
+    /// (issue #3390). Nil for a source read whole.
+    public let unreadableElementSourceOffset: Int?
+    /// Display reads only: the root elements of the source that `dataSet` does not hold because their values are
+    /// large and no frame is decoded with them (issue #4418). They are in the source, at these ranges: nothing may
+    /// write the object from `dataSet` as if it did not have them. Empty for every other read.
+    public let omittedElements: [OmittedElement]
+    /// The part of `metadataCopiedBytes` that the Per-Frame Functional Groups Sequence takes: the header of one
+    /// frame carries one of its items.
+    package let perFrameFunctionalGroupsBytes: Int
+
+    /// A root element a display read leaves in the source.
+    public struct OmittedElement: Equatable, Sendable {
+        public let tag: Int
+        public let vr: DicomVR
+        /// Where the value is in the source, its sequence delimiter included.
+        public let valueRange: Range<Int>
+    }
+
+    /// The most metadata a read copies when its caller sets no limit. Each tile of a sparse whole-slide level takes some
+    /// 300 bytes of functional groups, so a level within the element budget of `DicomDataSetParseLimits.default` fits:
+    /// what opens on the display is also taken from a peer.
+    public static let maximumDisplayMetadataBytes = 128 * 1024 * 1024
+    /// A value a display read leaves in the source is longer than this.
+    static let displayBulkValueBytes = 1024 * 1024
 
     public enum Failure: Error, Equatable, Sendable {
         case missingPart10Signature
@@ -42,29 +68,52 @@ public struct DicomSourceMetadata: Sendable {
         case duplicatePixelData
     }
 
+    /// `fallbackCharacterSet` is the one of `DicomDataSetParser.dataSet(from:startingAt:)`.
     public static func readPart10(from source: DicomByteSource,
-                                  maximumMetadataBytes: Int = 32 * 1024 * 1024,
-                                  limits: DicomDataSetParseLimits = .default) async throws -> Self {
+                                  maximumMetadataBytes: Int = DicomSourceMetadata.maximumDisplayMetadataBytes,
+                                  limits: DicomDataSetParseLimits = .default,
+                                  fallbackCharacterSet: DicomSpecificCharacterSet? = nil) async throws -> Self {
         try await readSource(from: source, maximumMetadataBytes: maximumMetadataBytes, limits: limits,
-            mode: nil, privateDictionary: .standard, dictionary: DCMDictionary(), maximumDiagnostics: 128)
+            mode: nil, privateDictionary: .standard, dictionary: DCMDictionary(), maximumDiagnostics: 128,
+            fallbackCharacterSet: fallbackCharacterSet)
+    }
+
+    /// The metadata to decode and show the frames of a source. Large values that take no part in it stay in the source
+    /// and are listed in `omittedElements` (issue #4418): private elements, bulk values outside the Image Pixel,
+    /// Pixel Data and overlay groups, and whatever follows Pixel Data. A source whose other metadata passes
+    /// `maximumMetadataBytes` is refused with `metadataLimit`.
+    public static func readPart10ForDisplay(from source: DicomByteSource,
+                                            maximumMetadataBytes: Int = DicomSourceMetadata.maximumDisplayMetadataBytes,
+                                            limits: DicomDataSetParseLimits = .default) async throws -> Self {
+        try await readSource(from: source, maximumMetadataBytes: maximumMetadataBytes, limits: limits,
+            mode: nil, privateDictionary: .standard, dictionary: DCMDictionary(), maximumDiagnostics: 128,
+            omitsDisplayBulk: true)
     }
 
     /// Validates both datasets without materializing top-level Pixel Data. The
     /// diagnostic budget is shared by the file-meta and dataset reports.
+    ///
+    /// `keepsPartialDataSet`, in recovery only, keeps what precedes a root element of the data set that cannot be
+    /// read (the source ends inside it, or its structure is invalid) instead of throwing: for diagnosis and for
+    /// objects without pixels, never to accept an image (issue #3390). See `unreadableElementSourceOffset`.
     public static func readPart10(from source: DicomByteSource, mode: DicomDataSetReadMode,
-                                  maximumMetadataBytes: Int = 32 * 1024 * 1024,
+                                  maximumMetadataBytes: Int = DicomSourceMetadata.maximumDisplayMetadataBytes,
                                   limits: DicomDataSetParseLimits = .default,
                                   privateDictionary: DicomPrivateDictionary = .standard,
                                   dictionary: DCMDictionary = DCMDictionary(),
-                                  maximumDiagnostics: Int = 128) async throws -> Self {
+                                  maximumDiagnostics: Int = 128,
+                                  keepsPartialDataSet: Bool = false) async throws -> Self {
         try await readSource(from: source, maximumMetadataBytes: maximumMetadataBytes, limits: limits,
-            mode: mode, privateDictionary: privateDictionary, dictionary: dictionary, maximumDiagnostics: maximumDiagnostics)
+            mode: mode, privateDictionary: privateDictionary, dictionary: dictionary, maximumDiagnostics: maximumDiagnostics,
+            keepsPartialDataSet: keepsPartialDataSet && mode == .recover)
     }
 
     private static func readSource(from source: DicomByteSource, maximumMetadataBytes: Int,
                                    limits: DicomDataSetParseLimits, mode: DicomDataSetReadMode?,
                                    privateDictionary: DicomPrivateDictionary, dictionary: DCMDictionary,
-                                   maximumDiagnostics: Int) async throws -> Self {
+                                   maximumDiagnostics: Int, keepsPartialDataSet: Bool = false,
+                                   omitsDisplayBulk: Bool = false,
+                                   fallbackCharacterSet: DicomSpecificCharacterSet? = nil) async throws -> Self {
         var scanner = Scanner(source: source, maximumBytes: max(0, maximumMetadataBytes), limits: limits)
         let signature = try await scanner.readBytes(132, followedByHeader: true)
         guard signature.suffix(4) == Data("DICM".utf8) else { throw Failure.missingPart10Signature }
@@ -109,52 +158,82 @@ public struct DicomSourceMetadata: Sendable {
         guard let uid = fileMeta.dataSet.string(for: .transferSyntaxUID),
               let syntax = DicomTransferSyntax(rawValue: uid) else { throw Failure.missingTransferSyntax }
         guard !syntax.usesDataSetDeflate else { throw Failure.nonSeekableTransferSyntax }
+        // The parser gives each of the two data sets the whole budget.
+        (scanner.elements, scanner.items) = (0, 0)
         var metadata = Data()
         var pixelRange: Range<Int>?
         var pixelTag: Int?
         var pixelVR: DicomVR?
         var encapsulated = false
+        var unreadable: (tag: Int, sourceOffset: Int)?
+        var omitted: [OmittedElement] = []
+        var perFrameBytes = 0
         while scanner.offset < source.count {
-            let header = try await scanner.header(syntax: syntax)
-            if [DicomTag.pixelData.rawValue, 0x7FE00008, 0x7FE00009].contains(header.tag) {
-                guard pixelRange == nil else { throw Failure.duplicatePixelData }
-                let start = scanner.offset
-                pixelTag = header.tag
-                pixelVR = header.vr
-                encapsulated = header.length == UInt32.max
-                if encapsulated { try await scanner.skipFragments(syntax: syntax) }
-                else {
-                    let end = try scanner.boundedEnd(Int(header.length))
-                    // Issue #3053: an encapsulated syntax's item sequence under a defined length (PS3.5 A.4 requires
-                    // an undefined one). GDCM and pydicom read the items; the parser checks them within the value.
-                    if syntax.isEncapsulated, header.tag == DicomTag.pixelData.rawValue, header.length >= 8,
-                       try await scanner.peekGroup() == Data([0xFE, 0xFF, 0x00, 0xE0]) {
-                        encapsulated = true
+            let elementOffset = scanner.offset
+            let metadataCount = metadata.count
+            var elementTag: Int?
+            do {
+                let header = try await scanner.header(syntax: syntax)
+                elementTag = header.tag
+                if [DicomTag.pixelData.rawValue, 0x7FE00008, 0x7FE00009].contains(header.tag) {
+                    guard pixelRange == nil else { throw Failure.duplicatePixelData }
+                    let start = scanner.offset
+                    pixelTag = header.tag
+                    pixelVR = header.vr
+                    encapsulated = header.length == UInt32.max
+                    if encapsulated { try await scanner.skipFragments(syntax: syntax) }
+                    else {
+                        let end = try scanner.boundedEnd(Int(header.length))
+                        // Issue #3053: an encapsulated syntax's item sequence under a defined length (PS3.5 A.4 requires
+                        // an undefined one). GDCM and pydicom read the items; the parser checks them within the value.
+                        if syntax.isEncapsulated, header.tag == DicomTag.pixelData.rawValue, header.length >= 8,
+                           try await scanner.peekGroup() == Data([0xFE, 0xFF, 0x00, 0xE0]) {
+                            encapsulated = true
+                        }
+                        scanner.offset = end
                     }
-                    scanner.offset = end
+                    pixelRange = start..<scanner.offset
+                    if mode != nil, header.tag == DicomTag.pixelData.rawValue {
+                        // Reuse the dataset parser's VR checks without copying the bulk value.
+                        // Framing/length bounds were checked against the original source above.
+                        var validationHeader = header.bytes
+                        let lengthWidth = syntax.isExplicitVR && !header.vr.uses32BitLength ? 2 : 4
+                        validationHeader.replaceSubrange((validationHeader.endIndex - lengthWidth)..<validationHeader.endIndex,
+                                                         with: repeatElement(UInt8(0), count: lengthWidth))
+                        try scanner.append(validationHeader, to: &metadata)
+                    }
+                } else if omitsDisplayBulk, let range = try await scanner.skipDisplayBulk(
+                    header, syntax: syntax, isAfterPixelData: pixelRange != nil) {
+                    omitted.append(.init(tag: header.tag, vr: header.vr, valueRange: range))
+                } else {
+                    try scanner.append(header.bytes, to: &metadata)
+                    try await scanner.appendValue(header, syntax: syntax, depth: 0, to: &metadata)
+                    if header.tag == DicomTag.perFrameFunctionalGroupsSequence.rawValue {
+                        perFrameBytes = metadata.count - metadataCount
+                    }
                 }
-                pixelRange = start..<scanner.offset
-                if mode != nil, header.tag == DicomTag.pixelData.rawValue {
-                    // Reuse the dataset parser's VR checks without copying the bulk value.
-                    // Framing/length bounds were checked against the original source above.
-                    var validationHeader = header.bytes
-                    let lengthWidth = syntax.isExplicitVR && !header.vr.uses32BitLength ? 2 : 4
-                    validationHeader.replaceSubrange((validationHeader.endIndex - lengthWidth)..<validationHeader.endIndex,
-                                                     with: repeatElement(UInt8(0), count: lengthWidth))
-                    try scanner.append(validationHeader, to: &metadata)
-                }
-            } else {
-                try scanner.append(header.bytes, to: &metadata)
-                try await scanner.appendValue(header, syntax: syntax, depth: 0, to: &metadata)
+            } catch let error as DicomSequenceValueParserError {
+                guard keepsPartialDataSet else { throw error }
+                // The data set kept ends before this element; what was copied of it is dropped.
+                metadata.removeSubrange((metadata.startIndex + metadataCount)...)
+                if pixelRange == nil { (pixelTag, pixelVR, encapsulated) = (nil, nil, false) }
+                unreadable = (elementTag ?? 0xFFFF_FFFF, elementOffset)
+                break
             }
         }
-        let dataSet: DicomDataSetReadResult
+        var dataSet: DicomDataSetReadResult
         if let mode {
             dataSet = try DicomDataSetParser.read(from: metadata, transferSyntax: syntax, mode: mode,
                 limits: limits, privateDictionary: privateDictionary,
                 maximumDiagnostics: max(0, maximumDiagnostics) - fileMeta.diagnostics.count, dictionary: dictionary)
+            if let unreadable {
+                dataSet = .init(dataSet: dataSet.dataSet, diagnostics: dataSet.diagnostics + [
+                    .init(tag: unreadable.tag, offset: metadata.count, reason: .unreadableElement)
+                ], pixelDataHeader: dataSet.pixelDataHeader)
+            }
         } else {
-            dataSet = .init(dataSet: try DicomDataSetParser.dataSet(from: metadata, transferSyntax: syntax, limits: limits), diagnostics: [])
+            dataSet = .init(dataSet: try DicomDataSetParser.dataSet(from: metadata, startingAt: 0, transferSyntax: syntax,
+                limits: limits, fallbackCharacterSet: fallbackCharacterSet), diagnostics: [])
         }
         try await scanner.flushBlockReads()
         // The scan's reads skip the per-read revision check: this one covers a change at any point since the
@@ -165,7 +244,9 @@ public struct DicomSourceMetadata: Sendable {
                     sourceRevision: source.revision, pixelDataRange: pixelRange,
                     pixelDataTag: pixelTag, pixelDataVR: pixelVR, pixelDataIsEncapsulated: encapsulated,
                     metadataCopiedBytes: scanner.copiedBytes,
-                    dataSetDiagnostics: dataSet.diagnostics, fileMetaDiagnostics: fileMeta.diagnostics)
+                    dataSetDiagnostics: dataSet.diagnostics, fileMetaDiagnostics: fileMeta.diagnostics,
+                    unreadableElementSourceOffset: unreadable?.sourceOffset,
+                    omittedElements: omitted, perFrameFunctionalGroupsBytes: perFrameBytes)
     }
 
     private struct Scanner {
@@ -180,7 +261,7 @@ public struct DicomSourceMetadata: Sendable {
         let limits: DicomDataSetParseLimits
         var offset = 0
         var copiedBytes = 0
-        var headers = 0
+        var elements = 0
         var items = 0
 
         func boundedEnd(_ length: Int) throws -> Int {
@@ -279,10 +360,6 @@ public struct DicomSourceMetadata: Sendable {
 
         mutating func header(syntax: DicomTransferSyntax) async throws -> Header {
             try Task.checkCancellation()
-            guard headers < limits.maximumElementCount else {
-                throw DicomDataSetParseError.maximumElementCountExceeded(limit: limits.maximumElementCount)
-            }
-            headers += 1
             var bytes = try await readBytes(8)
             var cursor = 0
             let little = !syntax.isBigEndian
@@ -296,6 +373,11 @@ public struct DicomSourceMetadata: Sendable {
                 }
                 return Header(tag: tag, vr: .UN, length: bytes.dicomInteger(at: 4, as: UInt32.self, littleEndian: little), bytes: bytes)
             }
+            // Items and delimiters are no elements, as `DicomDataSetParser` counts them.
+            guard elements < limits.maximumElementCount else {
+                throw DicomDataSetParseError.maximumElementCountExceeded(limit: limits.maximumElementCount)
+            }
+            elements += 1
             if syntax.isExplicitVR {
                 let vr = bytes.withUnsafeBytes { String(decoding: $0[4..<6], as: UTF8.self) }
                 let long = DicomVR(code: vr)?.uses32BitLength ?? bytes.withUnsafeBytes {
@@ -311,8 +393,15 @@ public struct DicomSourceMetadata: Sendable {
         mutating func appendValue(_ header: Header, syntax: DicomTransferSyntax, depth: Int,
                                   to output: inout Data) async throws {
             if header.length != UInt32.max {
-                let value = try await readMetadataBytes(Int(header.length))
-                try append(value, to: &output)
+                var remaining = Int(header.length)
+                guard remaining <= maximumBytes - copiedBytes else { throw Failure.metadataLimit }
+                _ = try boundedEnd(remaining)
+                // In pieces: a value of functional groups may be longer than the source gives in one read.
+                while remaining > Self.valueReadBytes {
+                    try append(try await readBytes(Self.valueReadBytes), to: &output)
+                    remaining -= Self.valueReadBytes
+                }
+                try append(try await readMetadataBytes(remaining), to: &output)
                 return
             }
             if header.vr == .OB || header.vr == .OW {
@@ -344,6 +433,68 @@ public struct DicomSourceMetadata: Sendable {
                     return
                 }
                 try await appendValue(child, syntax: nestedSyntax, depth: isItem ? depth : depth + 1, to: &output)
+            }
+        }
+
+        private static let valueReadBytes = 16 * 1024 * 1024
+        private static let tagDictionary = DCMDictionary()
+        private static let bulkVRs: Set<DicomVR> = [.OB, .OW, .OL, .OF, .OD, .OV]
+
+        /// Passes over the value of a root element that a display read leaves in the source, and returns its range.
+        /// Nil, with nothing consumed, for an element to copy.
+        mutating func skipDisplayBulk(_ header: Header, syntax: DicomTransferSyntax,
+                                      isAfterPixelData: Bool) async throws -> Range<Int>? {
+            guard isAfterPixelData || Self.isUnusedByDisplay(header) else { return nil }
+            let start = offset
+            if header.length != UInt32.max {
+                guard Int(header.length) > DicomSourceMetadata.displayBulkValueBytes else { return nil }
+                offset = try boundedEnd(Int(header.length))
+                return start..<offset
+            }
+            // The size of an undefined length is known at its end. A short value is read again, to be copied.
+            let counted = (elements, items)
+            try await skipUndefinedLengthValue(header, syntax: syntax, depth: 0)
+            guard offset - start <= DicomSourceMetadata.displayBulkValueBytes else { return start..<offset }
+            offset = start
+            (elements, items) = counted
+            return nil
+        }
+
+        /// Whether no frame is decoded or shown with the value of `header`, whatever it holds. Large values of the
+        /// Image Pixel group (palettes, LUTs, ICC profile), of the Pixel Data group (offset tables) and of overlays
+        /// are read; so is every standard sequence, the functional groups among them, also when it comes as UN.
+        private static func isUnusedByDisplay(_ header: Header) -> Bool {
+            let group = header.tag >> 16
+            guard group.isMultiple(of: 2) else { return true }
+            guard group != 0x0028, group != 0x7FE0, !(0x6000...0x60FF).contains(group) else { return false }
+            guard header.vr == .UN else { return bulkVRs.contains(header.vr) }
+            guard let code = tagDictionary.vrCode(forTag: header.tag), let vr = DicomVR(code: code) else { return true }
+            return bulkVRs.contains(vr)
+        }
+
+        /// Walks a value of undefined length to its delimiter, as `appendValue` does, without copying it.
+        mutating func skipUndefinedLengthValue(_ header: Header, syntax: DicomTransferSyntax, depth: Int) async throws {
+            if header.vr == .OB || header.vr == .OW { return try await skipFragments(syntax: syntax) }
+            guard header.vr == .SQ || header.vr == .UN else {
+                throw DicomSequenceValueParserError.unsupportedUndefinedLengthElement(header.tag)
+            }
+            let isItem = header.tag == 0xFFFEE000
+            guard isItem || depth < limits.maximumSequenceDepth else {
+                throw DicomDataSetParseError.maximumSequenceDepthExceeded(limit: limits.maximumSequenceDepth)
+            }
+            let delimiter = isItem ? 0xFFFEE00D : 0xFFFEE0DD
+            let nestedSyntax = header.vr == .UN && !isItem ? .implicitVRLittleEndian : syntax
+            while true {
+                let child = try await self.header(syntax: nestedSyntax)
+                if child.tag == delimiter {
+                    guard child.length == 0 else { throw DicomSequenceValueParserError.invalidBounds }
+                    return
+                }
+                if child.length == UInt32.max {
+                    try await skipUndefinedLengthValue(child, syntax: nestedSyntax, depth: isItem ? depth : depth + 1)
+                } else {
+                    offset = try boundedEnd(Int(child.length))
+                }
             }
         }
 

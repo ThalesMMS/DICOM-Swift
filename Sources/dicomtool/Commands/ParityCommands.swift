@@ -35,9 +35,10 @@ enum ParityIO {
 
     static func json<T: Encodable>(_ value: T) throws -> String { try OutputFormatter(format: .json, prettyPrint: true).formatJSON(value) }
 
-    static func decoder(_ path: String) throws -> DCMDecoder {
+    /// `requiresImage` false is for a command that reads the data set alone (issue #3436).
+    static func decoder(_ path: String, requiresImage: Bool = true) throws -> DCMDecoder {
         let data = try readInput(path)
-        do { return try DCMDecoder(data: data) } catch { throw CLIError.invalidDICOMFile(path: path, reason: String(describing: error)) }
+        do { return try DCMDecoder(data: data, requiresImage: requiresImage) } catch { throw CLIError.invalidDICOMFile(path: path, reason: String(describing: error)) }
     }
 
     static func region(_ text: String, argument: String) throws -> (x: Int, y: Int, width: Int, height: Int) {
@@ -80,7 +81,7 @@ struct UIDCommand: ParsableCommand {
         @Argument(help: "Part 10 input (- for stdin)", completion: .file()) var input: String
         @Flag(name: .long, help: "JSON output") var json = false
         mutating func run() throws {
-            let inspection = DicomPart10Rewriter().inspectUIDs(in: try ParityIO.decoder(input).dataSet)
+            let inspection = DicomPart10Rewriter().inspectUIDs(in: try ParityIO.decoder(input, requiresImage: false).dataSet)
             let object: [String: Any] = ["studyInstanceUID": inspection.studyInstanceUID ?? "", "seriesInstanceUID": inspection.seriesInstanceUID ?? "",
                                          "sopInstanceUID": inspection.sopInstanceUID ?? "", "frameOfReferenceUIDs": inspection.frameOfReferenceUIDs.sorted(),
                                          "referenced": inspection.allUIDValues.sorted()]
@@ -119,10 +120,16 @@ struct DumpCommand: ParsableCommand {
 
 struct ImageCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "image", abstract: "Image files to Secondary Capture, contact sheets from DICOM frames, and pixel comparison",
-        subcommands: [ToDicom.self, ContactSheet.self, ImageCompareCommand.self])
+        subcommands: [ToDicom.self, DicomizeCommand.self, ContactSheet.self, ImageCompareCommand.self])
 
     struct ToDicom: ParsableCommand {
-        static let configuration = CommandConfiguration(commandName: "to-dicom", abstract: "Wrap a PNG/JPEG/TIFF image as a Secondary Capture object")
+        static let configuration = CommandConfiguration(commandName: "to-dicom", abstract: "Decode the first page of a PNG/JPEG/TIFF image into one 8-bit RGB Secondary Capture object",
+            discussion: """
+                The image is decoded and stored native as 8-bit RGB: a JPEG is not kept as it is, grayscale and 16-bit \
+                samples become 8-bit RGB and only the first page of a file is read. To keep a JPEG without \
+                recompression, keep grayscale or 16-bit samples, convert every page or write a VL Photographic Image, \
+                use `image dicomize`.
+                """)
         @Argument(help: "Image file", completion: .file()) var input: String
         @Option(name: [.short, .long], help: "Output Part 10 file") var output: String
         @Option(name: .long, help: "Patient Name") var patientName: String?

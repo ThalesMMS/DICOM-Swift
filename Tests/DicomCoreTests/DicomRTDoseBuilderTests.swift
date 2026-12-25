@@ -63,6 +63,124 @@ final class DicomRTDoseBuilderTests: XCTestCase {
         }
     }
 
+    /// Issue #3809: a compressed grid was not read at all, and the study seemed to have no dose.
+    func test_compressedGrid_hasTheStoredValuesOfTheOriginal() async throws {
+        for signed in [false, true] {
+            let original = try DicomGeometryCorpusTests.bytes(DicomRTDoseBuilder.dataSet(
+                from: Self.wideDose(signed: signed), studyInstanceUID: "2.25.1", seriesInstanceUID: "2.25.2"))
+            let expected = try XCTUnwrap(DCMDecoder(data: original).rtDose)
+            let nativeDose = try await DCMDecoder(data: original).loadRTDose()
+            XCTAssertEqual(nativeDose, expected, "a native grid reads as before")
+            for syntax in [DicomTransferSyntax.rleLossless, .jpegLSLossless, .jpegLosslessFirstOrder, .jpeg2000Lossless] {
+                let compressed = try await DicomTranscoder().transcode(original, to: syntax, intent: .reversible)
+                let decoder = try DCMDecoder(data: compressed)
+                XCTAssertEqual(decoder.transferSyntaxUID, syntax.rawValue)
+                let dose = try await decoder.loadRTDose()
+                XCTAssertEqual(dose, expected, "\(syntax), signed \(signed)")
+            }
+        }
+    }
+
+    func test_lossyCompression_isRefusedForADose() async throws {
+        let original = try DicomGeometryCorpusTests.bytes(DicomRTDoseBuilder.dataSet(
+            from: Self.wideDose(signed: false), studyInstanceUID: "2.25.1", seriesInstanceUID: "2.25.2"))
+        let requests: [(DicomTransferSyntax, DicomEncodingIntent)] = [
+            (.jpeg2000, .irreversible(quality: 0.9)), (.jpegLSNearLossless, .jpegLSNearLossless(near: 2))
+        ]
+        for (syntax, intent) in requests {
+            XCTAssertFalse(try DicomTranscoder().preflight(original, to: syntax, intent: intent).canExecute)
+            do {
+                _ = try await DicomTranscoder().transcode(original, to: syntax, intent: intent)
+                XCTFail("\(syntax) would change the doses")
+            } catch DicomTranscoder.TranscodeError.routeUnsupported {}
+        }
+    }
+
+    func test_compressedGridOf32Bits_isReadFromRLEAndRefusedInOtherSyntaxes() async throws {
+        let model = Self.dose(bits: 32)
+        let dataSet = try DicomRTDoseBuilder.dataSet(from: model, studyInstanceUID: "2.25.1", seriesInstanceUID: "2.25.2")
+        let words = model.storedValues.map { value in withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+        let frames = try stride(from: 0, to: words.count, by: 4).map { start in
+            try DicomRLECodec.encodeFrame(words[start..<(start + 4)].reduce(Data(), +), width: 2, height: 2,
+                                          samplesPerPixel: 1, bytesPerSample: 4)
+        }
+        func compressed(_ syntax: DicomTransferSyntax) throws -> DCMDecoder {
+            var encapsulated = dataSet
+            DicomTranscoder.replaceEncapsulatedPixelData(
+                in: &encapsulated, with: try DicomTranscoder.encapsulate(fragments: frames))
+            return try DCMDecoder(data: DicomDataSetWriter.part10Data(from: encapsulated, options: .init(
+                transferSyntax: syntax, mediaStorageSOPClassUID: DicomRTDoseVolume.storageSOPClassUID,
+                mediaStorageSOPInstanceUID: "2.25.234702")))
+        }
+        let dose = try await compressed(.rleLossless).loadRTDose()
+        XCTAssertEqual(dose?.storedValues, model.storedValues)
+        XCTAssertEqual(dose?.bitsAllocated, 32)
+        do {
+            _ = try await compressed(.jpegLSLossless).loadRTDose()
+            XCTFail("a 32-bit JPEG-LS grid has no decoder")
+        } catch is DicomDecodedFrameReader.ReadError {}
+    }
+
+    /// A grid changed by a lossy codec was read as if it held the calculated doses.
+    func test_lossyGrid_isReadWithADiagnostic_andAReversibleOneInTheSameSyntaxIsNot() async throws {
+        let size = 64
+        let model = DicomRTDoseVolume(
+            sopInstanceUID: "2.25.234705", doseUnits: "GY", doseType: "PHYSICAL", doseSummationType: "PLAN",
+            doseGridScaling: 0.001, frameOfReferenceUID: "2.25.23279998", rows: size, columns: size, frames: 1,
+            pixelSpacing: .init(1, 2), imagePositionPatient: .init(10, 20, 30), imageOrientationPatient: Self.transverse,
+            sliceThickness: 2, storedValues: (0..<(size * size)).map { UInt32($0 * 7 + $0 * 131 % 251) },
+            referencedPlans: [Self.planReference], instanceNumber: 1, pixelRepresentation: 0, bitsAllocated: 16)
+        let dataSet = try DicomRTDoseBuilder.dataSet(from: model, studyInstanceUID: "2.25.1", seriesInstanceUID: "2.25.2")
+        var samples = Data()
+        for value in model.storedValues { samples.append(contentsOf: [UInt8(value & 0xFF), UInt8(value >> 8)]) }
+        let frame = DicomCodecDecodedFrame(buffer: .owned(samples), width: size, height: size, bitsPerSample: 16,
+                                           componentCount: 1)
+        // Encoded here, since the transcoder refuses a lossy dose; nothing in the data set tells of the loss.
+        let cases: [(DicomTransferSyntax, DicomEncodingIntent, Bool)] = [
+            (.jpegLSNearLossless, .jpegLSNearLossless(near: 2), true),
+            (.jpeg2000, .irreversible(quality: 0.8), true), (.jpeg2000, .reversible, false),
+            (.htj2k, .irreversible(quality: 0.8), true), (.htj2k, .reversible, false)
+        ]
+        for (syntax, intent, isLossy) in cases {
+            let descriptor = DicomCompressedFrameDescriptor(
+                transferSyntaxUID: syntax.rawValue, rows: size, columns: size, bitsAllocated: 16, bitsStored: 16,
+                highBit: 15, pixelRepresentation: 0, samplesPerPixel: 1, photometricInterpretation: "MONOCHROME2",
+                planarConfiguration: nil)
+            let request = DicomFrameEncodeRequest(
+                frame: frame, descriptor: descriptor, targetTransferSyntaxUID: syntax.rawValue, intent: intent)
+            let backend: any DicomFrameCodecBackend = syntax == .jpegLSNearLossless
+                ? DicomJLSwiftBackend() : DicomJ2KSwiftBackend()
+            let codestream = try await backend.encode(request)
+            var encapsulated = dataSet
+            DicomTranscoder.replaceEncapsulatedPixelData(
+                in: &encapsulated, with: try DicomTranscoder.encapsulate(fragments: [codestream]))
+            let decoder = try DCMDecoder(data: DicomDataSetWriter.part10Data(from: encapsulated, options: .init(
+                transferSyntax: syntax, mediaStorageSOPClassUID: DicomRTDoseVolume.storageSOPClassUID,
+                mediaStorageSOPInstanceUID: "2.25.234705")))
+            let loaded = try await decoder.loadRTDose()
+            let dose = try XCTUnwrap(loaded)
+            XCTAssertEqual(dose.diagnostics.map(\.code), isLossy ? [.lossyPixelData] : [], "\(syntax), \(intent)")
+            if !isLossy { XCTAssertEqual(dose.storedValues, model.storedValues, "\(syntax)") }
+        }
+
+        let decompressed = dataSet.setting(DicomRTValueCoding.text(0x00282110, .CS, "01"))
+        XCTAssertEqual(try DCMDecoder(data: DicomGeometryCorpusTests.bytes(decompressed)).rtDose?.diagnostics.map(\.code),
+                       [.lossyPixelData], "the values stay altered after the grid is decompressed")
+    }
+
+    /// Three 8 × 4 frames over the whole 16-bit range.
+    private static func wideDose(signed: Bool) -> DicomRTDoseVolume {
+        let words = (0..<96).map { UInt16(truncatingIfNeeded: $0 * 2_731 + $0 % 7) }
+        return DicomRTDoseVolume(
+            sopInstanceUID: "2.25.234704", doseUnits: "GY", doseType: signed ? "ERROR" : "PHYSICAL",
+            doseSummationType: "PLAN", doseGridScaling: 0.001, frameOfReferenceUID: "2.25.23279998",
+            rows: 4, columns: 8, frames: 3, pixelSpacing: .init(1, 2), imagePositionPatient: .init(10, 20, 30),
+            imageOrientationPatient: transverse, gridFrameOffsetVector: [0, 2, 4], sliceThickness: 2,
+            storedValues: words.map(UInt32.init), referencedPlans: [planReference], instanceNumber: 1,
+            pixelRepresentation: signed ? 1 : 0, bitsAllocated: 16,
+            signedStoredValues: signed ? words.map { Int32(Int16(bitPattern: $0)) } : nil)
+    }
+
     func test_referenceHierarchyDerivationAndPurpose_roundTrip() throws {
         let code = DicomCodedConcept(codeValue: "113085", codingSchemeDesignator: "DCM", codeMeaning: "Spatial resampling")
         let source = DicomSourceImageReference(referencedSOPClassUID: DicomRTPlan.storageSOPClassUID,

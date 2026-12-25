@@ -428,7 +428,8 @@ public struct DicomSUVMetadata: Equatable, Sendable {
                 guard (timeZoneOffsetMinutes == nil) == (referenceOffset == nil),
                       let seriesInstant = Self.instant(date: seriesDate, time: seriesTime,
                                                        offsetMinutes: timeZoneOffsetMinutes ?? 0),
-                      let acquisitionInstant = Self.instant(date: acquisitionDateTime.date, time: acquisition,
+                      let acquisitionDate = acquisitionDateTime.date,
+                      let acquisitionInstant = Self.instant(date: acquisitionDate, time: acquisition,
                                                             offsetMinutes: referenceOffset ?? 0) else { return nil }
                 useSeries = seriesInstant < acquisitionInstant
             } else {
@@ -446,8 +447,8 @@ public struct DicomSUVMetadata: Equatable, Sendable {
         // Two local times remain comparable; one known offset cannot supply the other's zone.
         guard (startOffset == nil) == (referenceOffset == nil) else { return nil }
         if let startDateTime = radiopharmaceuticalStartDateTime, let referenceDate {
-            guard let startDate = Self.instant(
-                date: startDateTime.date, time: start,
+            guard let startDay = startDateTime.date, let startDate = Self.instant(
+                date: startDay, time: start,
                 offsetMinutes: startOffset ?? 0
             ), let referenceDate = Self.instant(
                 date: referenceDate, time: reference,
@@ -756,7 +757,7 @@ extension DCMDecoder {
 
     private func makeQuantitativeValueProfileUnsafe(frame: Int? = nil) -> DicomQuantitativeValueProfile {
         let dataSet = self.dataSet
-        let items = realWorldValueItemsUnsafe(frame: frame)
+        let items = realWorldValueItemsUnsafe(frame: frame, dataSet: dataSet)
         let parsedMaps = items.compactMap { DicomRealWorldValueMap(dataSet: $0.dataSet) }
         let maps = parsedMaps.removingDuplicates()
         var diagnostics: [DicomQuantitativeDiagnostic] = []
@@ -806,7 +807,8 @@ extension DCMDecoder {
         )
     }
 
-    private func realWorldValueItemsUnsafe(frame: Int?) -> [DicomSequenceItem] {
+    private func realWorldValueItemsUnsafe(frame: Int?, dataSet: DicomDataSet) -> [DicomSequenceItem] {
+        guard !DicomReformattedImageBuilder.hasMappingOfItsSource(dataSet) else { return [] }
         var items = parseQuantitativeSequenceItemsUnsafe(for: .realWorldValueMappingSequence)
         let sharedItems = parseQuantitativeSequenceItemsUnsafe(for: .sharedFunctionalGroupsSequence)
         let perFrameItems = parseQuantitativeSequenceItemsUnsafe(for: .perFrameFunctionalGroupsSequence)
@@ -827,22 +829,7 @@ extension DCMDecoder {
     }
 
     private func parseQuantitativeSequenceItemsUnsafe(for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= dicomData.count else {
-            return []
-        }
-
-        let syntax = DicomTransferSyntax(uid: transferSyntaxUID) ?? .explicitVRLittleEndian
-        return (try? DicomSequenceValueParser.parseItems(
-            in: dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: activeCharacterSet
-        )) ?? []
+        sequenceItemsUnsafe(for: tag)
     }
 }
 

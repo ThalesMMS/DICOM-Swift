@@ -61,6 +61,7 @@ extension DicomWebServer {
         var object: [String: Any] = ["application": ["resources": ["base": base,
             "resource": routes.map { ["path": $0.0, "method": $0.1.map { ["name": $0] }] }]],
             "mediaTypes": configuration.supportedMediaTypes, "fuzzyMatching": false,
+            "emptyValueMatching": true, "multipleValueMatching": true,
             "maximumSearchResults": configuration.maximumSearchResults,
             "maximumRequestBodyBytes": configuration.maximumRequestBodyBytes]
         if unifiedProcedureSteps != nil, notifications != nil {

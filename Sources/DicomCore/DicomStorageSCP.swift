@@ -160,7 +160,13 @@ public struct DicomStorageSCPConfiguration: Equatable, Sendable {
     public var acceptsAnyStorageSOPClass: Bool
     public var transferSyntaxes: [DicomTransferSyntax]
     public var maximumPDULength: UInt32
+    /// How long an established association may stay idle, and how long a write may take.
     public var timeout: TimeInterval
+    /// The ARTIM timer of the acceptor (PS3.8 Section 9.1.5, issue #3414): how long the listener waits for the
+    /// A-ASSOCIATE-RQ after a connection opens before closing it. Nil uses `timeout`.
+    public var artimTimeout: TimeInterval?
+    /// `artimTimeout`, or `timeout` when it is not set.
+    public var effectiveARTIMTimeout: TimeInterval { artimTimeout ?? timeout }
     public var acceptAnyCalledAETitle: Bool
     public var acceptOnlyIntranet: Bool
     public var allowedCallingAETitles: Set<String>
@@ -171,11 +177,17 @@ public struct DicomStorageSCPConfiguration: Equatable, Sendable {
     public var maximumStagedBytes: Int64
     public var maximumObjectsPerAssociation: Int
     public var maximumBytesPerAssociation: Int64
+    /// The most one object's data set may hold, whatever is left of `maximumBytesPerAssociation`; nil leaves only the
+    /// association's budget. An acceptor without a total limit still needs this one.
+    public var maximumBytesPerObject: Int64?
     public var maximumConnectionsPerPeer: Int
     public var dataSetParseLimits: DicomDataSetParseLimits
     /// The most the data set of an N-service request (storage commitment N-ACTION and N-EVENT-REPORT) may hold;
     /// a longer one ends the association (issue #3323).
     public var maximumNormalizedDataSetBytes: Int64
+    /// The Implementation Class UID and Version Name announced in the association acceptances, and in the
+    /// associations a `DicomDIMSEServer` opens itself (issue #3414).
+    public var implementationIdentity: DicomImplementationIdentity = .dicomSwift
 
     public init(aeTitle: String,
                 port: UInt16 = 11112,
@@ -196,7 +208,9 @@ public struct DicomStorageSCPConfiguration: Equatable, Sendable {
                 maximumBytesPerAssociation: Int64 = 2 * 1_024 * 1_024 * 1_024,
                 maximumConnectionsPerPeer: Int = 2,
                 dataSetParseLimits: DicomDataSetParseLimits = .default,
-                maximumNormalizedDataSetBytes: Int64 = 16 * 1_024 * 1_024) {
+                maximumNormalizedDataSetBytes: Int64 = 16 * 1_024 * 1_024,
+                maximumBytesPerObject: Int64? = nil) {
+        self.maximumBytesPerObject = maximumBytesPerObject.map { max(1, $0) }
         self.maximumNormalizedDataSetBytes = max(1, maximumNormalizedDataSetBytes)
         self.aeTitle = aeTitle
         self.port = port
@@ -217,6 +231,13 @@ public struct DicomStorageSCPConfiguration: Equatable, Sendable {
         self.maximumBytesPerAssociation = max(1, maximumBytesPerAssociation)
         self.maximumConnectionsPerPeer = max(1, maximumConnectionsPerPeer)
         self.dataSetParseLimits = dataSetParseLimits
+    }
+
+    /// Whether `titles` lets `callingAETitle` connect: letter case does not count, and an empty list accepts any.
+    static func accepts(callingAETitle: String, in titles: Set<String>) -> Bool {
+        if titles.isEmpty || titles.contains(callingAETitle) { return true }
+        let calling = callingAETitle.uppercased()
+        return titles.contains { $0.uppercased() == calling }
     }
 }
 
@@ -331,19 +352,26 @@ public struct DicomStoredInstance: Equatable, Sendable {
     public var fileURL: URL
     public var storedAt: Date
     public var isConflict: Bool
+    /// The association the object arrived on, set by the acceptor; nil from a store that does not know it.
+    public var callingAETitle: String?
+    public var calledAETitle: String?
 
     public init(sopClassUID: String,
                 sopInstanceUID: String,
                 transferSyntax: DicomTransferSyntax,
                 fileURL: URL,
                 storedAt: Date = Date(),
-                isConflict: Bool = false) {
+                isConflict: Bool = false,
+                callingAETitle: String? = nil,
+                calledAETitle: String? = nil) {
         self.sopClassUID = sopClassUID
         self.sopInstanceUID = sopInstanceUID
         self.transferSyntax = transferSyntax
         self.fileURL = fileURL
         self.storedAt = storedAt
         self.isConflict = isConflict
+        self.callingAETitle = callingAETitle
+        self.calledAETitle = calledAETitle
     }
 }
 
@@ -634,6 +662,53 @@ public enum DicomStorageSCPProgress: Equatable, Sendable {
     case pressure(DicomStorageSCPPressureReason)
     case metrics(DicomStorageSCPMetrics)
     case listenerFault(DicomStorageSCPListenerFault)
+    /// The listener refused an association request, or dropped the connection before accepting one (issue #3378).
+    case associationRefused(DicomAssociationRefusal)
+    /// The association was accepted and some of the presentation contexts it proposed were not (issue #3378).
+    case presentationContextsRefused(callingAETitle: String, contexts: [DicomRefusedPresentationContext])
+}
+
+/// Why the listener refused an association request (issue #3378).
+public struct DicomAssociationRefusal: Equatable, Sendable {
+    public enum Reason: String, Sendable {
+        /// The Called AE Title is not this listener's.
+        case calledAETitleNotRecognized
+        /// The Calling AE Title is not among the allowed ones.
+        case callingAETitleNotAllowed
+        /// User identity is required and the request carried none.
+        case userIdentityMissing
+        /// The user identity was not accepted.
+        case userIdentityRejected
+        /// The first PDU could not be read as an A-ASSOCIATE-RQ.
+        case invalidAssociationRequest
+        /// The acceptance could not be encoded.
+        case acceptanceNotEncodable
+    }
+
+    public var reason: Reason
+    /// Nil when the request could not be read.
+    public var callingAETitle: String?
+    public var calledAETitle: String?
+    /// The error behind `invalidAssociationRequest` and `acceptanceNotEncodable`; never credentials.
+    public var detail: String?
+
+    public init(reason: Reason, callingAETitle: String? = nil, calledAETitle: String? = nil, detail: String? = nil) {
+        self.reason = reason
+        self.callingAETitle = callingAETitle
+        self.calledAETitle = calledAETitle
+        self.detail = detail
+    }
+}
+
+/// A presentation context the listener did not accept, with the result it answered (issue #3378).
+public struct DicomRefusedPresentationContext: Equatable, Sendable {
+    public var abstractSyntaxUID: String
+    public var result: DicomPresentationContextResult
+
+    public init(abstractSyntaxUID: String, result: DicomPresentationContextResult) {
+        self.abstractSyntaxUID = abstractSyntaxUID
+        self.result = result
+    }
 }
 
 public struct DicomStorageSCPAssociationResult: Equatable, Sendable {
@@ -707,6 +782,8 @@ public final class DicomStorageSCPService: Sendable {
             supportedSCUAbstractSyntaxUIDs: commitmentResultHandler == nil ? []
                 : [DicomNetworkUID.storageCommitmentPushModelSOPClass]
         )
+        accept.implementationClassUID = configuration.implementationIdentity.classUID
+        accept.implementationVersionName = configuration.implementationIdentity.versionName
         if let authenticator = userIdentityAuthenticator {
             do {
                 guard let identity = request.userIdentity else { throw CocoaError(.fileReadNoPermission) }
@@ -836,8 +913,8 @@ public final class DicomStorageSCPService: Sendable {
     private func validateCallingAETitle(_ callingAETitle: String,
                                         transport: DicomAssociationTransport) throws {
         let normalized = callingAETitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard configuration.allowedCallingAETitles.isEmpty ||
-                configuration.allowedCallingAETitles.contains(normalized) else {
+        guard DicomStorageSCPConfiguration.accepts(callingAETitle: normalized,
+                                                   in: configuration.allowedCallingAETitles) else {
             let reject = DicomAssociationReject(result: .rejectedPermanent,
                                                 source: .serviceUser,
                                                 reason: .callingAENotRecognized)
@@ -909,11 +986,20 @@ public final class DicomStorageSCPService: Sendable {
             resourceGovernor.endStore()
             progress?(.metrics(resourceGovernor.snapshot()))
         }
-        let remainingBytes = configuration.maximumBytesPerAssociation - receivedByteCount
+        let remainingBytes = min(configuration.maximumBytesPerAssociation - receivedByteCount,
+                                 configuration.maximumBytesPerObject ?? .max)
         // Issue #2793: with a directory to receive into, the dataset goes to disk as it arrives and no memory is
         // staged for it; the object's budget is then the disk's.
         let receivedFile = receivedPart10File(command: command, contextID: commandContextID, association: association)
         defer { receivedFile?.remove() }
+        // One object can take minutes on a slow network, and nothing else tells its arrival from a silent peer.
+        var lastArrivalReport = DispatchTime.now()
+        func reportArrival() {
+            let now = DispatchTime.now()
+            guard let progress, now >= lastArrivalReport + .seconds(1) else { return }
+            lastArrivalReport = now
+            progress(.metrics(resourceGovernor.snapshot()))
+        }
         let payload: DicomDIMSEMessage
         let payloadBytes: Int64
         do {
@@ -927,13 +1013,17 @@ public final class DicomStorageSCPService: Sendable {
                         throw DicomStorageSCPAdmissionError.insufficientStorage(requiredBytes: received + Int64(fragment.count))
                     }
                     received += Int64(fragment.count)
+                    reportArrival()
                 })
                 payloadBytes = received
             } else {
                 payload = try reader.readMessage(
                     from: transport,
                     maximumDataLength: remainingBytes,
-                    reserveData: resourceGovernor.reserveStagedBytes,
+                    reserveData: { bytes in
+                        reportArrival()
+                        return self.resourceGovernor.reserveStagedBytes(bytes)
+                    },
                     releaseData: resourceGovernor.releaseStagedBytes
                 )
                 stagedBytes = Int64(payload.data.count)
@@ -1020,7 +1110,7 @@ public final class DicomStorageSCPService: Sendable {
         receiving.moveOriginatorAETitle = command.moveOriginatorAETitle
         receiving.moveOriginatorMessageID = command.moveOriginatorMessageID
         let received = receiving
-        let stored: DicomStoredInstance
+        var stored: DicomStoredInstance
         do {
             try authorize?(dataSet)
             if let ingest {
@@ -1030,6 +1120,8 @@ public final class DicomStorageSCPService: Sendable {
                                transferSyntax: transferSyntax, fileURL: result.record.path,
                                isConflict: result.record.isConflict)
             } else { stored = try storage.store(received) }
+            stored.callingAETitle = association.request.callingAETitle
+            stored.calledAETitle = association.request.calledAETitle
         } catch {
             resourceGovernor.recordFailure()
             try sendStoreResponse(command: command,
@@ -1511,7 +1603,9 @@ public final class DicomStorageSCPServer: @unchecked Sendable {
         try server.start(progress: progress)
     }
 
-    public func stop() async { await server.stop() }
+    public func stop(finishingAssociations: Bool = true) async {
+        await server.stop(finishingAssociations: finishingAssociations)
+    }
 }
 
 #endif

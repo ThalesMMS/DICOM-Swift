@@ -434,7 +434,8 @@ public struct DicomVideo: Equatable, Sendable {
         self.lossyImageCompressionRatio = lossyImageCompressionRatio
         self.lossyImageCompressionMethod = lossyImageCompressionMethod?.dicomVideoNonEmptyValue
         self.sourceImageReferences = sourceImageReferences.removingDuplicateVideoElements()
-        self.streamData = Data(streamData)
+        // Zero-based; Data(_:) copies the bytes even of a whole Data.
+        self.streamData = streamData.startIndex == 0 ? streamData : Data(streamData)
         self.indexedFramePayloads = indexedFramePayloads
         self.encapsulatedPixelDataDescriptor = encapsulatedPixelDataDescriptor
     }
@@ -512,7 +513,7 @@ public enum DicomVideoBuilder {
         video: DicomVideoPixelData,
         options: DicomVideoBuildOptions = DicomVideoBuildOptions()
     ) throws -> DicomDataSet {
-        let now = currentDicomDateTime()
+        let now = DicomLocalDateTime.values()
         let sopInstanceUID = options.sopInstanceUID ?? DicomDataSetWriter.makeUID()
         let studyInstanceUID = options.studyInstanceUID ?? DicomDataSetWriter.makeUID()
         let seriesInstanceUID = options.seriesInstanceUID ?? DicomDataSetWriter.makeUID()
@@ -613,7 +614,7 @@ public enum DicomVideoBuilder {
     ) throws -> Data {
         let dataSet = try dataSet(video: video, options: options)
         return try DicomDataSetWriter.part10Data(
-            from: dataSet,
+            fromNewObject: dataSet,
             options: DicomPart10WriterOptions(
                 transferSyntax: video.transferSyntax,
                 mediaStorageSOPClassUID: options.kind.storageSOPClassUID,
@@ -634,7 +635,7 @@ public enum DicomVideoBuilder {
             requiredType2Attributes: requiredType2Attributes
         )
         return try DicomDataSetWriter.part10Data(
-            from: dataSet,
+            fromNewObject: dataSet,
             options: DicomPart10WriterOptions(
                 transferSyntax: video.transferSyntax,
                 mediaStorageSOPClassUID: options.kind.storageSOPClassUID,
@@ -767,21 +768,6 @@ public enum DicomVideoBuilder {
         data.append(UInt8((value >> 16) & 0xFF))
         data.append(UInt8((value >> 24) & 0xFF))
     }
-
-    private static func currentDicomDateTime() -> (date: String, time: String) {
-        let date = Date()
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        dateFormatter.dateFormat = "yyyyMMdd"
-
-        let timeFormatter = DateFormatter()
-        timeFormatter.locale = Locale(identifier: "en_US_POSIX")
-        timeFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        timeFormatter.dateFormat = "HHmmss"
-
-        return (dateFormatter.string(from: date), timeFormatter.string(from: date))
-    }
 }
 
 extension DCMDecoder {
@@ -810,7 +796,7 @@ private enum DicomVideoParser {
             return nil
         }
 
-        let streamData = fragmentData(descriptor.fragments, in: decoder)
+        let streamData = fragmentData(descriptor.fragments, in: decoder, isShared: payloadMode == .streamOnly)
         guard !streamData.isEmpty else { return nil }
         let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID)
         let framePayloads: [Data]
@@ -886,7 +872,8 @@ private enum DicomVideoParser {
 
     private static func fragmentData(
         _ fragments: [DicomEncapsulatedPixelDataFragment],
-        in decoder: DCMDecoder
+        in decoder: DCMDecoder,
+        isShared: Bool
     ) -> Data {
         var capacity = 0
         for fragment in fragments {
@@ -901,12 +888,25 @@ private enum DicomVideoParser {
             capacity = nextCapacity
         }
 
+        if isShared, fragments.count == 1 { return sharedBytes(of: decoder.dicomData, in: fragments[0].valueRange) }
+
         var result = Data()
         result.reserveCapacity(capacity)
         for fragment in fragments {
             result.append(contentsOf: decoder.dicomData[fragment.valueRange])
         }
         return result
+    }
+
+    /// A zero-based view of `range` that keeps `data`, and so the mapping of its file, instead of copying a video of
+    /// hundreds of megabytes to the heap.
+    private static func sharedBytes(of data: Data, in range: Range<Int>) -> Data {
+        guard !range.isEmpty else { return Data() }
+        return data.withUnsafeBytes { bytes in
+            Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes.baseAddress!.advanced(by: range.lowerBound)),
+                 count: range.count,
+                 deallocator: .custom { [data] _, _ in withExtendedLifetime(data) {} })
+        }
     }
 
     private static func indexedFramePayloads(
@@ -933,21 +933,7 @@ private enum DicomVideoParser {
     }
 
     private static func parseItems(in decoder: DCMDecoder, for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = decoder.tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= decoder.dicomData.count else {
-            return []
-        }
-        let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) ?? .explicitVRLittleEndian
-        return (try? DicomSequenceValueParser.parseItems(
-            in: decoder.dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: decoder.littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: decoder.activeCharacterSet
-        )) ?? []
+        decoder.sequenceItemsUnsafe(for: tag)
     }
 }
 

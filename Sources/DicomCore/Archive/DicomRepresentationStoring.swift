@@ -70,7 +70,7 @@ public actor DicomInMemoryRepresentationStore: DicomRepresentationStoring {
         let request = try DicomStoreRequest(part10Data: bytes)
         guard request.sopInstanceUID == representation.representationSOPInstanceUID,
               request.transferSyntax == representation.transferSyntax else { throw DicomRepresentationRefusal.invalidOutput }
-        let decoded = try DCMDecoder(data: bytes)
+        let decoded = try DCMDecoder(data: bytes, requiresImage: false)
         guard DicomArchiveRepresentation.Geometry(decoded.dataSet) == representation.geometry,
               DicomArchiveRepresentation.quality(decoded.dataSet) == representation.quality else {
             throw DicomRepresentationRefusal.invalidOutput

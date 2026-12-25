@@ -176,6 +176,51 @@ final class DicomStructuredReportTests: XCTestCase {
         XCTAssertTrue(report.entries.contains { $0.path == [1] && $0.kind == .attributeNotRepresentable })
     }
 
+    func test_coordinateTextThatIsNotANumber_leavesOutTheCoordinatesOfItsItemWhole() throws {
+        for (valueType, tag) in [("SCOORD", DicomTag.graphicData.rawValue), ("SCOORD3D", DicomTag.graphicData.rawValue),
+                                 ("TCOORD", 0x0040A138)] {
+            func coordinates(_ values: [String]) throws -> [Double] {
+                let item = try XCTUnwrap(DicomSRParser.contentItem(from: DicomDataSet(elements: [
+                    .init(tag: 0x0040A040, vr: .CS, value: .strings([valueType])),
+                    .init(tag: tag, vr: .DS, value: .strings(values))
+                ])))
+                return item.graphicData + item.referencedTimeOffsets
+            }
+
+            for unreadable in ["x", "", "2,5"] {
+                XCTAssertEqual(try coordinates(["10", "20", unreadable, "40", "50", "60"]), [], "\(valueType) \(unreadable)")
+            }
+            XCTAssertEqual(try coordinates(["10", "2.5 ", "-3"]), [10, 2.5, -3], valueType)
+        }
+    }
+
+    func test_temporalCoordinateWithAnUnreadableValue_leavesOutTheValuesOfItsItemWhole() throws {
+        func item(_ tag: Int, _ vr: DicomVR, _ values: [String]) throws -> DicomSRContentItem {
+            try XCTUnwrap(DicomSRParser.contentItem(from: DicomDataSet(elements: [
+                .init(tag: 0x0040A040, vr: .CS, value: .strings(["TCOORD"])),
+                .init(tag: 0x0040A130, vr: .CS, value: .strings(["MULTISEGMENT"])),
+                .init(tag: tag, vr: vr, value: .strings(values))
+            ])))
+        }
+
+        for unreadable in ["x", "", "2.5"] {
+            XCTAssertEqual(try item(0x0040A132, .IS, ["10", unreadable, "30", "40"]).referencedSamplePositions, [], unreadable)
+        }
+        XCTAssertEqual(try item(0x0040A132, .IS, ["10", "20 ", "30", "40"]).referencedSamplePositions, [10, 20, 30, 40])
+
+        for unreadable in ["x", "", "0,5"] {
+            XCTAssertEqual(try item(0x0040A138, .DS, ["0.1", unreadable, "0.3", "0.4"]).referencedTimeOffsets, [], unreadable)
+        }
+        XCTAssertEqual(try item(0x0040A138, .DS, ["0.1", "0.2 ", "0.3", "0.4"]).referencedTimeOffsets, [0.1, 0.2, 0.3, 0.4])
+
+        let dates = ["20260909120000", "20260909120001", "20260909120002", "20260909120003"]
+        for unreadable in ["x", "", "20261309120001"] {
+            let values = [dates[0], unreadable, dates[2], dates[3]]
+            XCTAssertEqual(try item(0x0040A13A, .DT, values).referencedDateTimes, [], unreadable)
+        }
+        XCTAssertEqual(try item(0x0040A13A, .DT, dates).referencedDateTimes.map(\.rawValue), dates)
+    }
+
     func testStructuredReportSemanticSupportMatrixDeclaresValidatedScope() {
         let matrix = DicomSRSupportMatrix.standard
 
@@ -186,8 +231,10 @@ final class DicomStructuredReportTests: XCTestCase {
         ))
         XCTAssertEqual(
             matrix.supportedTemplateIdentifiersBySOPClassUID[DicomSRDocument.comprehensiveSRStorageSOPClassUID],
-            ["1500"]
+            ["1500", "2000"]
         )
+        XCTAssertTrue(matrix.supportsTemplate("2000", sopClassUID: DicomSRDocument.basicTextSRStorageSOPClassUID))
+        XCTAssertFalse(matrix.supportsTemplate("1500", sopClassUID: DicomSRDocument.basicTextSRStorageSOPClassUID))
         XCTAssertEqual(
             matrix.supportedTemplateIdentifiersBySOPClassUID[
                 DicomSRDocument.keyObjectSelectionDocumentStorageSOPClassUID
@@ -209,6 +256,34 @@ final class DicomStructuredReportTests: XCTestCase {
         XCTAssertTrue(matrix.supportsEvidenceReferences)
         XCTAssertTrue(matrix.supportsTemplate("1500", sopClassUID: DicomSRDocument.comprehensiveSRStorageSOPClassUID))
         XCTAssertFalse(matrix.supportsTemplate("1501", sopClassUID: DicomSRDocument.comprehensiveSRStorageSOPClassUID))
+    }
+
+    func test_basicTextReportOfTID2000_passesTheSemanticValidatorAndRefusesANumericItem() throws {
+        func dcm(_ value: String, _ meaning: String) -> DicomCodedConcept {
+            DicomCodedConcept(codeValue: value, codingSchemeDesignator: "DCM", codeMeaning: meaning)
+        }
+        let finding = DicomSRContentItem(relationshipType: "CONTAINS", valueType: "TEXT", conceptName: dcm("121071", "Finding"),
+                                         textValue: "No effusion.")
+        let number = DicomSRContentItem(relationshipType: "CONTAINS", valueType: "NUM",
+            conceptName: DicomCodedConcept(codeValue: "410668003", codingSchemeDesignator: "SCT", codeMeaning: "Length"),
+            numericValue: 12.5, measurementUnits: DicomCodedConcept(codeValue: "mm", codingSchemeDesignator: "UCUM", codeMeaning: "mm"))
+        func report(_ items: [DicomSRContentItem], title: DicomCodedConcept?) -> DicomSRDocument {
+            DicomSRDocument(sopClassUID: DicomSRDocument.basicTextSRStorageSOPClassUID, completionFlag: "COMPLETE",
+                            verificationFlag: "UNVERIFIED", templateIdentifier: "2000",
+                            root: DicomSRContentItem(valueType: "CONTAINER", conceptName: title, continuityOfContent: "SEPARATE", children: [
+                                DicomSRContentItem(relationshipType: "CONTAINS", valueType: "CONTAINER", conceptName: dcm("121070", "Findings"),
+                                                   continuityOfContent: "SEPARATE", children: items)
+                            ]))
+        }
+        let title = DicomCodedConcept(codeValue: "18748-4", codingSchemeDesignator: "LN", codeMeaning: "Diagnostic imaging study")
+
+        let dataSet = try DicomStructuredReportBuilder.validatedDataSet(from: report([finding], title: title),
+                                                                        studyInstanceUID: "2.25.34350001", seriesInstanceUID: "2.25.34350002")
+
+        XCTAssertEqual(dataSet.string(for: .sopClassUID), DicomSRDocument.basicTextSRStorageSOPClassUID)
+        XCTAssertTrue(DicomSRSemanticValidator.validate(report([finding, number], title: title)).errors
+            .contains(.unsupportedValueType(path: "root/0/1", valueType: "NUM")))
+        XCTAssertTrue(DicomSRSemanticValidator.validate(report([finding], title: nil)).errors.contains(.missingConceptName(path: "root")))
     }
 
     func testStructuredReportParsesMeasurementsROIsCADFindingsAndRoundTrips() throws {
@@ -603,12 +678,13 @@ final class DicomStructuredReportTests: XCTestCase {
         XCTAssertTrue(document.semanticValidation.errors.contains(.missingEvidenceReference))
     }
 
-    func testStructuredReportSemanticValidatorRejectsUnsupportedSOPClassScope() {
+    func testStructuredReportSemanticValidatorRejectsTemplateOutsideSOPClassScope() {
+        // Basic Text SR is validated for TID 2000 (#3435); a TID 1500 measurement report under it is out of scope.
         let document = supportedMeasurementDocument(sopClassUID: DicomSRDocument.basicTextSRStorageSOPClassUID)
 
         XCTAssertEqual(
             document.semanticValidation.errors.first,
-            .unsupportedSOPClassUID(DicomSRDocument.basicTextSRStorageSOPClassUID)
+            .unsupportedTemplateIdentifier("1500", sopClassUID: DicomSRDocument.basicTextSRStorageSOPClassUID)
         )
     }
 
@@ -788,6 +864,45 @@ extension DicomStructuredReportTests {
         let parsed = try XCTUnwrap(try open(document: document).structuredReport)
         let value = try XCTUnwrap(parsed.root.flattened.compactMap(\.numericValue).first)
         XCTAssertEqual(value, mean, accuracy: 1e-12)
+    }
+
+    /// A code is read from Code Value, Long Code Value or URN Code Value and written back to the same one.
+    func test_codeValueForms_roundTripInTheirAttribute() throws {
+        let cases: [(code: DicomCodedConcept, tag: Int, scheme: String?)] = [
+            (.init(codeValue: "4147007", codingSchemeDesignator: "SCT", codeMeaning: "Mass"), 0x0008_0100, "SCT"),
+            (.init(codeValue: "99X:12", codingSchemeDesignator: "99LOCAL", codeMeaning: "Private"), 0x0008_0100, "99LOCAL"),
+            (.init(codeValue: "10190041000119107", codingSchemeDesignator: "SCT", codeMeaning: "Lesion"), 0x0008_0119, "SCT"),
+            (.init(codeValue: "urn:oid:1.2.3", codingSchemeDesignator: DicomCodedConcept.urnCodingSchemeDesignator,
+                   codeMeaning: "Short URN"), 0x0008_0120, nil),
+            (.init(codeValue: "https://example.org/codes/lesion", codingSchemeDesignator: "99LOCAL", codeMeaning: "URL"),
+             0x0008_0120, "99LOCAL"),
+        ]
+        let title = DicomCodedConcept(codeValue: "126000", codingSchemeDesignator: "DCM", codeMeaning: "Imaging Measurement Report")
+        for (code, tag, scheme) in cases {
+            let children: [DicomSRContentItem] = [
+                .init(relationshipType: "CONTAINS", valueType: "CODE", conceptName: title, codeValue: code),
+                .init(relationshipType: "CONTAINS", valueType: "NUM", conceptName: code, numericValue: 12, measurementUnits: code)
+            ]
+            let root = DicomSRContentItem(valueType: "CONTAINER", conceptName: title, continuityOfContent: "SEPARATE", children: children)
+            var document = DicomSRDocument(sopInstanceUID: "2.25.4127", root: root)
+            for pass in ["written", "read and written"] {
+                let decoder = try open(document: document)
+                let items = decoder.dataSet.sequenceItems(for: .contentSequence).map(\.dataSet)
+                let entry = try XCTUnwrap(items.first?.sequenceItems(for: .conceptCodeSequence).first?.dataSet, code.codeValue)
+                let units = try XCTUnwrap(items.last?.sequenceItems(for: .measuredValueSequence).first?.dataSet
+                    .sequenceItems(for: .measurementUnitsCodeSequence).first?.dataSet, code.codeValue)
+                for item in [entry, units] {
+                    XCTAssertEqual([0x0008_0100, 0x0008_0119, 0x0008_0120].filter { item.contains($0) }, [tag], "\(code.codeValue), \(pass)")
+                    XCTAssertEqual(item.string(for: tag), code.codeValue, pass)
+                    XCTAssertEqual(item.string(for: .codingSchemeDesignator), scheme, "\(code.codeValue), \(pass)")
+                    XCTAssertNotEqual(DicomCodeSequenceMacro.validate(item)[.attributes], .failed, "\(code.codeValue), \(pass)")
+                }
+                document = try XCTUnwrap(decoder.structuredReport)
+                XCTAssertEqual(document.root.children.first?.codeValue, code, pass)
+                XCTAssertEqual(document.root.children.last?.measurementUnits, code, pass)
+                XCTAssertEqual(document.root.children.last?.conceptName, code, pass)
+            }
+        }
     }
 
     func test_KOSExtendedParameters_validateTID2010AndRoundTrip() throws {

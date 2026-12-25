@@ -27,18 +27,28 @@ public struct DicomWebSearchParameters: Equatable, Sendable {
     public var seriesInstanceUID: String?
     public var matches: [Match]
     public var fuzzyMatching: Bool?
+    /// `emptyvaluematching` (PS3.18 8.3.4.1): when true, a matching key whose value is `""` matches the attribute
+    /// that is empty or absent. Nil leaves the parameter out of the request.
+    public var emptyValueMatching: Bool?
+    /// `multiplevaluematching` (PS3.18 8.3.4.6): when true, a matching key with several values matches the attribute
+    /// that holds every one of them (PS3.4 C.2.2.2.8), for the value representations that allow it. Nil leaves the
+    /// parameter out of the request.
+    public var multipleValueMatching: Bool?
     public var includeFields: [String]
     public var limit: Int?
     public var offset: Int?
 
     public init(level: Level = .study, studyInstanceUID: String? = nil, seriesInstanceUID: String? = nil,
                 matches: [Match] = [], fuzzyMatching: Bool? = nil, includeFields: [String] = ["all"],
-                limit: Int? = nil, offset: Int? = nil) {
+                limit: Int? = nil, offset: Int? = nil, emptyValueMatching: Bool? = nil,
+                multipleValueMatching: Bool? = nil) {
         self.level = level
         self.studyInstanceUID = studyInstanceUID
         self.seriesInstanceUID = seriesInstanceUID
         self.matches = matches
         self.fuzzyMatching = fuzzyMatching
+        self.emptyValueMatching = emptyValueMatching
+        self.multipleValueMatching = multipleValueMatching
         self.includeFields = includeFields
         self.limit = limit
         self.offset = offset
@@ -68,7 +78,8 @@ public struct DicomWebSearchParameters: Equatable, Sendable {
               Set(matches.map(\.attribute)).count == matches.count else { throw DicomWebError(kind: .badRequest) }
         var lists: [(name: String, values: [String])] = []
         for match in matches {
-            guard !match.attribute.isEmpty, !["limit", "offset", "includefield", "fuzzymatching"].contains(match.attribute),
+            guard !match.attribute.isEmpty, !["limit", "offset", "includefield", "fuzzymatching", "emptyvaluematching",
+                    "multiplevaluematching"].contains(match.attribute),
                   !match.values.isEmpty, match.values.count == 1 || !match.values.contains(""),
                   match.values.allSatisfy({ !$0.utf8.contains(13) && !$0.utf8.contains(10) }) else {
                 throw DicomWebError(kind: .badRequest)
@@ -76,6 +87,8 @@ public struct DicomWebSearchParameters: Equatable, Sendable {
             lists.append((match.attribute, match.values))
         }
         if let fuzzyMatching { lists.append(("fuzzymatching", [String(fuzzyMatching)])) }
+        if let emptyValueMatching { lists.append(("emptyvaluematching", [String(emptyValueMatching)])) }
+        if let multipleValueMatching { lists.append(("multiplevaluematching", [String(multipleValueMatching)])) }
         if !includeFields.isEmpty { lists.append(("includefield", includeFields)) }
         if let limit { lists.append(("limit", [String(limit)])) }
         if let offset { lists.append(("offset", [String(offset)])) }
@@ -101,7 +114,8 @@ public struct DicomWebSearchParameters: Equatable, Sendable {
         return result
     }
 
-    /// The server supplies dictionary VR lookup for keyword, numeric and private matching keys.
+    /// The server supplies dictionary VR lookup for keyword, numeric and private matching keys. A matching key other
+    /// than a UID keeps its value whole; the server splits the lists it matches.
     public static func parse(queryItems: [URLQueryItem], level: Level = .study,
                              studyInstanceUID: String? = nil, seriesInstanceUID: String? = nil,
                              vrForAttribute: (String) -> DicomVR?) throws -> Self {
@@ -120,6 +134,13 @@ public struct DicomWebSearchParameters: Equatable, Sendable {
             case "fuzzymatching":
                 guard value == "true" || value == "false" else { throw DicomWebError(kind: .badRequest) }
                 result.fuzzyMatching = value == "true"
+            case "emptyvaluematching", "multiplevaluematching":
+                guard value == "true" || value == "false" else { throw DicomWebError(kind: .badRequest) }
+                if item.name == "emptyvaluematching" {
+                    result.emptyValueMatching = value == "true"
+                } else {
+                    result.multipleValueMatching = value == "true"
+                }
             case "includefield": result.includeFields += value.components(separatedBy: ",")
             default:
                 guard let vr = vrForAttribute(item.name) else { throw DicomWebError(kind: .badRequest) }

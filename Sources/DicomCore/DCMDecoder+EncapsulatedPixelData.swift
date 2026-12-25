@@ -38,6 +38,13 @@ extension DCMDecoder {
     }
 
     func makeEncapsulatedPixelDataDescriptorUnsafe() -> DicomEncapsulatedPixelDataDescriptor? {
+        if let cachedEncapsulatedPixelDataDescriptor { return cachedEncapsulatedPixelDataDescriptor }
+        let descriptor = parseEncapsulatedPixelDataDescriptorUnsafe()
+        if fileReadSucceeded { cachedEncapsulatedPixelDataDescriptor = .some(descriptor) }
+        return descriptor
+    }
+
+    private func parseEncapsulatedPixelDataDescriptorUnsafe() -> DicomEncapsulatedPixelDataDescriptor? {
         guard dicomFound,
               compressedImage,
               offset >= 0,

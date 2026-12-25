@@ -109,6 +109,8 @@ public enum DicomPixelEditor {
             throw DicomPixelEditError.compressedPixelData(transferSyntaxUID: transferSyntaxUID)
         }
         guard let descriptor = decoder.pixelDataDescriptor else { throw DicomPixelEditError.pixelDataUnavailable }
+        // The reference to the original takes the place of its own Source Image Sequence.
+        try decoder.requireReadableSequences(except: [DicomTag.sourceImageSequence.rawValue])
         var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: decoder)
         guard case .bytes(var pixels)? = dataSet.element(for: .pixelData)?.value else { throw DicomPixelEditError.pixelDataUnavailable }
         let columns = descriptor.columns, rows = descriptor.rows

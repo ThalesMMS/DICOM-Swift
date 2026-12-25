@@ -31,6 +31,9 @@ enum JPEGMarker {
     static let sof3: UInt8 = 0xC3  // Lossless (sequential, predictive)
 
     // Huffman tables
+    static let sof9: UInt8 = 0xC9  // Extended sequential DCT, arithmetic coding
+    static let sof10: UInt8 = 0xCA // Progressive DCT, arithmetic coding
+    static let dac: UInt8 = 0xCC   // Define Arithmetic Coding conditioning
     static let dht: UInt8 = 0xC4   // Define Huffman Table
 
     // Quantization tables

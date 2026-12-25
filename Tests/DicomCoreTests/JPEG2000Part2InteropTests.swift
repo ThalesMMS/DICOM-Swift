@@ -10,6 +10,9 @@
 //  signed and unsigned, 1–64 frames, reversible `.92` and irreversible `.93`, several collections,
 //  the `.92` → `.93` rewrap) decoded by `kdu_expand`, and Kakadu collections (reversible dependency
 //  and SERM transformations, an irreversible matrix) decoded by the own codec and the DICOM layer.
+//  The wavelet-based collections of issue #3396 (`DWT` stages written by Kakadu, and hand-assembled
+//  ones read by `kdu_expand`) have their tests here too; those were written without Kakadu
+//  installed and have not been run against it yet.
 //
 //  Thales Matheus Mendonça Santos — November 2026
 //
@@ -26,7 +29,9 @@ import XCTest
 /// only — never linked or redistributed — and every test skips when they are missing. Both directions are covered:
 /// own collections (8/12/16 bits, signed and unsigned, 1–64 frames, reversible `.92` and irreversible `.93`, several
 /// collections, the `.92` → `.93` rewrap) decoded by `kdu_expand`, and Kakadu collections (reversible dependency and
-/// SERM transformations, an irreversible matrix) decoded by the own codec and the DICOM layer.
+/// SERM transformations, an irreversible matrix) decoded by the own codec and the DICOM layer. The wavelet-based
+/// collections of issue #3396 have their tests here too; those were written without Kakadu installed and have not
+/// been run against it yet.
 final class JPEG2000Part2InteropTests: XCTestCase {
     private static let lossless = DicomTransferSyntax.jpeg2000Part2MulticomponentLossless
     private static let general = DicomTransferSyntax.jpeg2000Part2Multicomponent
@@ -141,7 +146,7 @@ final class JPEG2000Part2InteropTests: XCTestCase {
     /// Encodes frames with `kdu_compress` as one Part 2 collection over all of them; `transform` holds the
     /// `Mstage_xforms`/`Mtriang_*`/`Mmatrix_*`/`Mvector_*` attributes.
     private static func kakaduEncode(_ frames: [[Int]], width: Int, height: Int, precision: Int, signed: Bool, reversible: Bool,
-                                     transform: [String], compress: String, directory: URL, name: String) throws -> Data {
+                                     transform: [String], compress: String, directory: URL, name: String, codedPrecision: Int? = nil) throws -> Data {
         let inputs = try frames.enumerated().map { index, frame -> String in
             let url = directory.appendingPathComponent("\(name)-in\(index).\(rawExtension(precision))")
             try stored(frame, precision: precision).write(to: url)
@@ -150,7 +155,7 @@ final class JPEG2000Part2InteropTests: XCTestCase {
         let m = frames.count, sign = signed ? "yes" : "no"
         let output = directory.appendingPathComponent("\(name).j2c")
         try run(compress, ["-i", inputs.joined(separator: ","), "-o", output.path,
-                           "Sdims={\(height),\(width)}", "Sprecision=\(precision + 1)", "Ssigned=yes",
+                           "Sdims={\(height),\(width)}", "Sprecision=\(codedPrecision ?? precision + 1)", "Ssigned=yes",
                            "Nprecision=\(precision)", "Nsigned=\(sign)", "Mcomponents=\(m)", "Mprecision=\(precision)", "Msigned=\(sign)",
                            "Creversible=\(reversible ? "yes" : "no")", "Mstage_inputs:I1={0,\(m - 1)}", "Mstage_outputs:I1={0,\(m - 1)}",
                            "Mstage_collections:I1={\(m),\(m)}", "Mnum_stages=1", "Mstages=1", "-quiet"] + transform)
@@ -177,6 +182,13 @@ final class JPEG2000Part2InteropTests: XCTestCase {
         rows += (0..<m).map { $0 == m - 1 ? 1 : 0 }
         return ["Mstage_xforms:I1={MATRIX,1,2,1,0}", "Mmatrix_size:I1=\(rows.count)", "Mmatrix_coeffs:I1=\(list(rows))",
                 "Mvector_size:I2=\(m)", "Mvector_coeffs:I2=\(list(Array(repeating: levelShift, count: m)))"]
+    }
+
+    /// A wavelet stage (`DWT`): kernel 1 is the reversible 5-3 filter and 0 the irreversible 9-7, the offsets are
+    /// vector 2, then the number of levels and the position of the first component.
+    private static func waveletTransform(_ m: Int, reversible: Bool, levels: Int, origin: Int, levelShift: Int) -> [String] {
+        ["Mstage_xforms:I1={DWT,\(reversible ? 1 : 0),2,\(levels),\(origin)}",
+         "Mvector_size:I2=\(m)", "Mvector_coeffs:I2=\(list(Array(repeating: levelShift, count: m)))"]
     }
 
     /// The largest absolute difference between paired samples of `a` and `b`; 0 when either is empty.
@@ -355,6 +367,101 @@ final class JPEG2000Part2InteropTests: XCTestCase {
         }
         await session.close()
     }
+
+    // MARK: - Wavelet-based collections (#3396)
+
+    /// Reversible 5-3 wavelet collections written by Kakadu pass the `.92` profile and decode exactly with the own
+    /// codec, for 8/12/16 bits, signed and unsigned, odd and even frame counts, several levels and origins.
+    func test_ownCodecDecodesKakaduReversibleWaveletCollections() async throws {
+        let tools = try Self.kakadu()
+        let directory = try Self.temporaryDirectory("part2-kdu-dwt53")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let width = 41, height = 23
+        let shapes: [(precision: Int, signed: Bool, count: Int, levels: Int, origin: Int)] = [
+            (8, false, 2, 1, 0), (8, true, 5, 2, 0), (12, false, 7, 2, 1), (12, true, 4, 2, 0), (12, false, 6, 1, 3),
+            (16, false, 9, 3, 0), (16, true, 64, 3, 0)
+        ]
+        for shape in shapes {
+            let label = "\(shape.precision)-bit \(shape.signed ? "signed" : "unsigned") ×\(shape.count), \(shape.levels) levels, origin \(shape.origin)"
+            let frames = Self.frames(count: shape.count, width: width, height: height, precision: shape.precision, signed: shape.signed,
+                                     seed: UInt64(11 * shape.precision + shape.count))
+            let levelShift = shape.signed ? 0 : 1 << (shape.precision - 1)
+            let codestream = try Self.kakaduEncode(
+                frames, width: width, height: height, precision: shape.precision, signed: shape.signed, reversible: true,
+                transform: Self.waveletTransform(shape.count, reversible: true, levels: shape.levels, origin: shape.origin, levelShift: levelShift),
+                compress: tools.compress, directory: directory, name: "dwt53-\(shape.precision)-\(shape.signed)-\(shape.count)",
+                codedPrecision: shape.precision + shape.levels + 1)
+            let inspection = try DicomJ2KCodestreamInspector.inspect(codestream)
+            XCTAssertEqual(inspection.capabilities, 0x8100, "\(label): Kakadu's Rsiz")
+            XCTAssertEqual(inspection.annexJ?.waveletBasedCollections, 1, label)
+            XCTAssertEqual(inspection.annexJ?.reversibleCollections, 1, label)
+            XCTAssertNil(DicomJ2KPart2Profile.violation(of: Self.lossless.rawValue, in: inspection), label)
+            XCTAssertNil(DicomJ2KPart2Profile.unsupportedReason(inspection), label)
+            let decoded = try await DicomJ2KSwiftBackend().decodeCollection(codestream, transferSyntaxUID: Self.lossless.rawValue)
+            XCTAssertEqual(decoded.frames, frames.map { Self.stored($0, precision: shape.precision) }, "\(label): own decode of the Kakadu collection")
+            let kakaduFrames = try Self.kakaduDecode(codestream, components: shape.count, precision: shape.precision, signed: shape.signed,
+                                                     expand: tools.expand, directory: directory, name: "dwt53-out-\(shape.precision)-\(shape.signed)-\(shape.count)")
+            XCTAssertEqual(kakaduFrames, frames, "\(label): kdu_expand of its own collection")
+        }
+    }
+
+    /// An 8-bit irreversible 9-7 wavelet collection written by Kakadu is refused under `.92`, accepted under `.93`
+    /// and decodes within two codes of `kdu_expand`.
+    func test_ownCodecDecodesKakaduIrreversibleWaveletCollections() async throws {
+        let tools = try Self.kakadu()
+        let directory = try Self.temporaryDirectory("part2-kdu-dwt97")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // 8-bit sources, as for the irreversible matrix: kdu_compress 8.4.1 collapsed deeper irreversible stages here.
+        let width = 40, height = 32, precision = 8
+        for (count, levels, origin) in [(5, 2, 0), (8, 3, 0), (6, 1, 1)] {
+            let label = "×\(count), \(levels) levels, origin \(origin)"
+            let frames = Self.frames(count: count, width: width, height: height, precision: precision, signed: false, seed: UInt64(97 + count))
+            let codestream = try Self.kakaduEncode(
+                frames, width: width, height: height, precision: precision, signed: false, reversible: false,
+                transform: Self.waveletTransform(count, reversible: false, levels: levels, origin: origin, levelShift: 128),
+                compress: tools.compress, directory: directory, name: "dwt97-\(count)", codedPrecision: precision + levels + 1)
+            let inspection = try DicomJ2KCodestreamInspector.inspect(codestream)
+            XCTAssertEqual(inspection.annexJ?.waveletBasedCollections, 1, label)
+            XCTAssertEqual(inspection.annexJ?.reversibleCollections, 0, label)
+            XCTAssertNil(DicomJ2KPart2Profile.violation(of: Self.general.rawValue, in: inspection), label)
+            XCTAssertNotNil(DicomJ2KPart2Profile.violation(of: Self.lossless.rawValue, in: inspection), "\(label): irreversible under .92")
+            let own = try await DicomJ2KSwiftBackend().decodeCollection(codestream, transferSyntaxUID: Self.general.rawValue)
+                .frames.map { Self.samples($0, precision: precision, signed: false) }
+            let kakaduFrames = try Self.kakaduDecode(codestream, components: count, precision: precision, signed: false, expand: tools.expand,
+                                                     directory: directory, name: "dwt97-out-\(count)")
+            for index in 0..<count {
+                XCTAssertLessThanOrEqual(Self.maxDifference(own[index], kakaduFrames[index]), 2, "\(label): frame \(index) own vs kdu_expand")
+                XCTAssertLessThanOrEqual(Self.maxDifference(own[index], frames[index]), 4, "\(label): frame \(index) own vs source")
+            }
+        }
+    }
+
+    /// The own encoder writes no wavelet-based collection, so the other direction takes the hand-assembled ones of
+    /// `JPEG2000Part2WaveletTests`: the 5-3 subbands of the frames coded by the own encoder under CBD, MCT, MCC and
+    /// MCO segments written by the test. `kdu_expand` reconstructs the frames exactly.
+    func test_kakaduDecodesHandAssembledReversibleWaveletCollections() async throws {
+        let tools = try Self.kakadu()
+        let directory = try Self.temporaryDirectory("part2-dwt-kdu")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let width = 23, height = 17
+        typealias Wavelet = JPEG2000Part2WaveletTests
+        for (precision, signed, count, levels, origin) in [(8, false, 5, 2, 0), (8, true, 2, 1, 0), (12, false, 7, 3, 1), (12, true, 4, 2, 0), (12, false, 6, 1, 3)] {
+            let label = "\(precision)-bit \(signed ? "signed" : "unsigned") ×\(count), \(levels) levels, origin \(origin)"
+            let frames = Wavelet.frames(count: count, sampleCount: width * height, precision: precision, signed: signed, seed: UInt64(precision * 31 + count))
+            let shift = signed ? 0 : 1 << (precision - 1)
+            let coded = try await Wavelet.codedComponents(Wavelet.bands(frames, shift: shift, levels: levels, origin: origin),
+                                                          width: width, height: height, depth: precision + levels + 1)
+            let collection = Wavelet.withAnnexJ(coded, segments: Wavelet.cbd(count: count, precision: precision, signed: signed)
+                + Wavelet.offsetArray(index: 4, values: Array(repeating: shift, count: count))
+                + Wavelet.waveletCollection(index: 25, components: Array(0..<count), kernel: 1, offsetIndex: 4, levels: levels, origin: origin)
+                + Wavelet.order(25))
+            let kakaduFrames = try Self.kakaduDecode(collection, components: count, precision: precision, signed: signed, expand: tools.expand,
+                                                     directory: directory, name: "hand-\(precision)-\(signed)-\(count)")
+            XCTAssertEqual(kakaduFrames, frames, "\(label): kdu_expand of the hand-assembled collection")
+        }
+    }
+
+    // MARK: - Kakadu collections in an object
 
     /// A .92 object holding two Kakadu collections (64 + 3 frames) validates cleanly, reads through the frame reader
     /// and the viewer's frame session (#3256), and transcodes to native without losing a frame.

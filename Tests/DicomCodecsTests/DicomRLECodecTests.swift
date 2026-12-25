@@ -95,6 +95,19 @@ final class DicomRLECodecTests: XCTestCase {
         XCTAssertThrowsError(try DicomRLECodec.decodeSegments(rowShort, width: 2, height: 2, allowShortSegments: true))
     }
 
+    /// A short fragment under large declared rows and columns took memory for the whole plane before it was refused.
+    func test_segmentTooShortForItsPlane_isRefusedBeforeThePlaneIsTaken() throws {
+        let frame = makeFrame([[129, 7, 129, 7]])
+        XCTAssertEqual(try DicomRLECodec.decodeSegments(frame, width: 128, height: 2), [[UInt8](repeating: 7, count: 256)])
+        for allowShortSegments in [false, true] {
+            XCTAssertThrowsError(try DicomRLECodec.decodeSegments(frame, width: 1 << 23, height: 1 << 23,
+                                                                  limits: .init(maximumDecodedBytes: .max),
+                                                                  allowShortSegments: allowShortSegments)) {
+                XCTAssertEqual($0 as? DicomRLECodec.Failure, .decodedLengthMismatch)
+            }
+        }
+    }
+
     func test_inputOutputAndDimensionLimits_precedeMaterialization() {
         let frame = makeFrame([[0, 7]])
         for limits in [DicomRLECodec.Limits(maximumEncodedBytes: 65), .init(maximumDecodedBytes: 0)] {

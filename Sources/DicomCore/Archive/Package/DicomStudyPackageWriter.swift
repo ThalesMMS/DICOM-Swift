@@ -50,17 +50,17 @@ public final class DicomStudyPackageWriter: @unchecked Sendable {
         let staging = URL(fileURLWithPath: destination.path + ".partial")
         guard try !fileSystem.exists(destination), try !fileSystem.exists(staging) else { throw E.destinationExists }
         guard members.count + (includeDICOMDIR ? 2 : 1) <= limits.maxEntries else { throw E.limitExceeded(.entries) }
-        var seen: Set<String> = ["manifest.json", "dicomdir"]
+        var seen = StudyPackagePath.Index(reserved: ["manifest.json", "dicomdir"])
         for member in members {
             if ["manifest.json", "dicomdir"].contains(StudyPackagePath.key(member.relativePath)) {
                 throw E.reservedName(member.relativePath)
             }
-            try StudyPackagePath.insert(member.relativePath, into: &seen, limits: limits)
+            try seen.insert(member.relativePath, limits: limits)
             guard member.role != .dicomdir else { throw E.reservedName(member.relativePath) }
         }
         var entries: [DicomStudyPackageManifest.Entry] = []
         var studies: [String: [String: [String]]] = [:]
-        var directory = DicomDirectory(fileSetID: "DICOM", patients: [])
+        var records: [DicomFileSet.DirectoryEntry] = []
         var total: Int64 = 0
         func checkSize(_ size: Int64) throws {
             guard size >= 0, size <= limits.maxMemberBytes else { throw E.limitExceeded(.memberBytes) }
@@ -100,15 +100,9 @@ public final class DicomStudyPackageWriter: @unchecked Sendable {
                 if includeDICOMDIR, member.role == .original || member.role == .representation {
                     let fileID = member.relativePath.components(separatedBy: "/")
                     guard DicomFileSet.isValidFileID(fileID) else { throw E.directoryBuildFailed("Invalid File ID") }
-                    let leaf = try DicomFileSet.leafRecord(for: decoder.dataSet, fileMeta: meta, fileID: fileID)
-                    let patientID = decoder.info(for: .patientID)
-                    let p = directory.patients.firstIndex { $0.patientID == patientID } ?? directory.patients.count
-                    if p == directory.patients.count { directory.patients.append(.init(patientID: patientID, studies: [])) }
-                    let s = directory.patients[p].studies.firstIndex { $0.studyInstanceUID == study } ?? directory.patients[p].studies.count
-                    if s == directory.patients[p].studies.count { directory.patients[p].studies.append(.init(studyInstanceUID: study, series: [])) }
-                    let r = directory.patients[p].studies[s].series.firstIndex { $0.seriesInstanceUID == series } ?? directory.patients[p].studies[s].series.count
-                    if r == directory.patients[p].studies[s].series.count { directory.patients[p].studies[s].series.append(.init(seriesInstanceUID: series, images: [])) }
-                    directory.patients[p].studies[s].series[r].images.append(leaf)
+                    let dataSet = decoder.dataSet
+                    let leaf = try DicomFileSet.leafRecord(for: dataSet, fileMeta: meta, fileID: fileID)
+                    records.append(.init(record: leaf, dataSet: dataSet, sopInstanceUID: sop ?? ""))
                 }
             } catch {
                 if includeDICOMDIR, member.role == .original || member.role == .representation {
@@ -123,7 +117,14 @@ public final class DicomStudyPackageWriter: @unchecked Sendable {
         }
         var directoryData: Data?
         if includeDICOMDIR {
-            do { directoryData = try DicomDirectoryWriter.part10Data(from: directory) }
+            do {
+                // One PATIENT record per study, as in the other File-sets. A package only stores the files, so images
+                // that contradict one another do not refuse it.
+                let studies = try DicomFileSetStudyValues.resolved(records.map(\.study), refusesConflicts: false)
+                for index in records.indices { records[index].study = studies[index] }
+                directoryData = try DicomDirectoryWriter.part10Data(
+                    from: DicomFileSet.makeDirectory(of: records, fileSetID: "DICOM"))
+            }
             catch { throw E.directoryBuildFailed("Unable to encode DICOMDIR") }
             let data = directoryData!
             try checkSize(Int64(data.count))

@@ -1148,6 +1148,13 @@ public struct J2KDWT2DOptimizer: Sendable {
             let curUX = Self.ceilDivIntegerOrigin(tcx0, denom)
             let curUY = Self.ceilDivIntegerOrigin(tcy0, denom)
 
+            // A tile one or two samples wide may have none at a deep level (T.800 Eq. B-15); the bands of the next
+            // levels rebuild it.
+            guard level.lhW + level.hlW > 0, level.hlH + level.lhH > 0 else {
+                currentLL = Array(repeating: [], count: level.hlH + level.lhH)
+                continue
+            }
+
             let lh2D = flatToJagged(level.lh, w: level.lhW, h: level.lhH)
             let hl2D = flatToJagged(level.hl, w: level.hlW, h: level.hlH)
             let hh2D = flatToJagged(level.hh, w: level.hhW, h: level.hhH)

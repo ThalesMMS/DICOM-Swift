@@ -88,7 +88,9 @@ extension DicomWebMediaTypeNegotiator {
 
     private static func compressedMediaType(for syntax: DicomTransferSyntax) -> String? {
         switch syntax {
-        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder:
+        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder,
+             .jpegSpectralSelection, .jpegFullProgression,
+             .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic, .jpegLosslessArithmetic:
             return "image/jpeg"
         case .jpegLSLossless, .jpegLSNearLossless:
             return "image/jls"

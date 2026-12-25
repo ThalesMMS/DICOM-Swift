@@ -160,6 +160,8 @@ public struct DicomSecondaryCaptureBuildOptions: Equatable, Sendable {
     public var secondaryCaptureDeviceManufacturer: String?
     public var secondaryCaptureDeviceManufacturerModelName: String?
     public var secondaryCaptureDeviceSoftwareVersions: String?
+    /// Patient Orientation (0020,0020): the directions of the rows and of the columns; empty when it is not known.
+    public var patientOrientation: [String]
 
     public init(
         sopInstanceUID: String? = nil,
@@ -187,7 +189,8 @@ public struct DicomSecondaryCaptureBuildOptions: Equatable, Sendable {
         secondaryCaptureDeviceID: String? = nil,
         secondaryCaptureDeviceManufacturer: String? = "DICOM-Swift",
         secondaryCaptureDeviceManufacturerModelName: String? = nil,
-        secondaryCaptureDeviceSoftwareVersions: String? = nil
+        secondaryCaptureDeviceSoftwareVersions: String? = nil,
+        patientOrientation: [String] = []
     ) {
         self.sopInstanceUID = sopInstanceUID?.dicomSCNonEmptyValue
         self.studyInstanceUID = studyInstanceUID?.dicomSCNonEmptyValue
@@ -215,6 +218,7 @@ public struct DicomSecondaryCaptureBuildOptions: Equatable, Sendable {
         self.secondaryCaptureDeviceManufacturer = secondaryCaptureDeviceManufacturer?.dicomSCNonEmptyValue
         self.secondaryCaptureDeviceManufacturerModelName = secondaryCaptureDeviceManufacturerModelName?.dicomSCNonEmptyValue
         self.secondaryCaptureDeviceSoftwareVersions = secondaryCaptureDeviceSoftwareVersions?.dicomSCNonEmptyValue
+        self.patientOrientation = patientOrientation
     }
 
     public static func preservingClinicalContext(
@@ -238,15 +242,15 @@ public struct DicomSecondaryCaptureBuildOptions: Equatable, Sendable {
             sopInstanceUID: sopInstanceUID,
             studyInstanceUID: decoder.info(for: .studyInstanceUID).dicomSCNonEmptyValue,
             seriesInstanceUID: decoder.info(for: .seriesInstanceUID).dicomSCNonEmptyValue,
-            patientName: decoder.info(for: .patientName).dicomSCNonEmptyValue,
-            patientID: decoder.info(for: .patientID).dicomSCNonEmptyValue,
-            studyID: decoder.info(for: .studyID).dicomSCNonEmptyValue,
-            studyDate: decoder.info(for: .studyDate).dicomSCNonEmptyValue,
-            studyTime: decoder.info(for: .studyTime).dicomSCNonEmptyValue,
+            patientName: DicomInheritedIdentification.personName(decoder.info(for: .patientName)).dicomSCNonEmptyValue,
+            patientID: DicomInheritedIdentification.longIdentifier(decoder.info(for: .patientID)).dicomSCNonEmptyValue,
+            studyID: DicomInheritedIdentification.shortIdentifier(decoder.info(for: .studyID)).dicomSCNonEmptyValue,
+            studyDate: DicomInheritedIdentification.date(decoder.info(for: .studyDate)).dicomSCNonEmptyValue,
+            studyTime: DicomInheritedIdentification.time(decoder.info(for: .studyTime)).dicomSCNonEmptyValue,
             seriesNumber: decoder.intValue(for: .seriesNumber),
             instanceNumber: 1,
-            seriesDate: decoder.info(for: .seriesDate).dicomSCNonEmptyValue,
-            seriesTime: decoder.info(for: .seriesTime).dicomSCNonEmptyValue,
+            seriesDate: DicomInheritedIdentification.date(decoder.info(for: .seriesDate)).dicomSCNonEmptyValue,
+            seriesTime: DicomInheritedIdentification.time(decoder.info(for: .seriesTime)).dicomSCNonEmptyValue,
             seriesDescription: seriesDescription,
             sourceImageReferences: sourceReferences
         )
@@ -319,7 +323,7 @@ public enum DicomSecondaryCaptureBuilder {
         pixelData: DicomSecondaryCapturePixelData,
         options: DicomSecondaryCaptureBuildOptions = DicomSecondaryCaptureBuildOptions()
     ) -> DicomDataSet {
-        let now = currentDicomDateTime()
+        let now = DicomLocalDateTime.values()
         let sopInstanceUID = options.sopInstanceUID ?? DicomDataSetWriter.makeUID()
         let studyInstanceUID = options.studyInstanceUID ?? DicomDataSetWriter.makeUID()
         let seriesInstanceUID = options.seriesInstanceUID ?? DicomDataSetWriter.makeUID()
@@ -337,7 +341,8 @@ public enum DicomSecondaryCaptureBuilder {
             string(.studyInstanceUID, vr: .UI, studyInstanceUID),
             string(.seriesInstanceUID, vr: .UI, seriesInstanceUID),
             string(.modality, vr: .CS, "OT"),
-            DicomDataElement(tag: 0x00200020, vr: .CS, value: .strings([""])),
+            DicomDataElement(tag: 0x00200020, vr: .CS,
+                             value: .strings(options.patientOrientation.isEmpty ? [""] : options.patientOrientation)),
             DicomDataElement(tag: DicomTag.imageType.rawValue, vr: .CS, value: .strings(["DERIVED", "SECONDARY"])),
             string(.conversionType, vr: .CS, options.conversionType),
             string(.instanceCreationDate, vr: .DA, instanceCreationDate),
@@ -410,7 +415,7 @@ public enum DicomSecondaryCaptureBuilder {
         try validate(pixelData: pixelData, options: options, scope: validationScope)
         let dataSet = dataSet(pixelData: pixelData, options: options)
         return try DicomDataSetWriter.part10Data(
-            from: dataSet,
+            fromNewObject: dataSet,
             options: DicomPart10WriterOptions(
                 mediaStorageSOPClassUID: DicomSecondaryCaptureImage.storageSOPClassUID,
                 mediaStorageSOPInstanceUID: dataSet.string(for: .sopInstanceUID)
@@ -432,7 +437,7 @@ public enum DicomSecondaryCaptureBuilder {
             requiredType2Attributes: requiredType2Attributes
         )
         return try DicomDataSetWriter.part10Data(
-            from: dataSet,
+            fromNewObject: dataSet,
             options: DicomPart10WriterOptions(
                 mediaStorageSOPClassUID: DicomSecondaryCaptureImage.storageSOPClassUID,
                 mediaStorageSOPInstanceUID: dataSet.string(for: .sopInstanceUID)
@@ -612,21 +617,6 @@ public enum DicomSecondaryCaptureBuilder {
     private static func isValue(_ tag: DicomTag, _ value: Int) -> DicomDataElement {
         DicomDataElement(tag: tag.rawValue, vr: .IS, value: .strings([String(value)]))
     }
-
-    private static func currentDicomDateTime() -> (date: String, time: String) {
-        let date = Date()
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        dateFormatter.dateFormat = "yyyyMMdd"
-
-        let timeFormatter = DateFormatter()
-        timeFormatter.locale = Locale(identifier: "en_US_POSIX")
-        timeFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        timeFormatter.dateFormat = "HHmmss"
-
-        return (dateFormatter.string(from: date), timeFormatter.string(from: date))
-    }
 }
 
 extension DCMDecoder {
@@ -679,21 +669,7 @@ private enum DicomSecondaryCaptureParser {
     }
 
     private static func parseItems(in decoder: DCMDecoder, for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = decoder.tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= decoder.dicomData.count else {
-            return []
-        }
-        let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) ?? .explicitVRLittleEndian
-        return (try? DicomSequenceValueParser.parseItems(
-            in: decoder.dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: decoder.littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: decoder.activeCharacterSet
-        )) ?? []
+        decoder.sequenceItemsUnsafe(for: tag)
     }
 }
 

@@ -15,7 +15,19 @@ public protocol DicomObjectStore: Sendable {
     func getObject(key: String, to destination: URL) async throws -> DicomStorageObjectInfo
     func headObject(key: String) async throws -> DicomStorageObjectInfo?
     func listObjects(prefix: String) async throws -> [DicomStorageObjectInfo]
+    /// Whether the object is there, and the keys of `listObjects(prefix:)`, without reading the content of any object.
+    func objectExists(key: String) async throws -> Bool
+    func listKeys(prefix: String) async throws -> [String]
     func deleteObject(key: String) async throws
+    /// Throws when the store cannot be used now. It answers `reachability()`, so it should not read any object.
+    func checkAccess() async throws
+}
+
+public extension DicomObjectStore {
+    /// For a store without a cheaper check.
+    func checkAccess() async throws { _ = try await listObjects(prefix: "") }
+    func objectExists(key: String) async throws -> Bool { try await headObject(key: key) != nil }
+    func listKeys(prefix: String) async throws -> [String] { try await listObjects(prefix: prefix).map(\.locator) }
 }
 
 public struct DicomObjectTransferPolicy: Sendable {
@@ -94,8 +106,14 @@ public final class DicomObjectStoreProvider: DicomStorageProvider {
     public func list(prefix: String) async throws -> [DicomStorageObjectInfo] {
         try await retry { try await store.listObjects(prefix: prefix) }
     }
+    public func exists(_ locator: String) async throws -> Bool {
+        try await retry { try await store.objectExists(key: locator) }
+    }
+    public func listLocators(prefix: String) async throws -> [String] {
+        try await retry { try await store.listKeys(prefix: prefix) }
+    }
     public func reachability() async -> DicomProviderReachability {
-        do { _ = try await list(prefix: ""); return .reachable }
+        do { try await retry { try await store.checkAccess() }; return .reachable }
         catch { return .unreachable(String(describing: error)) }
     }
     public func delete(_ locator: String, authorization: DicomDeleteAuthorization) async throws {
@@ -166,13 +184,17 @@ public final class DicomDirectoryObjectStore: DicomObjectStore {
         return try await local.put(source, locator: key, expectedSHA256: sha256)
     }
     public func getObject(key: String, to destination: URL) async throws -> DicomStorageObjectInfo {
-        guard let info = try await local.head(key), let hash = info.sha256 else {
-            throw DicomStorageProviderError.notFound(key)
-        }
-        return try await local.get(key, to: destination, expectedSHA256: hash)
+        // The caller compares the SHA-256 of the copy: a hash of the source first would read it twice.
+        try local.copy(key, to: destination, expectedSHA256: nil)
     }
     public func headObject(key: String) async throws -> DicomStorageObjectInfo? { try await local.head(key) }
     public func listObjects(prefix: String) async throws -> [DicomStorageObjectInfo] { try await local.list(prefix: prefix) }
+    public func objectExists(key: String) async throws -> Bool { try await local.exists(key) }
+    public func listKeys(prefix: String) async throws -> [String] { try await local.listLocators(prefix: prefix) }
+    /// The root exists and can be listed. Listing the objects would read each one for its checksum.
+    public func checkAccess() async throws {
+        if case .unreachable = await local.reachability() { throw DicomStorageProviderError.unreachable(local.id) }
+    }
     public func deleteObject(key: String) async throws {
         try await local.delete(key, authorization: .init(token: "adapter", reason: "Authorized by provider caller"))
     }

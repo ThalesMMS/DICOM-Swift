@@ -375,6 +375,14 @@ public final class DCMDecoder: DicomDecoderProtocol, @unchecked Sendable {
     /// with many unused tags.
     var tagMetadataCache: [Int: TagMetadata] = [:]
 
+    /// The functional groups of the loaded file, read once: a reader of an Enhanced object asks for them at every frame,
+    /// and they have an item for each. The outer nil means not read yet; the inner one, that the file has none.
+    var cachedFunctionalGroups: DicomEnhancedMultiframeFunctionalGroups??
+
+    /// The fragment map of the loaded file's encapsulated Pixel Data, read once: every frame is found through it, and it
+    /// has an entry for each fragment of the object. The two nils are those of `cachedFunctionalGroups`.
+    var cachedEncapsulatedPixelDataDescriptor: DicomEncapsulatedPixelDataDescriptor??
+
     /// Frequently accessed DICOM tags that benefit from caching
     static let frequentTags: Set<Int> = [
         DicomTag.rescaleSlope.rawValue,
@@ -408,6 +416,22 @@ public final class DCMDecoder: DicomDecoderProtocol, @unchecked Sendable {
 
     /// Why the last header parse refused the file, when the refusal has a reason of its own.
     var loadFailureReason: String?
+
+    /// False for a load that wants the data set alone (`init(data:requiresImage:)`): an object without Pixel Data
+    /// is then accepted whatever its SOP Class (issue #3436).
+    var requiresImage = true
+
+    /// The set the text of the data set is read in, whatever the file declares (`init(contentsOf:requiresImage:readingTextIn:)`).
+    var assumedCharacterSet: DicomSpecificCharacterSet?
+
+    /// Whether the header walk read every element up to Pixel Data or the end of the file. False when it stopped at
+    /// an element it could not follow: `dataSet` then lacks that element and all that come after it, so a rewrite
+    /// would drop them (issue #3642).
+    public internal(set) var readsWholeDataSet: Bool {
+        get { synchronized { _readsWholeDataSet } }
+        set { synchronized { _readsWholeDataSet = newValue } }
+    }
+    private var _readsWholeDataSet = false
 
     /// Bit depth of the decoded pixels (8 or 16).  Defaults to
     /// 16 until parsed from the header.  Read‑only outside the

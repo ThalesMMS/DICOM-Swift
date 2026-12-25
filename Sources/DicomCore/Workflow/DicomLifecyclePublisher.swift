@@ -10,7 +10,10 @@
 import Foundation
 
 public struct DicomLifecyclePublication: Sendable {
-    public let plan: DicomRoutingPlan?
+    /// One plan per routed subject, in the order the host supplied them; empty without an evaluator.
+    public let plans: [DicomRoutingPlan]
+    /// The plan of the first subject, the only one unless the host supplies `subjectsProvider`.
+    public var plan: DicomRoutingPlan? { plans.first }
     public let outcome: DicomLifecycleRecordOutcome
     public let dryRun: Bool
 }
@@ -20,7 +23,7 @@ public actor DicomLifecyclePublisher {
     private let sink: any DicomLifecycleEventSink
     private let evaluator: DicomRoutingEvaluator?
     private let destinations: [String: DicomRoutingDestination]
-    private let subjectProvider: @Sendable (DicomLifecycleEvent) -> DicomRoutingSubject?
+    private let subjectsProvider: @Sendable (DicomLifecycleEvent) -> [DicomRoutingSubject]
     private let objectURLs: @Sendable (DicomLifecycleEvent, DicomRoutingSubject) -> [URL]
     private let idempotency: @Sendable (DicomLifecycleEvent, String) -> String
     private let authorizer: (any DicomAuthorizing)?
@@ -28,6 +31,9 @@ public actor DicomLifecyclePublisher {
     private let audit: DicomAuditRecorder?
     private let dryRun: Bool
 
+    /// `subjectsProvider` replaces `subjectProvider` for an event whose objects do not share their routing
+    /// attributes: rules are evaluated per subject, and a destination receives one obligation with the
+    /// `objectURLs` of every subject routed to it.
     public init(sink: any DicomLifecycleEventSink, evaluator: DicomRoutingEvaluator? = nil,
                 destinations: [String: DicomRoutingDestination] = [:],
                 subjectProvider: @escaping @Sendable (DicomLifecycleEvent) -> DicomRoutingSubject? = { _ in nil },
@@ -35,12 +41,13 @@ public actor DicomLifecyclePublisher {
                 dryRun: Bool = false,
                 objectURLs: @escaping @Sendable (DicomLifecycleEvent, DicomRoutingSubject) -> [URL] = { _, _ in [] },
                 authorizer: (any DicomAuthorizing)? = nil, principal: DicomPrincipal? = nil,
-                audit: DicomAuditRecorder? = nil) {
+                audit: DicomAuditRecorder? = nil,
+                subjectsProvider: (@Sendable (DicomLifecycleEvent) -> [DicomRoutingSubject])? = nil) {
         self.authorizer = authorizer; self.principal = principal; self.audit = audit
         self.sink = sink
         self.evaluator = evaluator
         self.destinations = destinations
-        self.subjectProvider = subjectProvider
+        self.subjectsProvider = subjectsProvider ?? { event in subjectProvider(event).map { [$0] } ?? [] }
         self.idempotency = idempotency
         self.dryRun = dryRun
         self.objectURLs = objectURLs
@@ -48,17 +55,22 @@ public actor DicomLifecyclePublisher {
 
     public func publish(_ event: DicomLifecycleEvent) async throws -> DicomLifecyclePublication {
         var event = event
-        var plan: DicomRoutingPlan?
+        var plans: [DicomRoutingPlan] = []
         var obligations: [DicomDeliveryItem] = []
         if let evaluator {
-            guard let subject = subjectProvider(event) else { throw PublicationError.missingSubject }
-            let evaluated = try await evaluator.evaluate(subject, dryRun: dryRun, now: event.occurredAt,
-                authorizer: authorizer, principal: principal, audit: audit)
-            plan = evaluated
-            event.routingDecisions = evaluated.decisions
-            for decision in evaluated.routed where !dryRun {
-                guard let id = decision.destinationID, let destination = destinations[id],
-                      destination.id == id, destination.enabled else { throw PublicationError.invalidDestination }
+            let subjects = subjectsProvider(event)
+            guard !subjects.isEmpty else { throw PublicationError.missingSubject }
+            for subject in subjects {
+                plans.append(try await evaluator.evaluate(subject, dryRun: dryRun, now: event.occurredAt,
+                    authorizer: authorizer, principal: principal, audit: audit))
+            }
+            event.routingDecisions = plans.flatMap(\.decisions)
+            let routes = try Self.routes(in: plans)
+            for route in routes where !dryRun {
+                let id = route.destinationID
+                guard let destination = destinations[id], destination.id == id, destination.enabled else {
+                    throw PublicationError.invalidDestination
+                }
                 let kind: DicomDeliveryDestinationKind
                 let payload: DicomDeliveryItem.Payload
                 let byteCount: Int64
@@ -70,7 +82,7 @@ public actor DicomLifecyclePublisher {
                     byteCount = Int64(try DicomWebhookCanonicalJSON.encode(webhook).count)
                 case .dimseStore, .stowRS:
                     kind = destination.kind == .dimseStore ? .dimseStore : .stowRS
-                    let urls = objectURLs(event, subject)
+                    let urls = route.subjects.flatMap { objectURLs(event, $0) }
                     guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { throw PublicationError.missingObjects }
                     payload = .objects(urls)
                     byteCount = try urls.reduce(Int64(0)) { total, url in
@@ -81,13 +93,37 @@ public actor DicomLifecyclePublisher {
                     }
                 }
                 obligations.append(.init(eventID: event.eventID, destinationID: id, destinationKind: kind,
-                    idempotencyKey: idempotency(event, id),
-                    priority: (decision.priority ?? subject.priority) == .stat ? .stat : .routine,
+                    idempotencyKey: idempotency(event, id), priority: route.isStat ? .stat : .routine,
                     payload: payload, byteCount: byteCount, now: event.occurredAt,
-                    resource: .init(kind: .study, id: subject.studyInstanceUID)))
+                    resource: .init(kind: .study, id: route.subjects[0].studyInstanceUID)))
             }
         }
         let outcome = try await sink.record(event, obligations: obligations)
-        return .init(plan: plan, outcome: outcome, dryRun: dryRun)
+        return .init(plans: plans, outcome: outcome, dryRun: dryRun)
+    }
+
+    private struct Route {
+        let destinationID: String
+        var subjects: [DicomRoutingSubject]
+        var isStat: Bool
+    }
+
+    /// The routed subjects of each destination, in the order the plans first reach it. The most urgent route
+    /// sets the priority of the whole obligation.
+    private static func routes(in plans: [DicomRoutingPlan]) throws -> [Route] {
+        var routes: [Route] = []
+        for plan in plans {
+            for decision in plan.routed {
+                guard let id = decision.destinationID else { throw PublicationError.invalidDestination }
+                let isStat = (decision.priority ?? plan.subject.priority) == .stat
+                if let index = routes.firstIndex(where: { $0.destinationID == id }) {
+                    routes[index].subjects.append(plan.subject)
+                    routes[index].isStat = routes[index].isStat || isStat
+                } else {
+                    routes.append(.init(destinationID: id, subjects: [plan.subject], isStat: isStat))
+                }
+            }
+        }
+        return routes
     }
 }

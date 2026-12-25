@@ -167,8 +167,8 @@ struct DicomJ2KSwiftBackend: DicomFrameCodecBackend {
                 throw DicomJ2KSwiftBackendError.unsupportedShape(
                     transferSyntaxUID: request.targetTransferSyntaxUID, reason: "tile dimensions must be positive")
             }
-            // Tiles share one main-header QCD; the irreversible path derives adaptive step sizes per tile, so only
-            // reversible encodes are tiled. PS3.5 10.18.1 recommends a single tile for the .202 progressive syntax.
+            // Only reversible tiled encodes are qualified through DICOM requests. PS3.5 10.18.1 recommends a single tile
+            // for the .202 progressive syntax.
             guard !request.intent.isLossy else {
                 throw DicomJ2KSwiftBackendError.unsupportedShape(
                     transferSyntaxUID: request.targetTransferSyntaxUID,
@@ -490,8 +490,9 @@ struct DicomJ2KSwiftBackend: DicomFrameCodecBackend {
     /// sample, so 2^30 keeps a frame's working set within the addressable budget of the smallest supported device.
     static let maximumDecodedSamples = 1 << 30
 
-    /// Refuses a SIZ that disagrees with Rows, Columns or Samples per Pixel, or that would overflow the sample count,
-    /// before any allocation. A partial decode keeps its own geometry rules and only gets the size limit.
+    /// Refuses a SIZ that disagrees with Rows, Columns or Samples per Pixel, that would overflow the sample count, or
+    /// that declares samples wider than a frame holds, before any allocation. A partial decode keeps its own geometry
+    /// rules and only gets the size and precision limits.
     static func checkSIZ(_ inspection: DicomJ2KCodestreamInspector.Inspection,
                          descriptor: DicomCompressedFrameDescriptor, partial: Bool) throws {
         let uid = descriptor.transferSyntaxUID
@@ -512,6 +513,13 @@ struct DicomJ2KSwiftBackend: DicomFrameCodecBackend {
         guard !area.overflow, !samples.overflow, samples.partialValue <= maximumDecodedSamples else {
             throw DicomJ2KSwiftBackendError.unsupportedShape(
                 transferSyntaxUID: uid, reason: "the SIZ declares more than \(maximumDecodedSamples) samples")
+        }
+        // The decoder writes 8- or 16-bit samples (#4066). A CBD marker segment gives the reconstructed depths.
+        let outputs = inspection.annexJ?.outputComponents ?? inspection.components
+        if let index = outputs.firstIndex(where: { $0.precision > 16 }) {
+            throw DicomJ2KSwiftBackendError.metadataMismatch(
+                transferSyntaxUID: uid, reason: "component \(index) is \(outputs[index].precision)-bit,"
+                    + " incompatible with \(descriptor.bitsStored) stored bits")
         }
     }
 

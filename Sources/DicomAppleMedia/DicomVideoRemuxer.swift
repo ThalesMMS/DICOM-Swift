@@ -17,8 +17,34 @@ import UniformTypeIdentifiers
 /// Remuxes compressed DICOM video into containers supported by Apple media frameworks.
 public enum DicomVideoRemuxer {
     struct AccessUnit {
-        let data: Data
         let isKeyFrame: Bool
+        private let parts: [Data]
+        private let hasLengthPrefixes: Bool
+
+        init(data: Data, isKeyFrame: Bool) {
+            self.isKeyFrame = isKeyFrame
+            parts = [data]
+            hasLengthPrefixes = false
+        }
+
+        init(nalUnits: [Data], isKeyFrame: Bool) {
+            self.isKeyFrame = isKeyFrame
+            parts = nalUnits
+            hasLengthPrefixes = true
+        }
+
+        /// Put together at each call: the units are ranges of the stream, and a copy of all of them would take the
+        /// size of the video in memory (issue #4184).
+        var data: Data {
+            guard hasLengthPrefixes else { return parts[0] }
+            var data = Data(capacity: parts.reduce(0) { $0 + 4 + $1.count })
+            for part in parts {
+                var length = UInt32(part.count).bigEndian
+                withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
+                data.append(part)
+            }
+            return data
+        }
     }
 
     private struct ParsedStream {
@@ -28,6 +54,7 @@ public enum DicomVideoRemuxer {
     }
 
     private struct NALUnit {
+        /// A range of the stream, whose indices it keeps.
         let data: Data
         let type: Int
     }
@@ -35,8 +62,9 @@ public enum DicomVideoRemuxer {
     /// Writes a playable container for an encapsulated DICOM video without re-encoding its frames.
     ///
     /// MPEG-2 elementary streams are wrapped in MPEG-2 transport stream containers. H.264 and HEVC
-    /// Annex-B streams are written to ISO base media containers. Streams that already use an ISO base
-    /// media container are copied byte-for-byte.
+    /// Annex-B streams, also inside a transport stream, are written to ISO base media containers. Streams
+    /// that already use an ISO base media container, and MPEG-2 in 188-byte transport stream packets, are
+    /// copied byte-for-byte.
     ///
     /// - Parameters:
     ///   - video: The decoded DICOM video metadata and compressed elementary stream.
@@ -79,6 +107,11 @@ public enum DicomVideoRemuxer {
                 try output.close()
                 return
             }
+            if codec == .mpeg2, let layout = DicomMPEGTransportStream.layout(of: stream) {
+                try DicomMPEGTransportStream.writePackets(of: stream, layout: layout, to: output.append)
+                try output.close()
+                return
+            }
             if codec == .mpeg2 {
                 // PS3.5 8.2.5 allows a Program Stream or PES packets around the elementary stream.
                 let elementary = try DicomMPEG2SystemsDemuxer.videoElementaryStream(from: stream) ?? stream
@@ -91,10 +124,9 @@ public enum DicomVideoRemuxer {
 
             let parsed: ParsedStream
             switch codec {
-            case .h264:
-                parsed = try parseH264(stream)
-            case .hevc:
-                parsed = try parseHEVC(stream)
+            case .h264, .hevc:
+                let elementary = try DicomMPEGTransportStream.videoElementaryStream(from: stream, codec: codec) ?? stream
+                parsed = try codec == .h264 ? parseH264(elementary) : parseHEVC(elementary)
             case .mpeg2, .unknown:
                 throw DicomVideoRemuxError.unsupportedCodec(codec)
             }
@@ -178,16 +210,13 @@ public enum DicomVideoRemuxer {
     }
 
     private static func parseH264(_ stream: Data) throws -> ParsedStream {
-        let units = try annexBNALUnits(stream, codec: .h264) { Int($0[0] & 0x1F) }
-        guard let sps = units.first(where: { $0.type == 7 })?.data,
-              let pps = units.first(where: { $0.type == 8 })?.data else {
-            throw DicomVideoRemuxError.missingParameterSets(codec: .h264)
-        }
+        let units = try annexBNALUnits(stream, codec: .h264) { Int($0[$0.startIndex] & 0x1F) }
+        let sets = try parameterSets(ofTypes: [7, 8], codec: .h264, in: units.map { ($0.type, $0.data) })
         let accessUnits = groupH264AccessUnits(units)
         let presentationIndices = try h264ContainsBFrames(units) ? DicomH264PictureOrder.presentationIndices(
             nalUnits: units.map(\.data), accessUnitCount: accessUnits.count
         ) : nil
-        let formatDescription = try h264FormatDescription(sps: sps, pps: pps)
+        let formatDescription = try h264FormatDescription(parameterSets: sets)
         guard !accessUnits.isEmpty else {
             throw DicomVideoRemuxError.noVideoFrames(codec: .h264)
         }
@@ -197,20 +226,16 @@ public enum DicomVideoRemuxer {
     }
 
     private static func parseHEVC(_ stream: Data) throws -> ParsedStream {
-        let units = try annexBNALUnits(stream, codec: .hevc) { bytes in
-            guard bytes.count >= 2 else { return -1 }
-            return Int((bytes[0] >> 1) & 0x3F)
+        let units = try annexBNALUnits(stream, codec: .hevc) { data in
+            guard data.count >= 2 else { return -1 }
+            return Int((data[data.startIndex] >> 1) & 0x3F)
         }
-        guard let vps = units.first(where: { $0.type == 32 })?.data,
-              let sps = units.first(where: { $0.type == 33 })?.data,
-              let pps = units.first(where: { $0.type == 34 })?.data else {
-            throw DicomVideoRemuxError.missingParameterSets(codec: .hevc)
-        }
-        guard !hevcContainsBFrames(units, pps: pps) else {
+        let sets = try parameterSets(ofTypes: [32, 33, 34], codec: .hevc, in: units.map { ($0.type, $0.data) })
+        guard !hevcContainsBFrames(units) else {
             throw DicomVideoRemuxError.frameReorderingUnsupported(codec: .hevc)
         }
 
-        let formatDescription = try hevcFormatDescription(vps: vps, sps: sps, pps: pps)
+        let formatDescription = try hevcFormatDescription(parameterSets: sets)
         let accessUnits = groupHEVCAccessUnits(units)
         guard !accessUnits.isEmpty else {
             throw DicomVideoRemuxError.noVideoFrames(codec: .hevc)
@@ -218,16 +243,61 @@ public enum DicomVideoRemuxer {
         return ParsedStream(formatDescription: formatDescription, accessUnits: accessUnits)
     }
 
+    /// The distinct parameter sets of `types`, one type after the other. Samples carry none of them, so the format
+    /// description needs all that a slice may name. It holds one for each identifier: a stream that gives an
+    /// identifier to another set midway is refused, instead of played with the first one (issue #4343).
+    static func parameterSets(
+        ofTypes types: [Int], codec: DicomVideoCodec, in units: [(type: Int, data: Data)]
+    ) throws -> [Data] {
+        var sets = types.map { _ in [(id: UInt64?, data: Data)]() }
+        for unit in units {
+            guard let index = types.firstIndex(of: unit.type),
+                  !sets[index].contains(where: { $0.data == unit.data }) else { continue }
+            let id = parameterSetID(of: unit.data, type: unit.type, codec: codec)
+            guard id == nil || !sets[index].contains(where: { $0.id == id }) else {
+                throw DicomVideoRemuxError.parameterSetRedefined(codec: codec)
+            }
+            sets[index].append((id, unit.data))
+        }
+        guard sets.allSatisfy({ !$0.isEmpty }) else { throw DicomVideoRemuxError.missingParameterSets(codec: codec) }
+        return sets.flatMap { $0.map(\.data) }
+    }
+
+    /// The identifier of a parameter set (H.264 7.3.2.1 and 7.3.2.2, H.265 7.3.2.1 to 7.3.2.3); nil when it is cut short.
+    private static func parameterSetID(of data: Data, type: Int, codec: DicomVideoCodec) -> UInt64? {
+        let payload = removeEmulationPreventionBytes(Array(data.dropFirst(codec == .hevc ? 2 : 1)))
+        var reader = ExpGolombBitReader(bytes: payload)
+        switch type {
+        case 7:
+            reader.bitIndex = 24 // profile_idc, constraint flags and level_idc
+        case 32:
+            return payload.first.map { UInt64($0 >> 4) }
+        case 33:
+            guard let first = payload.first else { return nil }
+            let subLayers = Int(first >> 1 & 7) // sps_max_sub_layers_minus1
+            reader.bitIndex = 8 + 96
+            guard subLayers > 0 else { break }
+            var subLayerBits = 0
+            for _ in 0..<subLayers {
+                guard let hasProfile = reader.readBit(), let hasLevel = reader.readBit() else { return nil }
+                subLayerBits += (hasProfile == 1 ? 88 : 0) + (hasLevel == 1 ? 8 : 0)
+            }
+            reader.bitIndex += 2 * (8 - subLayers) + subLayerBits
+        default:
+            break
+        }
+        return reader.readUnsignedExpGolomb()
+    }
+
     private static func parseMPEG2(_ stream: Data, width: Int, height: Int) throws -> ParsedStream {
-        let bytes = [UInt8](stream)
-        let pictureStarts = startCodeOffsets(in: bytes, code: 0x00)
+        let pictureStarts = startCodeOffsets(in: stream, code: 0x00)
         guard !pictureStarts.isEmpty else {
             throw DicomVideoRemuxError.noVideoFrames(codec: .mpeg2)
         }
 
         let sequenceAndGroupStarts = (
-            startCodeOffsets(in: bytes, code: 0xB3) +
-                startCodeOffsets(in: bytes, code: 0xB8)
+            startCodeOffsets(in: stream, code: 0xB3) +
+                startCodeOffsets(in: stream, code: 0xB8)
         ).sorted()
         var accessUnitStarts = [0]
         if pictureStarts.count > 1 {
@@ -244,9 +314,9 @@ public enum DicomVideoRemuxer {
         var accessUnits: [AccessUnit] = []
         for index in accessUnitStarts.indices {
             let start = accessUnitStarts[index]
-            let end = index + 1 < accessUnitStarts.count ? accessUnitStarts[index + 1] : bytes.count
+            let end = index + 1 < accessUnitStarts.count ? accessUnitStarts[index + 1] : stream.count
             guard end > start else { continue }
-            let data = Data(bytes[start..<end])
+            let data = stream[(stream.startIndex + start)..<(stream.startIndex + end)]
             accessUnits.append(AccessUnit(data: data, isKeyFrame: mpeg2PictureIsKeyFrame(data)))
         }
         guard !accessUnits.contains(where: { mpeg2PictureCodingType($0.data) == 3 }) else {
@@ -271,29 +341,29 @@ public enum DicomVideoRemuxer {
     private static func annexBNALUnits(
         _ stream: Data,
         codec: DicomVideoCodec,
-        type: ([UInt8]) -> Int
+        type: (Data) -> Int
     ) throws -> [NALUnit] {
-        let bytes = [UInt8](stream)
-        let starts = annexBStartCodes(in: bytes)
-        guard !starts.isEmpty else {
+        let payloads = stream.withUnsafeBytes { bytes -> [Range<Int>] in
+            let starts = annexBStartCodes(in: bytes)
+            return starts.indices.map { index in
+                let payloadStart = starts[index].offset + starts[index].length
+                var payloadEnd = index + 1 < starts.count ? starts[index + 1].offset : bytes.count
+                while payloadEnd > payloadStart, bytes[payloadEnd - 1] == 0 {
+                    payloadEnd -= 1
+                }
+                return payloadStart..<payloadEnd
+            }
+        }
+        guard !payloads.isEmpty else {
             throw DicomVideoRemuxError.malformedElementaryStream(codec: codec)
         }
-
-        var units: [NALUnit] = []
-        for index in starts.indices {
-            let payloadStart = starts[index].offset + starts[index].length
-            var payloadEnd = index + 1 < starts.count ? starts[index + 1].offset : bytes.count
-            while payloadEnd > payloadStart, bytes[payloadEnd - 1] == 0 {
-                payloadEnd -= 1
-            }
-            guard payloadEnd > payloadStart else { continue }
-            let payload = Array(bytes[payloadStart..<payloadEnd])
-            units.append(NALUnit(data: Data(payload), type: type(payload)))
+        return payloads.filter { !$0.isEmpty }.map { range in
+            let data = stream[(stream.startIndex + range.lowerBound)..<(stream.startIndex + range.upperBound)]
+            return NALUnit(data: data, type: type(data))
         }
-        return units
     }
 
-    private static func annexBStartCodes(in bytes: [UInt8]) -> [(offset: Int, length: Int)] {
+    private static func annexBStartCodes(in bytes: UnsafeRawBufferPointer) -> [(offset: Int, length: Int)] {
         guard bytes.count >= 3 else { return [] }
         var result: [(offset: Int, length: Int)] = []
         var index = 0
@@ -403,13 +473,7 @@ public enum DicomVideoRemuxer {
         _ units: [NALUnit],
         keyFrameTypes: Set<Int>
     ) -> AccessUnit {
-        var data = Data()
-        for unit in units {
-            var length = UInt32(unit.data.count).bigEndian
-            withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
-            data.append(unit.data)
-        }
-        return AccessUnit(data: data, isKeyFrame: units.contains { keyFrameTypes.contains($0.type) })
+        AccessUnit(nalUnits: units.map(\.data), isKeyFrame: units.contains { keyFrameTypes.contains($0.type) })
     }
 
     private static func h264FirstMacroblock(in data: Data) -> UInt64? {
@@ -442,8 +506,11 @@ public enum DicomVideoRemuxer {
         return payload.first.map { ($0 & 0x80) != 0 } ?? false
     }
 
-    private static func hevcContainsBFrames(_ units: [NALUnit], pps: Data) -> Bool {
-        guard let extraHeaderBits = hevcExtraSliceHeaderBits(in: pps) else { return false }
+    private static func hevcContainsBFrames(_ units: [NALUnit]) -> Bool {
+        let extraHeaderBits = Dictionary(
+            units.filter { $0.type == 34 }.compactMap { hevcExtraSliceHeaderBits(in: $0.data) },
+            uniquingKeysWith: { first, _ in first }
+        )
         return units.contains { unit in
             guard (0...31).contains(unit.type),
                   let sliceType = hevcSliceType(
@@ -457,11 +524,12 @@ public enum DicomVideoRemuxer {
         }
     }
 
-    private static func hevcExtraSliceHeaderBits(in pps: Data) -> Int? {
+    /// The identifier of the PPS and how many extra bits it puts in the headers of its slices.
+    private static func hevcExtraSliceHeaderBits(in pps: Data) -> (UInt64, Int)? {
         guard pps.count > 2 else { return nil }
         let payload = removeEmulationPreventionBytes(Array(pps.dropFirst(2)))
         var reader = ExpGolombBitReader(bytes: payload)
-        guard reader.readUnsignedExpGolomb() != nil,
+        guard let id = reader.readUnsignedExpGolomb(),
               reader.readUnsignedExpGolomb() != nil,
               reader.readBit() != nil,
               reader.readBit() != nil else {
@@ -472,13 +540,13 @@ public enum DicomVideoRemuxer {
             guard let bit = reader.readBit() else { return nil }
             result = (result << 1) | Int(bit)
         }
-        return result
+        return (id, result)
     }
 
     private static func hevcSliceType(
         in data: Data,
         nalUnitType: Int,
-        extraHeaderBits: Int
+        extraHeaderBits: [UInt64: Int]
     ) -> UInt64? {
         guard data.count > 2 else { return nil }
         let payload = removeEmulationPreventionBytes(Array(data.dropFirst(2)))
@@ -487,7 +555,7 @@ public enum DicomVideoRemuxer {
         if (16...23).contains(nalUnitType), reader.readBit() == nil {
             return nil
         }
-        guard reader.readUnsignedExpGolomb() != nil else { return nil }
+        guard let pps = reader.readUnsignedExpGolomb(), let extraHeaderBits = extraHeaderBits[pps] else { return nil }
         for _ in 0..<extraHeaderBits {
             guard reader.readBit() != nil else { return nil }
         }
@@ -509,55 +577,47 @@ public enum DicomVideoRemuxer {
         return result
     }
 
-    static func h264FormatDescription(sps: Data, pps: Data) throws -> CMVideoFormatDescription {
-        var description: CMFormatDescription?
-        let status = sps.withUnsafeBytes { spsBytes in
-            pps.withUnsafeBytes { ppsBytes in
-                guard let spsBase = spsBytes.bindMemory(to: UInt8.self).baseAddress,
-                      let ppsBase = ppsBytes.bindMemory(to: UInt8.self).baseAddress else {
-                    return kCMFormatDescriptionError_InvalidParameter
-                }
-                var pointers: [UnsafePointer<UInt8>] = [spsBase, ppsBase]
-                var sizes = [sps.count, pps.count]
-                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    allocator: kCFAllocatorDefault,
-                    parameterSetCount: pointers.count,
-                    parameterSetPointers: &pointers,
-                    parameterSetSizes: &sizes,
-                    nalUnitHeaderLength: 4,
-                    formatDescriptionOut: &description
-                )
-            }
+    static func h264FormatDescription(parameterSets: [Data]) throws -> CMVideoFormatDescription {
+        try formatDescription(parameterSets) { pointers, sizes, description in
+            CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                allocator: kCFAllocatorDefault,
+                parameterSetCount: pointers.count,
+                parameterSetPointers: pointers,
+                parameterSetSizes: sizes,
+                nalUnitHeaderLength: 4,
+                formatDescriptionOut: &description
+            )
         }
-        guard status == noErr, let description else {
-            throw DicomVideoRemuxError.formatDescriptionFailed(status: status)
-        }
-        return description
     }
 
-    static func hevcFormatDescription(vps: Data, sps: Data, pps: Data) throws -> CMVideoFormatDescription {
+    static func hevcFormatDescription(parameterSets: [Data]) throws -> CMVideoFormatDescription {
+        try formatDescription(parameterSets) { pointers, sizes, description in
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                allocator: kCFAllocatorDefault,
+                parameterSetCount: pointers.count,
+                parameterSetPointers: pointers,
+                parameterSetSizes: sizes,
+                nalUnitHeaderLength: 4,
+                extensions: nil,
+                formatDescriptionOut: &description
+            )
+        }
+    }
+
+    private static func formatDescription(
+        _ parameterSets: [Data],
+        create: ([UnsafePointer<UInt8>], [Int], inout CMFormatDescription?) -> OSStatus
+    ) throws -> CMVideoFormatDescription {
         var description: CMFormatDescription?
-        let status = vps.withUnsafeBytes { vpsBytes in
-            sps.withUnsafeBytes { spsBytes in
-                pps.withUnsafeBytes { ppsBytes in
-                    guard let vpsBase = vpsBytes.bindMemory(to: UInt8.self).baseAddress,
-                          let spsBase = spsBytes.bindMemory(to: UInt8.self).baseAddress,
-                          let ppsBase = ppsBytes.bindMemory(to: UInt8.self).baseAddress else {
-                        return kCMFormatDescriptionError_InvalidParameter
-                    }
-                    var pointers: [UnsafePointer<UInt8>] = [vpsBase, spsBase, ppsBase]
-                    var sizes = [vps.count, sps.count, pps.count]
-                    return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                        allocator: kCFAllocatorDefault,
-                        parameterSetCount: pointers.count,
-                        parameterSetPointers: &pointers,
-                        parameterSetSizes: &sizes,
-                        nalUnitHeaderLength: 4,
-                        extensions: nil,
-                        formatDescriptionOut: &description
-                    )
-                }
+        let bytes = parameterSets.flatMap { [UInt8]($0) }
+        let status = bytes.withUnsafeBufferPointer { buffer -> OSStatus in
+            guard var next = buffer.baseAddress else { return kCMFormatDescriptionError_InvalidParameter }
+            var pointers: [UnsafePointer<UInt8>] = []
+            for set in parameterSets {
+                pointers.append(next)
+                next += set.count
             }
+            return create(pointers, parameterSets.map(\.count), &description)
         }
         guard status == noErr, let description else {
             throw DicomVideoRemuxError.formatDescriptionFailed(status: status)
@@ -572,15 +632,16 @@ public enum DicomVideoRemuxer {
         presentationTime: CMTime,
         decodingTime: CMTime = .invalid
     ) throws -> CMSampleBuffer {
+        let data = accessUnit.data
         var blockBuffer: CMBlockBuffer?
         var status = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: nil,
-            blockLength: accessUnit.data.count,
+            blockLength: data.count,
             blockAllocator: kCFAllocatorDefault,
             customBlockSource: nil,
             offsetToData: 0,
-            dataLength: accessUnit.data.count,
+            dataLength: data.count,
             flags: 0,
             blockBufferOut: &blockBuffer
         )
@@ -588,13 +649,13 @@ public enum DicomVideoRemuxer {
             throw DicomVideoRemuxError.sampleBufferFailed(status: status)
         }
 
-        status = accessUnit.data.withUnsafeBytes { bytes in
+        status = data.withUnsafeBytes { bytes in
             guard let baseAddress = bytes.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
             return CMBlockBufferReplaceDataBytes(
                 with: baseAddress,
                 blockBuffer: blockBuffer,
                 offsetIntoDestination: 0,
-                dataLength: accessUnit.data.count
+                dataLength: data.count
             )
         }
         guard status == kCMBlockBufferNoErr else {
@@ -606,7 +667,7 @@ public enum DicomVideoRemuxer {
             presentationTimeStamp: presentationTime,
             decodeTimeStamp: decodingTime
         )
-        var sampleSize = accessUnit.data.count
+        var sampleSize = data.count
         var sampleBuffer: CMSampleBuffer?
         status = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
@@ -653,14 +714,16 @@ public enum DicomVideoRemuxer {
         .writerFailed(writer.error?.localizedDescription ?? "unknown writer error")
     }
 
-    private static func startCodeOffsets(in bytes: [UInt8], code: UInt8) -> [Int] {
-        guard bytes.count >= 4 else { return [] }
-        var result: [Int] = []
-        for index in 0...(bytes.count - 4) where
-            bytes[index] == 0 && bytes[index + 1] == 0 && bytes[index + 2] == 1 && bytes[index + 3] == code {
-            result.append(index)
+    private static func startCodeOffsets(in stream: Data, code: UInt8) -> [Int] {
+        guard stream.count >= 4 else { return [] }
+        return stream.withUnsafeBytes { bytes in
+            var result: [Int] = []
+            for index in 0...(bytes.count - 4) where
+                bytes[index] == 0 && bytes[index + 1] == 0 && bytes[index + 2] == 1 && bytes[index + 3] == code {
+                result.append(index)
+            }
+            return result
         }
-        return result
     }
 
     private static func mpeg2PictureIsKeyFrame(_ data: Data) -> Bool {

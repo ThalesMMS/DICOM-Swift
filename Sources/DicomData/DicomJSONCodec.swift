@@ -176,7 +176,16 @@ public enum DicomJSONCodec {
 
     public static func decode(object: [String: Any], options: DecodingOptions = .init()) throws -> Decoded {
         var state = DecodeState(options: options)
-        let dataSet = try dataSet(from: object, path: [], depth: 1, state: &state)
+        var dataSet = try dataSet(from: object, path: [], depth: 1, state: &state)
+        // The declaration `declaringCharacterSetForText()` would add says whether the text needs one; JSON text is
+        // Unicode, so the one declared here is always ISO_IR 192.
+        if options.declaresUnicodeCharacterSet,
+           dataSet.declaringCharacterSetForText().string(for: .specificCharacterSet) != dataSet.string(for: .specificCharacterSet) {
+            dataSet = dataSet.setting(DicomDataElement(tag: DicomTag.specificCharacterSet.rawValue, vr: .CS,
+                                                       value: .strings(["ISO_IR 192"])))
+            state.diagnostics.append(.init(code: .unicodeCharacterSetDeclared,
+                                           path: [.tag(DicomTag.specificCharacterSet.rawValue)]))
+        }
         var decoded = Decoded(dataSet: dataSet, bulkData: state.bulkData, diagnostics: state.diagnostics, transferSyntax: options.transferSyntax)
         decoded.dataSet = Values.restoringPixelDelimiter(in: dataSet, transferSyntax: decoded.transferSyntax)
             .sourceOrderBinaryValues(for: decoded.transferSyntax)

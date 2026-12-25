@@ -50,7 +50,12 @@ public enum DicomWebTransferSyntaxMediaTypes {
 
     private static let rows: [(String, [DicomTransferSyntax])] = [
         ("application/octet-stream", [.explicitVRLittleEndian]),
-        ("image/jpeg", [.jpegLosslessFirstOrder, .jpegBaseline, .jpegExtended, .jpegLossless]),
+        // The retired progressive and arithmetic syntaxes (.52 to .56, .58) are not in PS3.18 Table 8.7.3-5; their frames
+        // are JPEG codestreams, named by the transfer-syntax parameter.
+        ("image/jpeg", [.jpegLosslessFirstOrder, .jpegBaseline, .jpegExtended, .jpegLossless,
+                        .jpegSpectralSelection, .jpegFullProgression,
+                        .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic,
+                        .jpegLosslessArithmetic]),
         ("image/jls", [.jpegLSLossless, .jpegLSNearLossless]),
         ("image/jp2", [.jpeg2000Lossless, .jpeg2000]),
         ("image/jpx", [.jpeg2000Part2MulticomponentLossless, .jpeg2000Part2Multicomponent]),

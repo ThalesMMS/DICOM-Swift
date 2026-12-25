@@ -2,8 +2,8 @@
 //  DicomTCPAssociationTransport.swift
 //  DicomCore
 //
-//  `NWConnection` delivers callbacks on `queue`; the only transport-owned mutable field,
-//  `isOpenStorage`, is serialized by `stateLock`. Per-operation callback results use
+//  `NWConnection` delivers callbacks on `queue`; the transport-owned mutable fields are
+//  serialized by `stateLock`. Per-operation callback results use
 //  `DicomSynchronousResult`.
 //
 //  Thales Matheus Mendonça Santos — August 2026
@@ -17,11 +17,19 @@ import Security
 #endif
 #endif
 
+/// A transport whose wait for the peer's next PDU can go on past its deadline.
+protocol DicomIdleDeadlineSuspending: AnyObject {
+    /// While suspended, waiting for a PDU to begin never times out; resuming gives the peer a whole timeout again.
+    /// A PDU that began to arrive keeps its deadline.
+    func setIdleDeadlineSuspended(_ suspended: Bool)
+}
+
 #if canImport(Network)
-/// `NWConnection` delivers callbacks on `queue`; the only transport-owned
-/// mutable field, `isOpenStorage`, is serialized by `stateLock`. Per-operation
+/// `NWConnection` delivers callbacks on `queue`; the transport-owned mutable
+/// fields are serialized by `stateLock`. Per-operation
 /// callback results use `DicomSynchronousResult`.
-public final class DicomTCPAssociationTransport: DicomCancellableAssociationTransport, @unchecked Sendable {
+public final class DicomTCPAssociationTransport: DicomCancellableAssociationTransport, DicomIdleDeadlineSuspending,
+                                                 @unchecked Sendable {
     private static let hardMaximumIncomingPDUSize: UInt32 = 64 * 1_024 * 1_024
     /// The negotiated maximum length only bounds P-DATA-TF (PS3.8 §9.3.1);
     /// association and release PDUs get this fixed ceiling instead (issue #2791).
@@ -42,12 +50,25 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
     private let tlsSetupError: Error?
     private let stateLock = NSLock()
     private var isOpenStorage = false
+    private var idleDeadlineSuspended = false
+    private var idleDeadlineResumed: DispatchTime?
+    private var isClosedStorage = false
 
     public var isOpen: Bool {
         stateLock.lock()
         let value = isOpenStorage
         stateLock.unlock()
         return value
+    }
+
+    /// What the TLS handshake of this connection settled; nil without TLS and until the connection is open
+    /// (issue #3414).
+    public var tlsSession: DicomTLSSession? {
+        #if canImport(Security)
+        return DicomTLSSession(connection: connection)
+        #else
+        return nil
+        #endif
     }
 
     public init(host: String,
@@ -80,13 +101,16 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
         self.tlsContext = prepared.tlsContext
     }
 
+    /// - Parameter artimTimeout: how long the first read waits for the A-ASSOCIATE-RQ (PS3.8 Section 9.1.5);
+    ///   nil uses `timeout`. Once the A-ASSOCIATE-AC is written, reads wait for `timeout`.
     public init(acceptedConnection: NWConnection,
                 timeout: TimeInterval = 10,
-                maximumIncomingPDUSize: UInt32 = 16_384) {
+                maximumIncomingPDUSize: UInt32 = 16_384,
+                artimTimeout: TimeInterval? = nil) {
         self.connection = acceptedConnection
         self.host = acceptedConnection.endpoint.debugDescription
         self.timeout = timeout
-        self.responseTimeout = timeout
+        self.responseTimeout = artimTimeout ?? timeout
         self.associationTimeout = timeout
         self.dimseResponseTimeout = timeout
         self.releaseTimeout = timeout
@@ -123,18 +147,54 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
                 }
             case .cancelled:
                 self?.setIsOpen(false)
+                // `close()` while connecting ends the wait (issue #4312).
+                if result.resolve(.failure(Self.closedWhileOpening)) {
+                    semaphore.signal()
+                }
             default:
                 break
             }
         }
-        connection.start(queue: queue)
+        // A connection cancelled before its start reports nothing, so `close()` comes either before this or after it.
+        let started = stateLock.withLock {
+            guard !isClosedStorage else { return false }
+            connection.start(queue: queue)
+            return true
+        }
+        guard started else { throw Self.closedWhileOpening }
         guard semaphore.wait(timeout: .now() + timeout) == .success else {
             connection.cancel()
             setIsOpen(false)
-            throw DicomNetworkError.networkTimeout("opening TCP connection")
+            throw Self.openingTimeout
         }
         try result.get()
     }
+
+    private static let openingTimeout = DicomNetworkError.networkTimeout("opening TCP connection")
+
+    /// Whether `error` says that no usable connection to the peer opened, so another request would meet it again. A
+    /// connection that opened and then failed, or a peer that refused what it was asked, is not one.
+    public static func isOpenFailure(_ error: any Error) -> Bool {
+        if let error = error as? NWError {
+            switch error {
+            case .dns, .tls:
+                return true
+            case .posix(let code):
+                return [.ECONNREFUSED, .ETIMEDOUT, .EHOSTUNREACH, .EHOSTDOWN, .ENETUNREACH, .ENETDOWN].contains(code)
+            default:
+                return false
+            }
+        }
+        guard let error = error as? DicomNetworkError else { return false }
+        switch error {
+        case .tlsConfigurationInvalid, .tlsTrustEvaluationFailed, .tlsHandshakeAnsweredInClear, .tlsRecordInPlaceOfPDU:
+            return true
+        default:
+            return error == openingTimeout
+        }
+    }
+
+    private static let closedWhileOpening = DicomNetworkError.operationCancelled("opening TCP connection")
 
     static func isTerminalOpenWaitingError(_ error: NWError) -> Bool {
         switch error {
@@ -160,6 +220,11 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
     /// refusal, and inventing a wrapper for it would only hide it.
     private static func openFailure(from error: NWError, host: String) -> Error {
         guard case .tls(let status) = error else { return error }
+        // errSSLPeerProtocolVersion: the first bytes of the answer carried no TLS version, as a PDU sent in the
+        // clear does (issue #3381).
+        if status == errSSLPeerProtocolVersion {
+            return DicomNetworkError.tlsHandshakeAnsweredInClear(host)
+        }
         return DicomNetworkError.tlsTrustEvaluationFailed(
             "TLS handshake with \(host) failed (status \(status))."
         )
@@ -183,6 +248,8 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
         stateLock.lock()
         switch data.first {
         case DicomPDUType.associationRequest.rawValue: responseTimeout = associationTimeout
+        // An acceptor leaves the ARTIM timer behind: from here on it waits for the peer's next request.
+        case DicomPDUType.associationAccept.rawValue: responseTimeout = dimseResponseTimeout
         case DicomPDUType.pData.rawValue: responseTimeout = dimseResponseTimeout
         case DicomPDUType.releaseRequest.rawValue: responseTimeout = releaseTimeout
         default: break
@@ -211,8 +278,29 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
         return responseTimeout
     }
 
+    func setIdleDeadlineSuspended(_ suspended: Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard idleDeadlineSuspended != suspended else { return }
+        idleDeadlineSuspended = suspended
+        if !suspended { idleDeadlineResumed = .now() }
+    }
+
+    /// The instant a wait for a PDU begun at `start` gives up, or nil while the deadline is suspended.
+    private func idleDeadline(start: DispatchTime, timeout: TimeInterval) -> DispatchTime? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !idleDeadlineSuspended else { return nil }
+        return max(start, idleDeadlineResumed ?? start) + timeout
+    }
+
     public func readPDU() throws -> Data {
-        let header = try readExact(count: 6)
+        // The first bytes are read apart from the rest of the header: only the wait for them may be idle.
+        var header = try receive(minimumIncompleteLength: 1, maximumLength: 6, awaitingPDU: true)
+        guard !header.isEmpty else {
+            throw DicomNetworkError.networkUnavailable("Peer closed the TCP connection.")
+        }
+        if header.count < 6 { header.append(try readExact(count: 6 - header.count)) }
         let length = try Self.validatedPDUBodyLength(
             from: header,
             maximumIncomingPDUSize: maximumIncomingPDUSize
@@ -228,6 +316,9 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
     ) throws -> Int {
         guard header.count == 6 else {
             throw DicomNetworkError.invalidPDULength(expected: 6, actual: header.count)
+        }
+        if DicomPDUCodec.isTLSRecordHeader(header) {
+            throw DicomNetworkError.tlsRecordInPlaceOfPDU
         }
         let length = Int(header.dicomInteger(at: 2, as: UInt32.self, littleEndian: false))
         let limit = header[header.startIndex] == pDataPDUType ? maximumIncomingPDUSize : maximumControlPDUSize
@@ -245,7 +336,10 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
     }
 
     public func close() {
-        setIsOpen(false)
+        stateLock.withLock {
+            isClosedStorage = true
+            isOpenStorage = false
+        }
         connection.cancel()
     }
 
@@ -288,7 +382,7 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
         return data
     }
 
-    private func receive(minimumIncompleteLength: Int, maximumLength: Int) throws -> Data {
+    private func receive(minimumIncompleteLength: Int, maximumLength: Int, awaitingPDU: Bool = false) throws -> Data {
         let semaphore = DispatchSemaphore(value: 0)
         let result = DicomSynchronousResult<Data>()
         connection.receive(minimumIncompleteLength: minimumIncompleteLength,
@@ -308,8 +402,16 @@ public final class DicomTCPAssociationTransport: DicomCancellableAssociationTran
             }
             semaphore.signal()
         }
-        guard semaphore.wait(timeout: .now() + currentResponseTimeout) == .success else {
-            throw DicomNetworkError.networkTimeout("reading PDU")
+        let timeout = currentResponseTimeout
+        let start = DispatchTime.now()
+        // One receive is outstanding however long the wait: a second one would split the byte stream between them.
+        func deadline() -> DispatchTime? {
+            awaitingPDU ? idleDeadline(start: start, timeout: timeout) : start + timeout
+        }
+        while semaphore.wait(timeout: deadline() ?? DispatchTime.now() + timeout) == .timedOut {
+            if let expired = deadline(), expired <= DispatchTime.now() {
+                throw DicomNetworkError.networkTimeout("reading PDU")
+            }
         }
         return try result.get() ?? Data()
     }

@@ -106,6 +106,14 @@ public struct DicomSRTable: Equatable, Sendable {
             ? definitions[0] : nil)
     }
 
+    /// The definition of each of these rows or columns, as `rowDefinition` and `columnDefinition` give it, in one pass.
+    static func definitions(_ definitions: [AxisDefinition], of numbers: [Int]) -> [AxisDefinition?] {
+        let common = definitions.count == 1 && definitions[0].number == nil ? definitions[0] : nil
+        let byNumber = Dictionary(definitions.compactMap { definition in definition.number.map { ($0, definition) } },
+                                  uniquingKeysWith: { first, _ in first })
+        return numbers.map { byNumber[$0] ?? common }
+    }
+
     private static func count(_ dataSet: DicomDataSet, _ tag: Int) -> Int? {
         guard let value = dataSet.int(for: tag), value > 0 else { return nil }
         return value
@@ -129,8 +137,8 @@ public struct DicomSRTable: Equatable, Sendable {
         let row = item.int(for: 0x0040A804), column = item.int(for: 0x0040A805)
         let units = code(item, 0x004008EA)
         let values: [CellValue]
-        if let reference = item.element(for: 0x0040DB73) {
-            values = [.reference(numbers(reference.value).map { Int($0) })]
+        if item.contains(0x0040DB73) {
+            values = [.reference(contentItemIdentifier(in: item))]
         } else if let qualifier = code(item, 0x0040A301) {
             values = [.unavailable(qualifier)]
         } else {
@@ -144,6 +152,14 @@ public struct DicomSRTable: Equatable, Sendable {
             case (nil, nil): nil
             }
         }
+    }
+
+    /// The Referenced Content Item Identifier (0040,DB73) of a cell. Empty when one of its values is not an item
+    /// number: the path without it would name another item (issue #4373).
+    private static func contentItemIdentifier(in item: DicomDataSet) -> [Int] {
+        let path = item.strings(for: 0x0040DB73).map { $0.trimmingCharacters(in: .whitespaces) }
+            .map { text in Int(text) ?? Double(text).flatMap { Int(exactly: $0) } }
+        return path.contains(nil) ? [] : path.compactMap { $0 }
     }
 
     private static func cellValues(in item: DicomDataSet) -> [CellValue] {

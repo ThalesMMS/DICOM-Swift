@@ -42,12 +42,8 @@ public struct DicomPixelDataDescriptor: Equatable, Sendable {
     public let bytesPerFrame: Int
     /// Byte count for all complete frames.
     public let totalPixelBytes: Int
-    /// Absolute byte containing the first bit of each frame in the loaded file.
-    public let frameOffsets: [Int]
     /// Bit length used to advance between frames in native Pixel Data.
     public let bitsPerFrame: Int
-    /// Absolute bit offset of each frame in the loaded file.
-    public let frameBitOffsets: [Int]
 
     public init?(rows: Int,
                  columns: Int,
@@ -130,19 +126,6 @@ public struct DicomPixelDataDescriptor: Equatable, Sendable {
         let pixelDataBitEnd = pixelDataBitOffset.partialValue.addingReportingOverflow(totalPixelBits.partialValue)
         guard !pixelDataBitEnd.overflow else { return nil }
 
-        var frameOffsets: [Int] = []
-        var frameBitOffsets: [Int] = []
-        frameOffsets.reserveCapacity(numberOfFrames)
-        frameBitOffsets.reserveCapacity(numberOfFrames)
-        for frameIndex in 0..<numberOfFrames {
-            let bitOffsetDelta = bitsPerFrameValue.multipliedReportingOverflow(by: frameIndex)
-            guard !bitOffsetDelta.overflow else { return nil }
-            let frameBitOffset = pixelDataBitOffset.partialValue.addingReportingOverflow(bitOffsetDelta.partialValue)
-            guard !frameBitOffset.overflow else { return nil }
-            frameBitOffsets.append(frameBitOffset.partialValue)
-            frameOffsets.append(frameBitOffset.partialValue / 8)
-        }
-
         self.rows = rows
         self.columns = columns
         self.numberOfFrames = numberOfFrames
@@ -158,9 +141,26 @@ public struct DicomPixelDataDescriptor: Equatable, Sendable {
         self.bytesPerSample = bytesPerSample
         self.bytesPerFrame = bytesPerFrameValue
         self.totalPixelBytes = totalPixelBytes
-        self.frameOffsets = frameOffsets
         self.bitsPerFrame = bitsPerFrameValue
-        self.frameBitOffsets = frameBitOffsets
+    }
+
+    /// Absolute byte containing the first bit of each frame in the loaded file.
+    ///
+    /// Every frame has the same length, so the offsets are worked out when asked for: a layout with a wrong Number
+    /// of Frames takes no memory for it (issue #3734). `byteRange(forFrame:)` gives one frame without the array.
+    public var frameOffsets: [Int] {
+        (0..<numberOfFrames).map { frameBitOffset($0) / 8 }
+    }
+
+    /// Absolute bit offset of each frame in the loaded file, worked out when asked for as `frameOffsets`.
+    public var frameBitOffsets: [Int] {
+        (0..<numberOfFrames).map(frameBitOffset)
+    }
+
+    /// Absolute bit offset of a zero-based frame index below `numberOfFrames`; the initializer checked that the
+    /// end of the last frame does not overflow.
+    func frameBitOffset(_ index: Int) -> Int {
+        pixelDataOffset * 8 + index * bitsPerFrame
     }
 
     public var isSigned: Bool {
@@ -203,7 +203,7 @@ public struct DicomPixelDataDescriptor: Equatable, Sendable {
     /// Returns the absolute bit range for a zero-based frame index.
     public func bitRange(forFrame index: Int) -> Range<Int>? {
         guard index >= 0, index < numberOfFrames else { return nil }
-        let start = frameBitOffsets[index]
+        let start = frameBitOffset(index)
         let end = start.addingReportingOverflow(bitsPerFrame)
         guard !end.overflow else { return nil }
         return start..<end.partialValue

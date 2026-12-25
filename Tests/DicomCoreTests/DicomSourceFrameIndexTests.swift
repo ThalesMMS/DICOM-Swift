@@ -37,6 +37,23 @@ final class DicomSourceFrameIndexTests: XCTestCase {
         XCTAssertEqual(backed.metadata.bitsStored, 8)
     }
 
+    /// Issue #4419: an empty Number of Frames, or one with only spaces, is one frame, as when it is absent; anything
+    /// else that is not one positive number is refused.
+    func test_numberOfFrames_emptyIsOneFrameAndAnInvalidOneIsRefused() {
+        func frames(_ value: DicomDataValue) -> Int? {
+            DicomDataSet(elements: [.init(tag: DicomTag.numberOfFrames.rawValue, vr: .IS, value: value)]).declaredNumberOfFrames
+        }
+        XCTAssertEqual(DicomDataSet().declaredNumberOfFrames, 1)
+        for value in [DicomDataValue.empty, .strings([]), .strings([""]), .strings(["  "]), .strings(["1"]), .strings([" 1 "])] {
+            XCTAssertEqual(frames(value), 1, "\(value)")
+        }
+        XCTAssertEqual(frames(.strings(["12 "])), 12)
+        for value in [DicomDataValue.strings(["0"]), .strings(["-1"]), .strings(["abc"]), .strings(["2", "1"]), .strings(["2", ""]),
+                      .floats([2]), .bytes(Data([0x32, 0x20]))] {
+            XCTAssertNil(frames(value), "\(value)")
+        }
+    }
+
     /// Issue #3043: native Pixel Data longer than its frames (pydicom's `MR_small_padded`: 128 bytes after a 64 × 64
     /// frame) is addressed from the start, as GDCM and pydicom read it, and the excess is reported; a value too short
     /// for its frames stays refused.

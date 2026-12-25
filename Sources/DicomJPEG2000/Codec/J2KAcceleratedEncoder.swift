@@ -196,15 +196,23 @@ struct AcceleratedDWT2D: Sendable {
     ///
     /// Performance: ~30-40% faster than the allocating version for large signals
     /// due to zero heap allocations and vDSP vectorization.
+    ///
+    /// `u` is the image coordinate of the first sample. Low-pass samples sit at even coordinates, so a signal that
+    /// starts at an odd one opens with a high-pass sample (ISO/IEC 15444-1 F.4).
     @inline(__always)
     static func forward97_1D(
         _ input: UnsafePointer<Float>,
         _ output: UnsafeMutablePointer<Float>,
         count n: Int,
+        uOrigin u: Int = 0,
         workspace ws: DWTWorkspace
     ) {
         guard n >= 2 else {
             if n == 1 { output[0] = input[0] }
+            return
+        }
+        guard u & 1 == 0 else {
+            forward97OddOrigin1D(input, output, count: n, workspace: ws)
             return
         }
 
@@ -327,6 +335,31 @@ struct AcceleratedDWT2D: Sendable {
         #endif
     }
 
+    /// The lifting of `forward97_1D` for a signal whose first sample is a high-pass one: every step keeps its
+    /// coefficient and the two bands trade places in the neighbour indexing.
+    private static func forward97OddOrigin1D(
+        _ input: UnsafePointer<Float>,
+        _ output: UnsafeMutablePointer<Float>,
+        count n: Int,
+        workspace ws: DWTWorkspace
+    ) {
+        let lowCount = n / 2
+        let highCount = n - lowCount
+        let low = ws.even.baseAddress!
+        let high = ws.odd.baseAddress!
+        for i in 0..<highCount { high[i] = input[i &* 2] }
+        for i in 0..<lowCount { low[i] = input[i &* 2 &+ 1] }
+
+        liftUpdateRaw(high, low, coeff: alpha, evenCount: highCount, oddCount: lowCount)
+        liftPredictRaw(low, high, coeff: beta, oddCount: lowCount, evenCount: highCount)
+        liftUpdateRaw(high, low, coeff: gamma, evenCount: highCount, oddCount: lowCount)
+        liftPredictRaw(low, high, coeff: delta, oddCount: lowCount, evenCount: highCount)
+
+        let invK: Float = 1.0 / K
+        for i in 0..<lowCount { output[i] = low[i] * invK }
+        for i in 0..<highCount { output[lowCount &+ i] = high[i] * K }
+    }
+
     /// Raw pointer predict step (non-Accelerate fallback).
     @inline(__always)
     private static func liftPredictRaw(
@@ -392,16 +425,17 @@ struct AcceleratedDWT2D: Sendable {
     ///
     /// Uses preallocated workspace buffers and cache-friendly tile blocking for the
     /// column pass to minimize heap allocations and L1 cache misses.
+    /// `originX` and `originY` are the image coordinates of the first sample, whose parity places the bands.
     static func forward2D(
-        data: [Float], width: Int, height: Int
+        data: [Float], width: Int, height: Int, originX: Int = 0, originY: Int = 0
     ) async -> (ll: [Float], lh: [Float], hl: [Float], hh: [Float],
           llW: Int, llH: Int, lhW: Int, lhH: Int,
           hlW: Int, hlH: Int, hhW: Int, hhH: Int)
     {
-        let colLowH  = (height + 1) / 2
-        let colHighH = height / 2
-        let rowLowW  = (width + 1) / 2
-        let rowHighW = width / 2
+        let colLowH  = originY & 1 == 0 ? (height + 1) / 2 : height / 2
+        let colHighH = height - colLowH
+        let rowLowW  = originX & 1 == 0 ? (width + 1) / 2 : width / 2
+        let rowHighW = width - rowLowW
 
         // --- Column pass (vertical): strip-mined with column-major layout ---
         // Transpose strips of adjacent columns into column-major format so
@@ -458,7 +492,7 @@ struct AcceleratedDWT2D: Sendable {
                         }
 
                         for c in 0..<cols {
-                            forward97_1D(stripIn + c * height, stripOut + c * height, count: height, workspace: ws)
+                            forward97_1D(stripIn + c * height, stripOut + c * height, count: height, uOrigin: originY, workspace: ws)
                         }
 
                         for row in 0..<height {
@@ -495,7 +529,7 @@ struct AcceleratedDWT2D: Sendable {
                         }
 
                         for c in 0..<cols {
-                            forward97_1D(stripIn + c * height, stripOut + c * height, count: height, workspace: colWs)
+                            forward97_1D(stripIn + c * height, stripOut + c * height, count: height, uOrigin: originY, workspace: colWs)
                         }
 
                         for row in 0..<height {
@@ -535,7 +569,7 @@ struct AcceleratedDWT2D: Sendable {
                     }
 
                     for c in 0..<cols {
-                        forward97_1D(stripIn + c * height, colOut, count: height, workspace: colWs)
+                        forward97_1D(stripIn + c * height, colOut, count: height, uOrigin: originY, workspace: colWs)
                         memcpy(stripOut + c * height, colOut, height * MemoryLayout<Float>.size)
                     }
 
@@ -602,7 +636,7 @@ struct AcceleratedDWT2D: Sendable {
                                     rowOut.withUnsafeMutableBufferPointer { outBuf in
                                         let outPtr = outBuf.baseAddress!
                                         for srcRow in startRow..<endRow {
-                                            forward97_1D(src + srcRow * width, outPtr, count: width, workspace: localWs)
+                                            forward97_1D(src + srcRow * width, outPtr, count: width, uOrigin: originX, workspace: localWs)
                                             if srcRow < colLowH {
                                                 memcpy(llPtr + srcRow * rowLowW, outPtr, rowLowW * MemoryLayout<Float>.size)
                                                 memcpy(hlPtr + srcRow * rowHighW, outPtr + rowLowW, rowHighW * MemoryLayout<Float>.size)
@@ -625,7 +659,7 @@ struct AcceleratedDWT2D: Sendable {
                 // Process low-column rows → LL, HL using memcpy for contiguous scatter
                 for row in 0..<colLowH {
                     rowOut.withUnsafeMutableBufferPointer { outBuf in
-                        forward97_1D(src + row * width, outBuf.baseAddress!, count: width, workspace: rowWs)
+                        forward97_1D(src + row * width, outBuf.baseAddress!, count: width, uOrigin: originX, workspace: rowWs)
                     }
                     rowOut.withUnsafeBufferPointer { roBuf in
                         ll.withUnsafeMutableBufferPointer { llBuf in
@@ -641,7 +675,7 @@ struct AcceleratedDWT2D: Sendable {
                 for row in 0..<colHighH {
                     let srcRow = colLowH + row
                     rowOut.withUnsafeMutableBufferPointer { outBuf in
-                        forward97_1D(src + srcRow * width, outBuf.baseAddress!, count: width, workspace: rowWs)
+                        forward97_1D(src + srcRow * width, outBuf.baseAddress!, count: width, uOrigin: originX, workspace: rowWs)
                     }
                     rowOut.withUnsafeBufferPointer { roBuf in
                         lh.withUnsafeMutableBufferPointer { lhBuf in
@@ -660,7 +694,7 @@ struct AcceleratedDWT2D: Sendable {
             // Process low-column rows → LL, HL using memcpy for contiguous scatter
             for row in 0..<colLowH {
                 rowOut.withUnsafeMutableBufferPointer { outBuf in
-                    forward97_1D(src + row * width, outBuf.baseAddress!, count: width, workspace: rowWs)
+                    forward97_1D(src + row * width, outBuf.baseAddress!, count: width, uOrigin: originX, workspace: rowWs)
                 }
                 rowOut.withUnsafeBufferPointer { roBuf in
                     ll.withUnsafeMutableBufferPointer { llBuf in
@@ -676,7 +710,7 @@ struct AcceleratedDWT2D: Sendable {
             for row in 0..<colHighH {
                 let srcRow = colLowH + row
                 rowOut.withUnsafeMutableBufferPointer { outBuf in
-                    forward97_1D(src + srcRow * width, outBuf.baseAddress!, count: width, workspace: rowWs)
+                    forward97_1D(src + srcRow * width, outBuf.baseAddress!, count: width, uOrigin: originX, workspace: rowWs)
                 }
                 rowOut.withUnsafeBufferPointer { roBuf in
                     lh.withUnsafeMutableBufferPointer { lhBuf in
@@ -715,18 +749,22 @@ struct AcceleratedDWT2D: Sendable {
         let llH: Int
     }
 
+    /// `tileOriginX` and `tileOriginY` are the image coordinates of the first sample; the LL band of each level starts
+    /// at the ceiling of half its parent's origin (ISO/IEC 15444-1 Eq. B-15).
     static func forwardDecomposition(
-        data: [Float], width: Int, height: Int, levels: Int
+        data: [Float], width: Int, height: Int, levels: Int, tileOriginX: Int = 0, tileOriginY: Int = 0
     ) async -> DecompositionResult {
         var currentData = data
         var currentW = width
         var currentH = height
+        var originX = tileOriginX
+        var originY = tileOriginY
         var levelResults: [LevelResult] = []
 
         for _ in 0..<levels {
             guard currentW >= 2 && currentH >= 2 else { break }
 
-            let r = await forward2D(data: currentData, width: currentW, height: currentH)
+            let r = await forward2D(data: currentData, width: currentW, height: currentH, originX: originX, originY: originY)
 
             levelResults.append(LevelResult(
                 lh: r.lh, hl: r.hl, hh: r.hh,
@@ -738,6 +776,8 @@ struct AcceleratedDWT2D: Sendable {
             currentData = r.ll
             currentW = r.llW
             currentH = r.llH
+            originX = (originX + 1) >> 1
+            originY = (originY + 1) >> 1
         }
 
         return DecompositionResult(

@@ -105,6 +105,35 @@ extension DCMDecoder {
         try loadDicomData(data, sourceDescription: "<in-memory>")
     }
 
+    /// Loads Part 10 bytes like `init(data:)`. With `requiresImage` false the caller wants the data set alone
+    /// (metadata tools, conversion to another representation): an object without Pixel Data is accepted whatever
+    /// its SOP Class or Modality, such as a DICOMDIR, a Color Palette or a data set without SOP Class (issue #3436).
+    /// The default load keeps refusing those, so a viewer does not take them for images.
+    public convenience init(data: Data, requiresImage: Bool) throws {
+        self.init()
+        self.requiresImage = requiresImage
+        try loadDicomData(data, sourceDescription: "<in-memory>")
+    }
+
+    /// Loads a Part 10 file like `init(contentsOf:)`, with the `requiresImage` of `init(data:requiresImage:)`: false
+    /// is for a caller that rewrites the data set, whatever the object is (issue #3438).
+    ///
+    /// `characterSet` is for a file whose Specific Character Set is absent or wrong: its text is read in that set, but
+    /// for the sequence items that declare one of their own, and ``dataSet`` keeps the declaration as it is. A caller
+    /// that writes the file back has to replace it (IsiX issue #4122).
+    public convenience init(
+        contentsOf url: URL, requiresImage: Bool, readingTextIn characterSet: DicomSpecificCharacterSet? = nil
+    ) throws {
+        self.init()
+        self.requiresImage = requiresImage
+        assumedCharacterSet = characterSet
+        let path = url.path
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw DICOMError.fileNotFound(path: path)
+        }
+        try loadDicomFile(at: path)
+    }
+
     /// Static factory method that loads a DICOM file from the
     /// specified URL.  This provides an alternative to the throwing
     /// initializer for developers who prefer static factory methods.
@@ -274,6 +303,8 @@ extension DCMDecoder {
         dicomInfoDict.removeAll()
         cachedInfo.removeAll()
         tagMetadataCache.removeAll()
+        cachedFunctionalGroups = nil
+        cachedEncapsulatedPixelDataDescriptor = nil
         // Initialize binary reader with little endian by default
         reader = DCMBinaryReader(data: dicomData, littleEndian: true)
         // Initialize tag parser
@@ -314,6 +345,8 @@ extension DCMDecoder {
         dicomInfoDict.removeAll()
         cachedInfo.removeAll()
         tagMetadataCache.removeAll()
+        cachedFunctionalGroups = nil
+        cachedEncapsulatedPixelDataDescriptor = nil
         transferSyntaxUID = ""
         compressedImage = false
         bigEndianTransferSyntax = false

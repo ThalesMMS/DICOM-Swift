@@ -196,6 +196,25 @@ final class DicomDisplayTransformTests: XCTestCase {
         XCTAssertEqual(profile.displayValue(forStoredPixelValue: 3, selection: .voiLUT(index: 0)), 255)
     }
 
+    /// Issue #4388: a VOI LUT Sequence written as UN reaches the frame the 2D viewer shows.
+    func test_voiLUTSequenceWrittenAsUN_reachesTheFrame() async throws {
+        let table = sequence(.voiLUTSequence, [
+            DicomDataSet(elements: [us(.lutDescriptor, [4, 0, 8]), us(.lutData, [0, 64, 128, 255])])
+        ])
+        for undefinedLength in [false, true] {
+            let opaque = try DicomDataSet(elements: [table]).givingSequencesAsUN([table.tag], undefinedLength: undefinedLength)
+            let url = try makeTemporaryDICOM(pixelValues: [0, 1, 2, 3], extraElements: opaque.elements)
+            defer { try? FileManager.default.removeItem(at: url) }
+
+            let session = try await DicomSourceFrameSession.open(source: DicomByteSource(data: Data(contentsOf: url)))
+            let frame = try await session.frame(at: 0)
+            await session.close()
+            XCTAssertEqual(frame.metadata.voiLUTs.map(\.data), [[0, 64, 128, 255]], "undefined length: \(undefinedLength)")
+            let decoder = try await DCMDecoder(contentsOf: url)
+            XCTAssertEqual(decoder.displayTransformProfile.voiLUTs.map(\.data), [[0, 64, 128, 255]])
+        }
+    }
+
     func test_voiLUT_nonFiniteOrOutOfRangeModalityValue_yieldsNoResultInsteadOfTrapping() throws {
         let lut = DicomLookupTable(
             descriptor: try XCTUnwrap(DicomLUTDescriptor(storedEntryCount: 4, firstMappedValue: 1, bitsPerEntry: 8)),
@@ -210,6 +229,50 @@ final class DicomDisplayTransformTests: XCTestCase {
         // The largest representable inputs clamp to the table ends instead of overflowing the index.
         XCTAssertEqual(lut.value(for: .min), 0)
         XCTAssertEqual(lut.value(for: .max), 255)
+    }
+
+    /// Issue #3651: `inf` and `1e400` parse as infinity, and an infinite width made the display value NaN.
+    func test_nonFiniteWindow_yieldsNoResultInsteadOfTrapping() throws {
+        for (center, width) in [(40, .infinity), (40, .nan), (.infinity, 400), (-.infinity, 400), (.nan, 400),
+                                (.infinity, .infinity)] as [(Double, Double)] {
+            let settings = WindowSettings(center: center, width: width)
+            let stored = DicomDisplayTransformProfile(windows: [.init(settings: settings, explanation: nil, source: .dicom(index: 0))])
+            XCTAssertNil(stored.displayValue(forStoredPixelValue: 100), "\(center)/\(width)")
+            XCTAssertNil(DicomDisplayTransformProfile().displayValue(forStoredPixelValue: 100, selection: .customWindow(settings)))
+        }
+    }
+
+    /// Issue #3651: the window is dropped like one of zero width, so the image is rendered with the next valid
+    /// window of the object or, without one, with the percentile window.
+    func test_nonFiniteWindowInTheObject_isIgnoredAndTheImageStillRenders() throws {
+        func rendered(centers: [String], widths: [String]) throws -> (windows: [WindowSettings], pixels: Data) {
+            // The writer refuses these values, so a finite one of the same length is replaced in the file.
+            let unwritable = ["inf": "777", "nan": "888", "1e400": "99999"]
+            let url = try makeTemporaryDICOM(pixelValues: [0, 100, 1024, 2048], extraElements: [
+                ds(.windowCenter, centers.map { unwritable[$0] ?? $0 }), ds(.windowWidth, widths.map { unwritable[$0] ?? $0 })
+            ])
+            defer { try? FileManager.default.removeItem(at: url) }
+            var file = try Data(contentsOf: url)
+            for (text, placeholder) in unwritable where (centers + widths).contains(text) {
+                file.replaceSubrange(try XCTUnwrap(file.range(of: Data(placeholder.utf8))), with: Data(text.utf8))
+            }
+            try file.write(to: url)
+            let decoder = try DCMDecoder(contentsOf: url)
+            XCTAssertEqual(decoder.dataSet.strings(for: .windowWidth), widths)
+            return (decoder.displayTransformProfile.windows.map(\.settings), try DicomImagePreprocessor().render(decoder: decoder).rgbData)
+        }
+        let zeroWidth = try rendered(centers: ["40"], widths: ["0"])
+        XCTAssertTrue(zeroWidth.windows.isEmpty)
+        for (center, width) in [("40", "inf"), ("40", "1e400"), ("40", "nan"), ("inf", "400"), ("nan", "400")] {
+            let result = try rendered(centers: [center], widths: [width])
+            XCTAssertTrue(result.windows.isEmpty, "\(center)/\(width)")
+            XCTAssertEqual(result.pixels, zeroWidth.pixels, "\(center)/\(width)")
+        }
+        let valid = try rendered(centers: ["1024"], widths: ["2048"])
+        XCTAssertEqual(valid.windows, [WindowSettings(center: 1024, width: 2048)])
+        let second = try rendered(centers: ["40", "1024"], widths: ["inf", "2048"])
+        XCTAssertEqual(second.windows, valid.windows)
+        XCTAssertEqual(second.pixels, valid.pixels)
     }
 
     func testMonochromeAndPresentationShapeInvertDisplayValue() throws {
@@ -247,8 +310,104 @@ final class DicomDisplayTransformTests: XCTestCase {
         XCTAssertEqual(inverseProfile.displayValue(forStoredPixelValue: 0, selection: .window(index: 0)), 255)
     }
 
+    /// Issue #4254: MONOCHROME1 with INVERSE, the pair the standard requires in an image, cancelled out. Under a
+    /// presentation state only its shape inverts.
+    func test_photometricAndShape_invertOnceInAnImageAndByTheShapeUnderAState() throws {
+        let descriptor = try XCTUnwrap(DicomLUTDescriptor(storedEntryCount: 4, firstMappedValue: 0, bitsPerEntry: 8))
+        let ramp = DicomLookupTable(descriptor: descriptor, explanation: nil, lutType: nil, data: [0, 85, 170, 255])
+        let window = DicomDisplaySelection.customWindow(WindowSettings(center: 2, width: 4))
+        let shapes: [DicomPresentationLUTShape?] = [nil, .identity, .inverse]
+        for photometric in ["MONOCHROME1", "MONOCHROME2"] {
+            for shape in shapes {
+                for state in [false, true] {
+                    func dark(at stored: Double, table: DicomLookupTable?) -> UInt8? {
+                        DicomDisplayTransformProfile(
+                            presentationLUTShape: shape, photometricInterpretation: photometric,
+                            presentationLUT: table, presentationStateApplied: state
+                        ).displayValue(forStoredPixelValue: stored, selection: window)
+                    }
+                    let inverted = shape == .inverse || (photometric == "MONOCHROME1" && !state)
+                    let name = "\(photometric), \(String(describing: shape)), state \(state)"
+                    XCTAssertEqual(dark(at: 0, table: nil), inverted ? 255 : 0, name)
+                    XCTAssertEqual(dark(at: 3, table: nil), inverted ? 0 : 255, name)
+                    // A Presentation LUT Sequence takes the place of the shape.
+                    XCTAssertEqual(dark(at: 0, table: ramp), photometric == "MONOCHROME1" && !state ? 255 : 0, name)
+                }
+            }
+        }
+    }
+
+    /// Issue #4255: the rescale and the window of an Enhanced frame were not read, and one percentile window was
+    /// taken over every frame of the object.
+    func test_multiframe_rendersEachFrameWithItsOwnRescaleAndWindow() throws {
+        func groups(intercept: String, center: String) -> [DicomDataElement] {
+            [sequence(.pixelValueTransformationSequence, [DicomDataSet(elements: [
+                ds(.rescaleIntercept, [intercept]), ds(.rescaleSlope, ["1"])
+             ])]),
+             sequence(.frameVOILUTSequence, [DicomDataSet(elements: [ds(.windowCenter, [center]), ds(.windowWidth, ["400"])])])]
+        }
+        let first = groups(intercept: "-1024", center: "40"), second = groups(intercept: "-200", center: "90")
+        let ramp: [UInt8] = [0, 85, 170, 255]
+        // -160, -27, 106 and 239 HU under the first rescale; -110, 23, 156 and 289 HU under the second.
+        let firstValues: [UInt16] = [864, 997, 1130, 1263], secondValues: [UInt16] = [90, 223, 356, 489]
+        func grays(_ values: [UInt16], _ extra: [DicomDataElement], frame: Int,
+                   selection: DicomDisplaySelection? = nil) throws -> [UInt8] {
+            let url = try makeTemporaryDICOM(pixelValues: values, frames: 2, extraElements: extra)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let bitmap = try DicomImagePreprocessor().render(
+                decoder: DCMDecoder(contentsOf: url), options: .init(frameIndex: frame, displaySelection: selection)
+            )
+            return stride(from: 0, to: bitmap.rgbData.count, by: 3).map { bitmap.rgbData[$0] }
+        }
+
+        let perFrame = [sequence(.perFrameFunctionalGroupsSequence, [DicomDataSet(elements: first), DicomDataSet(elements: second)])]
+        XCTAssertEqual(try grays(firstValues + secondValues, perFrame, frame: 0), ramp)
+        XCTAssertEqual(try grays(firstValues + secondValues, perFrame, frame: 1), ramp)
+        let typed = DicomDisplaySelection.customWindow(WindowSettings(center: 40, width: 400))
+        XCTAssertEqual(try grays(firstValues + secondValues, perFrame, frame: 0, selection: typed), ramp, "a window in HU")
+
+        let shared = [sequence(.sharedFunctionalGroupsSequence, [DicomDataSet(elements: first)])]
+        let topLevel = [ds(.rescaleIntercept, ["-1024"]), ds(.rescaleSlope, ["1"]),
+                        ds(.windowCenter, ["40"]), ds(.windowWidth, ["400"])]
+        for extra in [shared, topLevel] {
+            for frame in 0...1 {
+                XCTAssertEqual(try grays(firstValues + firstValues, extra, frame: frame), ramp)
+            }
+        }
+
+        // Without a window, the range of the printed frame alone.
+        for frame in 0...1 {
+            XCTAssertEqual(try grays([0, 10, 20, 30, 1000, 1010, 1020, 1030], [], frame: frame), [0, 87, 175, 255])
+        }
+    }
+
+    /// Issue #4255: the values are counted, not sorted, and the window stays the one of the sorted values.
+    func test_automaticWindow_countedValuesGiveTheWindowOfTheSortedOnes() throws {
+        let descriptor = try XCTUnwrap(DicomLUTDescriptor(storedEntryCount: 4, firstMappedValue: 0, bitsPerEntry: 16))
+        let table = DicomLookupTable(descriptor: descriptor, explanation: nil, lutType: nil, data: [900, 20, 500, 20])
+        let profiles: [DicomDisplayTransformProfile] = [
+            .identity, .init(rescaleParameters: .init(intercept: -1024, slope: 1)),
+            .init(rescaleParameters: .init(intercept: 7, slope: -0.5)), .init(modalityLUTs: [table])
+        ]
+        let samples: [[Int]] = [
+            [5], [3, 3, 3], [0, 1, 2, 3], (0..<1_000).map { ($0 * 7_919) % 4_096 - 2_048 }, (0..<250).map { ($0 * $0) % 13 },
+            [-32_768, 32_767, 0], [-2_000_000_000, 5, 2_000_000_000]
+        ]
+        for profile in profiles {
+            for values in samples {
+                let sorted = values.map { profile.modalityValue(forStoredPixelValue: Double($0)) }.sorted()
+                let low = sorted[Int((Double(sorted.count - 1) * 0.01).rounded(.down))]
+                let high = sorted[Int((Double(sorted.count - 1) * 0.99).rounded(.up))]
+                XCTAssertEqual(DCMDecoder.percentileWindow(ofStoredValues: values, profile: profile),
+                               WindowSettings(center: (low + high) / 2, width: max(high - low, 1)))
+            }
+        }
+        XCTAssertNil(DCMDecoder.percentileWindow(ofStoredValues: [], profile: .identity))
+    }
+
     private func makeTemporaryDICOM(
         pixelValues: [UInt16],
+        frames: Int = 1,
         photometricInterpretation: String = "MONOCHROME2",
         extraElements: [DicomDataElement] = []
     ) throws -> URL {
@@ -261,13 +420,13 @@ final class DicomDisplayTransformTests: XCTestCase {
             us(.samplesPerPixel, 1),
             string(.photometricInterpretation, vr: .CS, photometricInterpretation),
             us(.rows, 1),
-            us(.columns, pixelValues.count),
+            us(.columns, pixelValues.count / frames),
             us(.bitsAllocated, 16),
             us(.bitsStored, 16),
             us(.highBit, 15),
             us(.pixelRepresentation, 0),
             bytes(.pixelData, vr: .OW, Data(littleEndianBytes(values: pixelValues)))
-        ] + extraElements)
+        ] + (frames > 1 ? [string(.numberOfFrames, vr: .IS, "\(frames)")] : []) + extraElements)
 
         let data = try DicomDataSetWriter.part10Data(from: dataSet)
         try data.write(to: url)

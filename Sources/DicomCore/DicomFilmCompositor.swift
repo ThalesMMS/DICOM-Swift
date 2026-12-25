@@ -11,11 +11,20 @@
 import CryptoKit
 import Foundation
 
-public enum DicomFilmCompositionError: Error, Equatable, Sendable {
+public enum DicomFilmCompositionError: Error, Equatable, LocalizedError, Sendable {
     case invalidParameter(String)
     case resourceLimit
     case imageDoesNotFit(position: Int)
     case textRasterizationFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidParameter(let name): "The film has an invalid \(name)."
+        case .resourceLimit: "The composed film is too large."
+        case .imageDoesNotFit(let position): "Image \(position) does not fit its box."
+        case .textRasterizationFailed: "The identification text could not be drawn whole."
+        }
+    }
 }
 
 public struct DicomComposedFilmInfo: Equatable, Sendable {
@@ -94,9 +103,8 @@ public struct DicomFilmDescription: Sendable {
         }
         smoothingType = film.filmBox.updates?.string(for: 0x2010_0080)
         for image in film.imageBoxes {
-            let components = image.originalImage?.string(for: .pixelSpacing)?
-                .split(separator: "\\").compactMap { Double($0) } ?? []
-            if components.count == 2 {
+            let components = image.originalImage?.floats(for: .pixelSpacing) ?? []
+            if components.count == 2, components.allSatisfy({ $0.isFinite && $0 > 0 }) {
                 imagePixelSpacing[image.position] = (components[0], components[1])
             }
         }
@@ -330,7 +338,30 @@ public struct DicomFilmCompositor: Sendable {
                 if t < 2 { return -0.5 * t * t * t + 2.5 * t * t - 4 * t + 2 }
                 return 0
             }
+            // One film pixel over several image pixels takes their mean, whatever the Magnification Type: a single
+            // sample drops whole lines (issue #4279).
+            let averages = targetWidth < Double(bitmap.width) || targetHeight < Double(bitmap.height)
+            let columns = averages ? Self.coverage(start: slot.x, count: slot.width, origin: originX,
+                                                   target: targetWidth, source: bitmap.width) : []
+            let rows = averages ? Self.coverage(start: slot.y, count: slot.height, origin: originY,
+                                                target: targetHeight, source: bitmap.height) : []
+            var sums = [Float](repeating: 0, count: averages ? bitmap.width * channels : 0)
+            var means = [Float](repeating: 0, count: averages ? slot.width * channels : 0)
+            let nativeScale = 255 / Double((1 << nativeBits) - 1)
             for y in slot.y..<(slot.y + slot.height) {
+                if averages, !rows[y - slot.y].weights.isEmpty {
+                    let row = rows[y - slot.y]
+                    if let native {
+                        native.withUnsafeBufferPointer {
+                            Self.averageRow($0, channels: channels, row: row, columns: columns, sums: &sums, means: &means)
+                        }
+                    } else {
+                        source.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                            Self.averageRow(bytes.bindMemory(to: UInt8.self), channels: channels, row: row,
+                                            columns: columns, sums: &sums, means: &means)
+                        }
+                    }
+                }
                 for x in slot.x..<(slot.x + slot.width) {
                     guard Double(x) + 0.5 >= originX, Double(x) + 0.5 < originX + targetWidth,
                           Double(y) + 0.5 >= originY, Double(y) + 0.5 < originY + targetHeight else { continue }
@@ -339,7 +370,9 @@ public struct DicomFilmCompositor: Sendable {
                     let ix = Int(floor(sx)), iy = Int(floor(sy))
                     for c in 0..<channels {
                         var value: Double
-                        if magnification == "BILINEAR" {
+                        if averages {
+                            value = Double(means[(x - slot.x) * channels + c]) * (native == nil ? 1 : nativeScale)
+                        } else if magnification == "BILINEAR" {
                             let dx = sx - Double(ix), dy = sy - Double(iy)
                             value = sample(ix, iy, c) * (1 - dx) * (1 - dy) + sample(ix + 1, iy, c) * dx * (1 - dy)
                                 + sample(ix, iy + 1, c) * (1 - dx) * dy + sample(ix + 1, iy + 1, c) * dx * dy
@@ -381,6 +414,51 @@ public struct DicomFilmCompositor: Sendable {
         }
         return .init(width: width, height: height, samplesPerPixel: channels, pixelData: Data(raster),
                      slotRectangles: slots, info: info)
+    }
+
+    /// The image pixels under each film pixel of one axis, with the share of the film pixel each one covers.
+    private static func coverage(
+        start: Int, count: Int, origin: Double, target: Double, source: Int
+    ) -> [(first: Int, weights: [Float])] {
+        let ratio = Double(source) / target
+        return (start..<(start + count)).map { position in
+            let lower = min(max((Double(position) - origin) * ratio, 0), Double(source))
+            let upper = min(max((Double(position + 1) - origin) * ratio, 0), Double(source))
+            guard upper > lower else { return (0, []) }
+            let first = Int(lower)
+            let last = min(max(Int(upper.rounded(.up)), first + 1), source)
+            return (first, (first..<last).map { pixel in
+                Float(max(0, min(upper, Double(pixel + 1)) - max(lower, Double(pixel))) / (upper - lower))
+            })
+        }
+    }
+
+    /// The means of the image samples under each film pixel of one row. `sums` takes the weighted sum of the image rows,
+    /// as wide as the image, before its columns are reduced into `means`: a large image is read about once per film.
+    private static func averageRow<Sample: FixedWidthInteger & UnsignedInteger>(
+        _ source: UnsafeBufferPointer<Sample>, channels: Int,
+        row: (first: Int, weights: [Float]), columns: [(first: Int, weights: [Float])],
+        sums: inout [Float], means: inout [Float]
+    ) {
+        sums.withUnsafeMutableBufferPointer { sums in
+            let width = sums.count
+            for index in 0..<width { sums[index] = 0 }
+            for (offset, weight) in row.weights.enumerated() {
+                let start = (row.first + offset) * width
+                for index in 0..<width { sums[index] += Float(UInt16(truncatingIfNeeded: source[start + index])) * weight }
+            }
+            for (position, column) in columns.enumerated() {
+                for channel in 0..<channels {
+                    var mean: Float = 0
+                    var index = column.first * channels + channel
+                    for weight in column.weights {
+                        mean += sums[index] * weight
+                        index += channels
+                    }
+                    means[position * channels + channel] = mean
+                }
+            }
+        }
     }
 
     /// PS3.14 equation 7-2, inverse GSDF over 0.05...4000 cd/m².

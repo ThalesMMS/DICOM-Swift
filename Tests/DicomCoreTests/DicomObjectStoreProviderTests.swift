@@ -108,6 +108,35 @@ final class DicomObjectStoreProviderTests: XCTestCase {
         XCTAssertEqual(try fixture.fileSystem.checksum(fixture.source.appendingPathComponent(item.sourceLocator)), item.sha256)
     }
 
+    /// Asking whether the folder is there used to hash every object in it.
+    func test_reachability_ofADirectoryStore_readsNoObject() async throws {
+        let fixture = try PlacementFixture()
+        defer { fixture.clean() }
+        _ = try fixture.item("a")
+        _ = try fixture.item("b")
+        let fileSystem = ReadCountingFileSystem()
+        let provider = DicomObjectStoreProvider(id: "remote",
+            store: DicomDirectoryObjectStore(root: fixture.source, fileSystem: fileSystem),
+            policy: .init(maxAttempts: 2, baseDelay: 0, maxDelay: 0))
+
+        let present = await provider.reachability()
+        XCTAssertEqual(present, .reachable)
+        XCTAssertEqual(fileSystem.readNames, [])
+        _ = try await provider.list(prefix: "")
+        XCTAssertEqual(fileSystem.readNames, ["a", "b"], "a listing does read them")
+
+        try fixture.fileSystem.remove(fixture.source)
+        let absent = await provider.reachability()
+        guard case .unreachable = absent else { return XCTFail("\(absent)") }
+        // A store without a check of its own is still asked for its listing.
+        let flaky = FlakyObjectStore(base: DicomDirectoryObjectStore(root: fixture.destination), failures: 1)
+        let retried = await DicomObjectStoreProvider(id: "remote", store: flaky,
+            policy: .init(maxAttempts: 2, baseDelay: 0, maxDelay: 0)).reachability()
+        XCTAssertEqual(retried, .reachable)
+        let calls = await flaky.calls
+        XCTAssertEqual(calls, 2)
+    }
+
     func test_putGetListHeadDeleteAndUploadIntegrity() async throws {
         let fixture = try PlacementFixture()
         defer { fixture.clean() }

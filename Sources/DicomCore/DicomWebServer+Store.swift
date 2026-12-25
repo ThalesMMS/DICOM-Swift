@@ -59,6 +59,8 @@ extension DicomWebServer {
                             }
                             if let study, study != studyUID { failure = 0xA900 }
                             // The dataset parser deliberately omits Pixel Data. Preserve native bytes for metadata bulk references.
+                            // Float and Double Float Pixel Data come from the parsed element instead; why the two
+                            // differ is in `DicomWebInMemoryStorage.dataSet(fromPart10Data:dataSetOffset:syntax:)`.
                             if let decoder = try? DCMDecoder(data: payload), let descriptor = decoder.pixelDataDescriptor {
                                 let start = descriptor.pixelDataOffset
                                 let end = start + descriptor.totalPixelBytes

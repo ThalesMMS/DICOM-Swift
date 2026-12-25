@@ -276,6 +276,43 @@ Regenerate from `DICOM-Swift/`, with these tool versions installed:
 python3 Scripts/conformance/seg_compressed_fixtures.py Tests/DicomCoreTests/Fixtures/Segmentation --dcmjs /path/to/dcmjs
 ```
 
+## JPEG 2000 Part 2 wavelet-based collections (Isis issue #3396)
+
+`Codestreams/Part2Wavelet/kakadu-dwt*.j2c` are six `.92/.93` component collections with a wavelet-based Annex J
+stage, each next to the frames an independent decoder reconstructed from it (`.raw`: the frames in order,
+little-endian 16-bit words).
+
+- **Provenance/license**: copied unchanged from the DcmSwift test corpus
+  (`Tests/DcmSwiftTests/CIResources/jpeg2000-part2-dwt*.{j2c,raw}`, https://github.com/OPALE-dev/DcmSwift commit
+  486c13095ab90678634c88994b9f700253b5cfdb, MIT, `ThirdPartyLicenses/DcmSwift/LICENSE`). DcmSwift records that
+  `kdu_compress` 8.4.1 wrote the codestreams and `kdu_expand` 8.4.1 the references; Kakadu was not run in this
+  repository to produce or check them.
+- **Privacy**: synthetic frames, no patient data.
+- **Use**: `JPEG2000Part2WaveletTests/test_storedKakaduWaveletCollections_decodeToTheStoredKakaduReconstruction`.
+
+## JPEG 2000 components with their own coding style or quantization (Isis issue #3444)
+
+`Codestreams/ComponentOverrides/*.j2k` are twelve Part 1 codestreams of synthetic 40x36 images whose components
+differ in depth, quantization or coding style, so that their main header carries COC and QCC segments (or one QCD
+for components of different depths). Each one is next to its reference (`.raw`: the components in order,
+little-endian 16-bit words). No patient data; provenance/license are the repository's.
+
+`opj_compress` gives every component of an image one precision and one coding style, so
+`Scripts/conformance/jpeg2000_component_override_corpus.py` has OpenJPEG 2.5.4 (`opj_compress`, run as a separate
+executable, never linked or committed) code each component alone and assembles the codestream without
+re-encoding: the COD and QCD of the first component, a COC or QCC with the COD or QCD body of every component
+that differs, and the packets OpenJPEG wrote, interleaved in the progression order. The reference is what the
+unmodified `opj_decompress` reconstructs from the assembled codestream; a reversible fixture is kept only when
+that is its source. `qcd-shared-97-u8-declared-u12` declares another precision in the SIZ than the one a
+component was coded with, and the two `*-derived-*` fixtures rewrite an expounded QCD or QCC as a derived one, so
+their image is not the source and the reference is OpenJPEG's reading alone. `manifest.json` records the options
+and the SHA-256 of every codestream and reference; `DicomJ2KComponentOverrideTests` checks the digests and decodes
+each codestream to its reference. Regenerate from `DICOM-Swift/` with OpenJPEG 2.5.4 on the path:
+
+```bash
+python3 Scripts/conformance/jpeg2000_component_override_corpus.py Tests/DicomCoreTests/Fixtures/Codestreams/ComponentOverrides
+```
+
 ## Codec fuzzing reproducers (Isis issue #3399)
 
 `CodecFuzz/fuzz-<target>-s<seed>-i<iteration>.bin` are mutated codestreams that once brought an own decoder down
@@ -290,3 +327,16 @@ expects a thrown error. A new reproducer is copied here with its name unchanged.
   does not hold; the ICC decoder read zero-bit symbols for hundreds of millions of bytes.
 - `fuzz-jxl-lossless-mono16-s20261207-i2998.bin`: a global Modular tree of zero-bit symbols; the frame probe walked
   four million nodes before refusing it.
+
+## Lossless arithmetic JPEG codestreams (Isis issue #3394)
+
+`JPEGLosslessArithmetic/sof11-*.jpg` are SOF11 codestreams (lossless JPEG with arithmetic coding, the frames of
+the retired transfer syntax 1.2.840.10008.1.2.4.58) of synthetic 37x29 images: 8-, 12- and 16-bit grayscale and
+8- and 12-bit RGB, each with and without a restart interval of one line. The `.pgm`/`.ppm` files are their
+sources. No patient data; provenance/license are the repository's.
+
+They were written by `Scripts/conformance/jpeg_lossless_arithmetic_corpus.py` with the ISO/IEC 10918-1
+reference codec (Thomas Richter's libjpeg, commit `702114c`, `jpeg -p -c -a`), run as a separate executable and
+never linked or committed, and each one was kept only after that codec's unmodified decoder returned its source
+sample for sample. `manifest.json` records the options and the SHA-256 of every codestream and source;
+`DicomJPEGLosslessArithmeticTests` checks the digests and decodes each codestream to its source.

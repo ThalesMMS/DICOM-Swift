@@ -143,6 +143,14 @@ public enum HTBlockEncoderConformant {
             Array(UnsafeBufferPointer(start: vlcBuf, count: vlcLen)))
     }
 
+    /// The cleanup pass codes at most 30 magnitude bit-planes above the sign: a wider sample or a finer step than that
+    /// has no HT representation.
+    private static func checkBitPlanes(missingMSBs: Int) throws {
+        guard missingMSBs < 30 else {
+            throw J2KError.encodingError("an HT code-block holds at most 30 magnitude bit-planes, not \(missingMSBs + 1)")
+        }
+    }
+
     /// Encode a codeblock's cleanup pass.
     ///
     /// - Parameters:
@@ -161,12 +169,12 @@ public enum HTBlockEncoderConformant {
         width: Int,
         height: Int,
         missingMSBs: Int
-    ) -> (magsgn: [UInt8], mel: [UInt8], vlc: [UInt8]) {
+    ) throws -> (magsgn: [UInt8], mel: [UInt8], vlc: [UInt8]) {
         var magsgnEnc = HTMagSgnEncoderConformant()
         var melEnc = HTMELEncoderConformant()
         var vlcEnc = HTReverseBitEmitterConformant()
-        return coefficients.withUnsafeBufferPointer { buf in
-            encode(
+        return try coefficients.withUnsafeBufferPointer { buf in
+            try encode(
                 coefficients: buf, width: width, height: height,
                 missingMSBs: missingMSBs,
                 magsgnEnc: &magsgnEnc, melEnc: &melEnc, vlcEnc: &vlcEnc)
@@ -199,8 +207,8 @@ public enum HTBlockEncoderConformant {
         magsgnEnc: inout HTMagSgnEncoderConformant,
         melEnc: inout HTMELEncoderConformant,
         vlcEnc: inout HTReverseBitEmitterConformant
-    ) -> (magsgn: [UInt8], mel: [UInt8], vlc: [UInt8]) {
-        return encode(
+    ) throws -> (magsgn: [UInt8], mel: [UInt8], vlc: [UInt8]) {
+        return try encode(
             coefficients: coefficients,
             width: width, height: height,
             missingMSBs: missingMSBs,
@@ -242,8 +250,8 @@ public enum HTBlockEncoderConformant {
         melEnc: inout HTMELEncoderConformant,
         vlcEnc: inout HTReverseBitEmitterConformant,
         useSIMDClassification: Bool
-    ) -> (magsgn: [UInt8], mel: [UInt8], vlc: [UInt8]) {
-        return encode(
+    ) throws -> (magsgn: [UInt8], mel: [UInt8], vlc: [UInt8]) {
+        return try encode(
             coefficients: coefficients,
             width: width, height: height, missingMSBs: missingMSBs,
             magsgnEnc: &magsgnEnc, melEnc: &melEnc, vlcEnc: &vlcEnc,
@@ -885,10 +893,10 @@ public enum HTBlockEncoderConformant {
         vlcEnc: inout HTReverseBitEmitterConformant,
         useSIMDClassification: Bool,
         preClassifiedTuples: UnsafeBufferPointer<UInt64>?
-    ) -> (magsgn: [UInt8], mel: [UInt8], vlc: [UInt8]) {
+    ) throws -> (magsgn: [UInt8], mel: [UInt8], vlc: [UInt8]) {
         precondition(coefficients.count == width * height,
                      "coefficient count mismatch")
-        precondition(missingMSBs < 30, "missingMSBs must leave room for data")
+        try checkBitPlanes(missingMSBs: missingMSBs)
         if let tuples = preClassifiedTuples {
             precondition(tuples.count == width * height,
                          "preClassifiedTuples count mismatch")
@@ -964,10 +972,10 @@ public enum HTBlockEncoderConformant {
         vlcEnc: inout HTReverseBitEmitterRawConformant,
         useSIMDClassification: Bool = false,
         preClassifiedTuples: UnsafeBufferPointer<UInt64>? = nil
-    ) -> (magsgnCount: Int, melCount: Int, vlcCount: Int) {
+    ) throws -> (magsgnCount: Int, melCount: Int, vlcCount: Int) {
         precondition(coefficients.count == width * height,
                      "coefficient count mismatch")
-        precondition(missingMSBs < 30, "missingMSBs must leave room for data")
+        try checkBitPlanes(missingMSBs: missingMSBs)
         if let tuples = preClassifiedTuples {
             precondition(tuples.count == width * height,
                          "preClassifiedTuples count mismatch")

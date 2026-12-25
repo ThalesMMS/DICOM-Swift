@@ -133,10 +133,14 @@ public actor DicomRepresentationGenerator {
                         try await self.acquireGenerationSlot()
                         holdsSlot = true
                         let transcoder = DicomTranscoder()
-                        let preflight = try transcoder.preflight(bytes, to: syntax, intent: parameters.intent,
-                                                                environment: env, verifyDecodedPixels: false)
-                        guard preflight.canExecute else { throw DicomRepresentationRefusal.codecUnavailable }
-                        let plan = try transcoder.plan(bytes, to: syntax, intent: parameters.intent, environment: env)
+                        let preflight = try transcoder.preflight(decoder: Self.decoder(bytes), to: syntax,
+                                                                intent: parameters.intent, environment: env,
+                                                                verifyDecodedPixels: false)
+                        guard preflight.canExecute else {
+                            throw preflight.isStoppedByOverlay ? DicomRepresentationRefusal.unreadableOverlay : .codecUnavailable
+                        }
+                        let plan = try transcoder.plan(decoder: Self.decoder(bytes), inputBytes: bytes.count, to: syntax,
+                                                       intent: parameters.intent, environment: env)
                         let codec = try Self.codec(bytes, syntax: syntax, parameters: parameters, environment: env,
                                                    toolkitVersion: version)
                         if let cached = current.representations.first(where: {
@@ -154,8 +158,8 @@ public actor DicomRepresentationGenerator {
                             }
                             let output = try await executor(plan, bytes, env)
                             try Task.checkCancellation()
-                            let source = try DCMDecoder(data: bytes)
-                            let decoded = try DCMDecoder(data: output)
+                            let source = try Self.decoder(bytes)
+                            let decoded = try Self.decoder(output)
                             let request = try DicomStoreRequest(part10Data: output)
                             guard request.transferSyntax == syntax,
                                   request.sopClassUID == source.dataSet.string(for: .sopClassUID) else {
@@ -175,16 +179,21 @@ public actor DicomRepresentationGenerator {
                                     throw DicomRepresentationRefusal.invalidOutput
                                 }
                             }
-                            let verification = try transcoder.preflight(bytes, to: syntax, intent: parameters.intent,
-                                                                       environment: env, verifyDecodedPixels: true)
+                            let verification = try transcoder.preflight(decoder: Self.decoder(bytes), to: syntax,
+                                                                       intent: parameters.intent, environment: env,
+                                                                       verifyDecodedPixels: true)
                             if verification.canExecute && plan.cost.frameCount > 0 {
                                 let engine = DicomCodecWorkflowEngine()
-                                let a = try await engine.decode(bytes, environment: env)
-                                let b = try await engine.decode(output, environment: env)
-                                let equal = parameters.intent.isLossy
-                                    ? a.report.frames.map { [$0.width, $0.height, $0.componentCount] }
+                                let equal: Bool
+                                if parameters.intent.isLossy {
+                                    let a = try await engine.decode(bytes, environment: env)
+                                    let b = try await engine.decode(output, environment: env)
+                                    equal = a.report.frames.map { [$0.width, $0.height, $0.componentCount] }
                                         == b.report.frames.map { [$0.width, $0.height, $0.componentCount] }
-                                    : a.data == b.data
+                                } else {
+                                    // Not the whole words: a conversion writes the stored bits only (issue #4491).
+                                    equal = try await engine.decodesToTheSameSamples(bytes, output, environment: env)
+                                }
                                 guard equal else { throw DicomRepresentationRefusal.invalidOutput }
                             }
                             let descriptor = DicomArchiveRepresentation(
@@ -267,6 +276,11 @@ public actor DicomRepresentationGenerator {
     private func finish(_ key: Key, id: UUID, result: Result<Output, any Error>) {
         guard flights[key]?.id == id, let flight = flights.removeValue(forKey: key) else { return }
         for waiter in flight.waiters.values { waiter.resume(with: result) }
+    }
+
+    /// An object without Pixel Data, such as Raw Data, converts between native syntaxes as a data set.
+    private static func decoder(_ bytes: Data) throws -> DCMDecoder {
+        try DCMDecoder(data: bytes, requiresImage: false)
     }
 
     private static func codec(_ bytes: Data, syntax: DicomTransferSyntax,

@@ -16,7 +16,9 @@ import Foundation
 internal enum DicomDeflatedFrameDecoder {
     /// Inflates the fragment (or, for Encapsulated Uncompressed, takes it as it is) to the frame length declared by the Image Pixel attributes and, for planar
     /// colour frames (Planar Configuration 1), re-interleaves the planes so the result matches the
-    /// interleaved layout the compressed pixel readers expect. Packed YBR_FULL_422 is converted to RGB8.
+    /// interleaved layout the compressed pixel readers expect. Packed YBR_FULL_422 (Y1 Y2 Cb Cr) becomes one Y Cb Cr
+    /// triplet per pixel, both pixels of a pair taking its chroma, as the native frames do: the samples stay those of the
+    /// file, and their conversion to RGB is a display operation (issue #4536).
     /// Byte order is little endian as the syntax mandates.
     static func interleavedNativeBytes(
         fragment: Data,
@@ -37,14 +39,20 @@ internal enum DicomDeflatedFrameDecoder {
         let native = try DicomNativeFrameFragmentCodec.decodeFrame(fragment, expectedByteCount: expected, syntax: transferSyntax)
         if DicomPhotometricInterpretation(photometricInterpretation) == .ybrFull422 {
             guard bitsAllocated == 8, planarConfiguration == 0 else { throw DicomDeflatedFrameError.invalidFrameShape }
-            var rgb = Data(capacity: width * height * 3)
-            for offset in stride(from: 0, to: native.count, by: 4) {
-                for y in [native[offset], native[offset + 1]] {
-                    let pixel = DCMDecoder.ybrToRgb(y: y, cb: native[offset + 2], cr: native[offset + 3])
-                    rgb.append(contentsOf: [pixel.0, pixel.1, pixel.2])
+            let pairs = native.count / 4
+            var triplets = Data(count: pairs * 6)
+            native.withUnsafeBytes { (source: UnsafeRawBufferPointer) in
+                triplets.withUnsafeMutableBytes { (target: UnsafeMutableRawBufferPointer) in
+                    for pair in 0..<pairs {
+                        for pixel in 0..<2 {
+                            target[pair * 6 + pixel * 3] = source[pair * 4 + pixel]
+                            target[pair * 6 + pixel * 3 + 1] = source[pair * 4 + 2]
+                            target[pair * 6 + pixel * 3 + 2] = source[pair * 4 + 3]
+                        }
+                    }
                 }
             }
-            return rgb
+            return triplets
         }
         guard samplesPerPixel > 1, planarConfiguration == 1, bitsAllocated.isMultiple(of: 8) else { return native }
         let bytesPerSample = bitsAllocated / 8

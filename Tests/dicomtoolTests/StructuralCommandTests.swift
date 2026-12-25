@@ -40,6 +40,21 @@ final class StructuralCommandTests: XCTestCase {
         return url
     }
 
+    /// Issue #3438: `edit` takes a Part 10 object that is not an image, here a Color Palette.
+    func test_edit_objectWithoutPixelData_isEdited() throws {
+        let source = directory.appendingPathComponent("palette.dcm"), output = directory.appendingPathComponent("palette-edited.dcm")
+        try DicomDataSetWriter.part10Data(from: DicomDataSet(elements: [
+            DicomDataElement(tag: DicomTag.sopClassUID.rawValue, vr: .UI, value: .strings(["1.2.840.10008.5.1.4.39.1"])),
+            DicomDataElement(tag: DicomTag.sopInstanceUID.rawValue, vr: .UI, value: .strings(["2.25.34387"])),
+            DicomDataElement(tag: 0x00700080, vr: .CS, value: .strings(["HOT_IRON"]))
+        ])).write(to: source)
+        var edit = try EditCommand.parse([source.path, "--output", output.path, "--set", "00700081:LO=Hot Iron"])
+        try edit.run()
+        let reopened = try DCMDecoder(data: Data(contentsOf: output), requiresImage: false).dataSet
+        XCTAssertEqual(reopened.string(for: 0x00700081), "Hot Iron")
+        XCTAssertEqual(reopened.string(for: 0x00700080), "HOT_IRON")
+    }
+
     func test_edit_thenDiff_reportsExactlyTheEdits() throws {
         let source = try secondaryCapture(1)
         let original = try Data(contentsOf: source)
@@ -70,6 +85,29 @@ final class StructuralCommandTests: XCTestCase {
         try again.run()
         var jsonDiff = try DiffCommand.parse([source.path, sameOutput.path, "--format", "json"])
         XCTAssertThrowsError(try jsonDiff.run())
+    }
+
+    /// Issue #3414: `diff --bytes` compares the files' bytes block by block, aligned by element.
+    func test_diffBytes_reportsTheBlocksThatDifferAndTakesNoElementFilter() throws {
+        let source = try secondaryCapture(1)
+        let output = directory.appendingPathComponent("renamed.dcm")
+        var edit = try EditCommand.parse([source.path, "--output", output.path, "--set", "00100010=Cla^Cade"])
+        try edit.run()
+
+        var same = try DiffCommand.parse([source.path, source.path, "--bytes"])
+        XCTAssertNoThrow(try same.run())
+        var different = try DiffCommand.parse([source.path, output.path, "--bytes"])
+        XCTAssertThrowsError(try different.run()) { XCTAssertEqual($0 as? ExitCode, ExitCode(1)) }
+        var json = try DiffCommand.parse([source.path, output.path, "--bytes", "--format", "json"])
+        XCTAssertThrowsError(try json.run()) { XCTAssertEqual($0 as? ExitCode, ExitCode(1)) }
+        XCTAssertThrowsError(try DiffCommand.parse([source.path, output.path, "--bytes", "--ignore-uids"]))
+
+        let comparison = DicomBinaryComparison(left: try Data(contentsOf: source), right: try Data(contentsOf: output))
+        let name = try XCTUnwrap(comparison.blocks.first { $0.path.description == "(0010,0010)" })
+        XCTAssertEqual(name.kind, .changed)
+        XCTAssertFalse(name.headerChanged, "Cli^Case and Cla^Cade have the same length")
+        let line = try XCTUnwrap(DiffCommand.lines([name]).first)
+        XCTAssertEqual(line, "changed (0010,0010) element: \(name.left!.range.lowerBound)+16 PN | \(name.right!.range.lowerBound)+16 PN, 2 byte(s) differ (value)")
     }
 
     func test_edit_nonUIIdentityOverride_isRejectedBeforeWriting() throws {
@@ -144,6 +182,30 @@ final class StructuralCommandTests: XCTestCase {
         XCTAssertTrue(DicomTool.configuration.subcommands.contains { $0 == DcmdirCommand.self })
         XCTAssertTrue(DicomTool.configuration.subcommands.contains { $0 == DiffCommand.self })
         XCTAssertTrue(DicomTool.configuration.subcommands.contains { $0 == EditCommand.self })
+    }
+
+    func test_dcmdirListTree_printsRecordsOfAnyTypeAtTheirDepth() throws {
+        func key(_ tag: Int, _ vr: DicomVR, _ values: [String]) -> DicomDataElement { .init(tag: tag, vr: vr, value: .strings(values)) }
+        let tree = DicomDirectoryRecordTree(fileSetID: "TREE", roots: [
+            .init(recordType: "PATIENT", keys: [key(0x00100020, .LO, ["SYN-3435"])], children: [
+                .init(recordType: "STUDY", keys: [key(0x0020000D, .UI, ["2.25.34350010"])], children: [
+                    .init(recordType: "SERIES", keys: [key(0x0020000E, .UI, ["2.25.34350011"])], children: [
+                        .init(recordType: "IMAGE", keys: [key(0x00041500, .CS, ["IMAGES", "I0000001"]),
+                                                          key(0x00041511, .UI, ["2.25.34350012"])])
+                    ])
+                ])
+            ]),
+            .init(recordType: "HANGING PROTOCOL", keys: [key(0x00041500, .CS, ["HP0001"])])
+        ])
+        let url = directory.appendingPathComponent("DICOMDIR")
+        try DicomDirectoryWriter.write(tree, to: url)
+
+        let lines = DcmdirCommand.List.lines(of: try DicomDirectoryReader.readRecordTree(from: url))
+
+        XCTAssertEqual(lines, ["File-set ID: TREE", "PATIENT", "  STUDY", "    SERIES",
+                               "      IMAGE IMAGES/I0000001 2.25.34350012", "HANGING PROTOCOL HP0001"])
+        var list = try DcmdirCommand.List.parse([url.path, "--tree"])
+        XCTAssertNoThrow(try list.run())
     }
 
     func test_split_and_merge_commandsPublishAtomicallyAndRefuseInPlaceOutputs() throws {

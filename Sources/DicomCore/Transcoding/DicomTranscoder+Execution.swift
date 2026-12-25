@@ -56,7 +56,7 @@ public extension DicomTranscoder {
         let registryPlan = Self.executionPlan(from: source, to: destination, intent: intent, jpeg2000Options: jpeg2000Options)
         var diagnostics = registryPlan.diagnostics.map(\.message)
         let hasPixelData = decoder.dataSet.contains(.pixelData)
-        let frameCount = hasPixelData ? max(1, decoder.nImages) : 0
+        let frameCount = hasPixelData ? decoder.storableFrameCount : 0
         let format = hasPixelData ? Self.frameFormat(decoder: decoder, syntax: source) : nil
         let decodedFrameBytes = format.map { $0.rows * $0.columns * $0.samplesPerPixel * max(1, $0.bitsAllocated / 8) } ?? 0
         let sourceFrameBytes = Self.sourceFrameByteCounts(decoder: decoder, frameCount: frameCount, decodedFrameBytes: decodedFrameBytes)
@@ -154,10 +154,11 @@ public extension DicomTranscoder {
         progress: (@Sendable (DicomTranscodeProgress) -> Void)? = nil
     ) async throws -> DicomTranscodeExecutionResult {
         let started = Date()
-        let decoder = try DCMDecoder(data: data)
+        // A plan without frames is of an object without Pixel Data, which is carried as a data set.
+        let decoder = try DCMDecoder(data: data, requiresImage: plan.cost.frameCount > 0)
         let source = DicomTransferSyntax(uid: decoder.info(for: .transferSyntaxUID)) ?? .explicitVRLittleEndian
         let hasPixelData = decoder.dataSet.contains(.pixelData)
-        let frameCount = hasPixelData ? max(1, decoder.nImages) : 0
+        let frameCount = hasPixelData ? decoder.storableFrameCount : 0
         let format = hasPixelData ? Self.frameFormat(decoder: decoder, syntax: source) : nil
         guard source == plan.source, frameCount == plan.cost.frameCount, format == plan.frameFormat else {
             throw ExecutionError.sourcePlanMismatch
@@ -211,9 +212,12 @@ public extension DicomTranscoder {
         guard decoder.nImages <= 1 ? frames.codestreams.count == 1 : frames.codestreams.count == decoder.nImages else {
             throw ExecutionError.assemblyMismatch("\(frames.codestreams.count) codestreams for \(max(1, decoder.nImages)) frames")
         }
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
         Self.replaceEncapsulatedPixelData(in: &dataSet, with: try Self.encapsulate(fragments: frames.codestreams))
-        Self.applyDestinationPixelMetadata(to: &dataSet, destination: destination, descriptor: frames.descriptor, intent: .reversible)
+        try Self.applyDestinationPixelMetadata(to: &dataSet, destination: destination, descriptor: frames.descriptor, intent: .reversible, decoder: decoder)
+        if !(DicomNativeFrameFragmentCodec.handles(destination) && Self.deflatesNativeFrames(decoder: decoder)) {
+            Self.applyStoredSampleAlignment(to: &dataSet, decoder: decoder)
+        }
         let bytes = try write(dataSet, decoder: decoder, transferSyntax: destination)
         if let destinationURL { try Self.publish(bytes, to: destinationURL); return nil }
         return bytes
@@ -227,7 +231,9 @@ public extension DicomTranscoder {
         frames: inout [DicomTranscodeExecutionResult.FrameOutcome], peak: inout Int, encoded: inout DicomEncodedFrameSet?
     ) async throws {
         let frameCount = plan.cost.frameCount
-        var dataSet = try Self.headerDataSet(decoder: decoder, plan: plan)
+        let sourceDataSet = try Self.dataSet(of: decoder, for: plan.destination)
+        var dataSet = Self.headerDataSet(sourceDataSet)
+        let trailingBytes = try Self.trailingElementBytes(sourceDataSet, destination: plan.destination)
         let descriptor = Self.compressedFrameDescriptor(decoder: decoder, syntax: plan.destination)
         var outputSOPInstanceUID: String?
         var lossHistory: (uncompressed: Int, encoded: Int)?
@@ -261,8 +267,8 @@ public extension DicomTranscoder {
                 break
             }
             guard let region = DicomPart10PixelDataPreserver.rawEncapsulatedPixelDataRegion(from: decoder) else {
-                if decoder.dataSet.contains(.pixelData) { throw TranscodeError.unsupportedPixelShape(reason: "encapsulated Pixel Data region could not be located") }
-                try sink.write(try write(decoder.dataSet, decoder: decoder, transferSyntax: plan.destination))
+                if sourceDataSet.contains(.pixelData) { throw TranscodeError.unsupportedPixelShape(reason: "encapsulated Pixel Data region could not be located") }
+                try sink.write(try write(sourceDataSet, decoder: decoder, transferSyntax: plan.destination))
                 return
             }
             try sink.write(try Self.headerBytes(dataSet, decoder: decoder, destination: plan.destination, pixelVR: .OB, nativeLength: nil))
@@ -297,10 +303,8 @@ public extension DicomTranscoder {
             let samplesPerPixel = decoder.samplesPerPixel
             let frameBytes = plan.cost.decodedFrameBytes
             let total = frameBytes * frameCount
-            if samplesPerPixel == 3 {
-                dataSet.set(DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings(["RGB"])))
-                dataSet.set(DicomDataElement(tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .unsignedIntegers([0])))
-            }
+            if samplesPerPixel == 3 { try Self.applyStoredColourMetadata(to: &dataSet, decoder: decoder) }
+            Self.applyStoredSampleAlignment(to: &dataSet, decoder: decoder)
             try sink.write(try Self.headerBytes(dataSet, decoder: decoder, destination: plan.destination,
                                                 pixelVR: decoder.bitDepth > 8 ? .OW : .OB, nativeLength: total + (total.isMultiple(of: 2) ? 0 : 1)))
             for index in 0..<frameCount {
@@ -321,7 +325,8 @@ public extension DicomTranscoder {
             // A native source deflates its own frame bytes, so its Image Pixel attributes stay untouched.
             let rawNativeFrames = DicomNativeFrameFragmentCodec.handles(plan.destination) && Self.deflatesNativeFrames(decoder: decoder)
             if !rawNativeFrames {
-                Self.applyDestinationPixelMetadata(to: &dataSet, destination: plan.destination, descriptor: descriptor, intent: plan.intent)
+                try Self.applyDestinationPixelMetadata(to: &dataSet, destination: plan.destination, descriptor: descriptor, intent: plan.intent, decoder: decoder)
+                Self.applyStoredSampleAlignment(to: &dataSet, decoder: decoder)
             }
             if plan.assignsNewSOPInstanceUID {
                 let uid = DicomDataSetWriter.makeUID()
@@ -356,7 +361,8 @@ public extension DicomTranscoder {
                 try Task.checkCancellation()
                 let stored = rawNativeFrames
                     ? try Self.nativeFrameBytes(decoder: decoder, frameIndex: index)
-                    : try await storedFrameBytes(frameReader: frameReader, decoder: decoder, frameIndex: index, source: plan.source, environment: environment)
+                    : try await storedFrameBytes(frameReader: frameReader, decoder: decoder, frameIndex: index, source: plan.source,
+                                                 destination: plan.destination, environment: environment)
                 uncompressed += stored.count
                 var codestream: Data
                 do { codestream = try await encoder(stored, descriptor, index) } catch is CancellationError { throw CancellationError() } catch let error as TranscodeError { throw error } catch {
@@ -396,6 +402,7 @@ public extension DicomTranscoder {
         case .recompress:
             throw ExecutionError.writeFailed("recompression is not streamed")
         }
+        if plan.kind != .rewriteDataset { try sink.write(trailingBytes) }
         if let lossHistory, let ratioOffset = try sink.locateInHeader(tag: DicomTag.lossyImageCompressionRatio.rawValue) {
             // Skip the prior values and their separators to patch only this step's fixed-width placeholder.
             let ratio = lossHistory.encoded > 0 ? Double(lossHistory.uncompressed) / Double(lossHistory.encoded) : 0
@@ -406,12 +413,23 @@ public extension DicomTranscoder {
     // MARK: - Header and pixel element
 
     /// The dataset that precedes the pixel payload: everything but Pixel Data and the offset tables.
-    private static func headerDataSet(decoder: DCMDecoder, plan: DicomTranscodeExecutionPlan) throws -> DicomDataSet {
-        var dataSet = decoder.dataSet
-        dataSet.remove(.pixelData)
+    private static func headerDataSet(_ source: DicomDataSet) -> DicomDataSet {
+        var dataSet = DicomDataSet(elements: source.elements.filter { $0.tag < DicomTag.pixelData.rawValue })
         dataSet.remove(.extendedOffsetTable)
         dataSet.remove(.extendedOffsetTableLengths)
         return dataSet
+    }
+
+    /// The elements the source has after Pixel Data, encoded to follow the streamed payload (issue #4338). They are
+    /// written after the declaration of the character set their text needs, which the header already carries.
+    private static func trailingElementBytes(_ source: DicomDataSet, destination: DicomTransferSyntax) throws -> Data {
+        let elements = source.elements.filter { $0.tag > DicomTag.pixelData.rawValue }
+        guard !elements.isEmpty else { return Data() }
+        let syntax: DicomTransferSyntax = destination.isExplicitVR ? .explicitVRLittleEndian : .implicitVRLittleEndian
+        let characterSet = source[.specificCharacterSet].map { [$0] } ?? []
+        let declaration = try DicomDataSetWriter.dataSetData(from: DicomDataSet(elements: characterSet), transferSyntax: syntax)
+        let encoded = try DicomDataSetWriter.dataSetData(from: DicomDataSet(elements: characterSet + elements), transferSyntax: syntax)
+        return Data(encoded.dropFirst(declaration.count))
     }
 
     /// Part 10 bytes for the header with the Pixel Data element header appended: undefined length for
@@ -439,8 +457,11 @@ public extension DicomTranscoder {
             guard bytes.count >= headerLength, bytes.suffix(headerLength).prefix(4) == Data([0xE0, 0x7F, 0x10, 0x00]) else {
                 throw ExecutionError.writeFailed("the writer did not place Pixel Data last")
             }
+            guard let length = nativeLength.flatMap(UInt32.init(exactly:)) else {
+                throw ExecutionError.writeFailed("the native frames are longer than one Pixel Data value can be")
+            }
             bytes.removeLast(4)
-            withUnsafeBytes(of: UInt32(nativeLength!).littleEndian) { bytes.append(contentsOf: $0) }
+            withUnsafeBytes(of: length.littleEndian) { bytes.append(contentsOf: $0) }
         }
         return bytes
     }
@@ -512,9 +533,11 @@ public extension DicomTranscoder {
         }
     }
 
-    /// Photometric/planar attributes the destination codec implies for colour frames.
+    /// Photometric/planar attributes the destination codec implies for colour frames. A codec without a colour
+    /// transform declares the samples of the source as they were decoded.
     static func applyDestinationPixelMetadata(to dataSet: inout DicomDataSet, destination: DicomTransferSyntax,
-                                              descriptor: DicomCompressedFrameDescriptor, intent: DicomEncodingIntent) {
+                                              descriptor: DicomCompressedFrameDescriptor, intent: DicomEncodingIntent,
+                                              decoder: DCMDecoder) throws {
         guard descriptor.samplesPerPixel == 3 else { return }
         let photometric: String
         switch DicomCodecFamily.family(for: destination) {
@@ -522,7 +545,7 @@ public extension DicomTranscoder {
         // DCT JPEG carries YCbCr with chroma halved horizontally (PS3.5 Table 8.2.1-1, issue #3019); lossless JPEG
         // carries RGB without a transform.
         case .jpeg: photometric = DicomJPEGSwiftBackend.losslessTransferSyntaxes.contains(destination.rawValue) ? "RGB" : "YBR_FULL_422"
-        default: photometric = "RGB"
+        default: photometric = try storedColourPhotometric(decoder: decoder, destination: destination)
         }
         dataSet.set(DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings([photometric])))
         dataSet.set(DicomDataElement(tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .unsignedIntegers([0])))
@@ -618,8 +641,6 @@ public extension DicomTranscoder {
         if DicomJ2KPart2Profile.isPart2(destination.rawValue) { return false }
         // A native passthrough has no encapsulated region to copy; the carrying writer handles it in memory.
         if kind == .passThrough, !decoder.compressedImage { return false }
-        // Elements sorted after Pixel Data would have to follow the streamed payload.
-        if let last = decoder.dataSet.elements.last, last.tag > DicomTag.pixelData.rawValue { return false }
         return true
     }
 
@@ -633,7 +654,9 @@ public extension DicomTranscoder {
         case .jpegLSNearLossless: return "ISO_14495_1"
         case .jpegXL: return "ISO_18181_1"
         case .htj2k: return "ISO_15444_15"
-        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder: return "ISO_10918_1"
+        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder,
+             .jpegSpectralSelection, .jpegFullProgression,
+             .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic: return "ISO_10918_1"
         default: return "ISO_15444_1"
         }
     }

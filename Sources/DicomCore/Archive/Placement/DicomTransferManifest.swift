@@ -98,9 +98,10 @@ public struct DicomTransferManifest: Codable, Equatable, Sendable {
         try values.encode(items, forKey: .items)
         try values.encode(totals, forKey: .totals)
     }
-    public func encode() throws -> Data {
+    public func encode() throws -> Data { try encode([.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]) }
+    func encode(_ formatting: JSONEncoder.OutputFormatting) throws -> Data {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+        encoder.outputFormatting = formatting
         return try encoder.encode(self)
     }
 }
@@ -126,7 +127,7 @@ public final class DicomTransferJournal: @unchecked Sendable {
             let destination = try url(manifest.transferID)
             try fileSystem.createDirectory(directory)
             let temp = directory.appendingPathComponent(UUID().uuidString + ".partial")
-            try fileSystem.write(manifest.encode(), to: temp, append: false)
+            try fileSystem.write(manifest.encode([.sortedKeys, .withoutEscapingSlashes]), to: temp, append: false)
             defer { try? fileSystem.remove(temp) }
             try fileSystem.fsyncFile(temp)
             if try fileSystem.exists(destination) {

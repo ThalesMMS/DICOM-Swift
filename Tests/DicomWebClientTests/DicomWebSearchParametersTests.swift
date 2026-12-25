@@ -71,4 +71,42 @@ final class DicomWebSearchParametersTests: XCTestCase {
                        + "&ReferringPhysicianName=A%2CB,C&includefield=PatientAge,00081030")
         XCTAssertEqual(try parameters.queryItems().first?.value, "CT,MR")
     }
+
+    /// Issue #3410: the two matching switches of PS3.18 8.3.4.1 travel as query parameters when set, and only then.
+    func test_emptyAndMultipleValueMatching_travelAsQueryParametersOnlyWhenSet() throws {
+        let base = URL(string: "https://archive.example/dicom-web")!
+        let unset = DicomWebSearchParameters(matches: [.init("PatientID", vr: .LO, values: ["A"])], includeFields: [])
+        XCTAssertEqual(try unset.url(relativeTo: base).query(percentEncoded: true), "PatientID=A")
+
+        var parameters = unset
+        parameters.emptyValueMatching = true
+        parameters.multipleValueMatching = false
+        XCTAssertEqual(try parameters.url(relativeTo: base).query(percentEncoded: true),
+                       "PatientID=A&emptyvaluematching=true&multiplevaluematching=false")
+        XCTAssertEqual(try parameters.queryItems().map(\.name), ["PatientID", "emptyvaluematching", "multiplevaluematching"])
+        XCTAssertEqual(DicomWebSearchParameters(emptyValueMatching: false, multipleValueMatching: true).multipleValueMatching, true)
+    }
+
+    func test_matchNamedAsMatchingSwitch_isRejected() {
+        for name in ["emptyvaluematching", "multiplevaluematching"] {
+            XCTAssertThrowsError(try DicomWebSearchParameters(matches: [.init(name, vr: .LO, values: ["true"])]).queryItems(), name)
+        }
+    }
+
+    /// Issue #3410: the count of further results is read from the 299 warning that announces them.
+    func test_remainingCount_readsTheNumberBeforeAdditionalResults() {
+        func page(_ warning: String?) -> DicomWebSearchPage {
+            DicomWebSearchPage(dataSets: [], statusCode: 200, contentType: nil, warning: warning, offset: 0, limit: nil)
+        }
+        XCTAssertEqual(page("299 archive \"There are 3 additional results that can be requested\"").remainingCount, 3)
+        XCTAssertEqual(page("299 http://127.0.0.1:8042/dicom-web: There are 120 additional results that can be requested")
+            .remainingCount, 120)
+        XCTAssertEqual(page("199 archive \"x\", 299 archive \"7 Additional Results\"").remainingCount, 7)
+        XCTAssertNil(page("299 archive \"There are additional results that can be requested\"").remainingCount)
+        XCTAssertNil(page("299 archive:8042 \"The results were truncated\"").remainingCount)
+        XCTAssertNil(page("199 archive \"There are 3 additional results\"").remainingCount)
+        XCTAssertNil(page("299 archive \"Page v2.5 additional results\"").remainingCount)
+        XCTAssertNil(page(nil).remainingCount)
+        XCTAssertTrue(page("299 archive \"There are 3 additional results that can be requested\"").hasMore)
+    }
 }

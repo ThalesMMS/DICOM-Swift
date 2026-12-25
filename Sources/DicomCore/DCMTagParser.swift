@@ -51,6 +51,10 @@ internal final class DCMTagParser {
     /// True when the current element used the DICOM undefined-length marker.
     private(set) var elementLengthIsUndefined: Bool = false
 
+    /// True when the current element declares more value bytes than the data holds and `elementLength` was cut
+    /// to what is there.
+    private(set) var elementLengthExceedsData: Bool = false
+
     /// The VR field of the current element when it names no known VR and the element was read by the layout of
     /// `DicomVR.unknownExplicitLayout` (issue #3344); nil otherwise.
     private(set) var unknownExplicitVRCode: String?
@@ -268,7 +272,8 @@ internal final class DCMTagParser {
 
         // Sanity check: element length should not exceed remaining data
         let remainingBytes = data.count - location
-        if elementLength > remainingBytes {
+        elementLengthExceedsData = elementLength > remainingBytes
+        if elementLengthExceedsData {
             elementLength = min(elementLength, remainingBytes)
         }
 

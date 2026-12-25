@@ -34,7 +34,11 @@ struct DicomJPEGFrameBoundaryScanner {
         switch syntax {
         case .jpegBaseline: expectedSOF = 0xC0
         case .jpegExtended: expectedSOF = 0xC1
+        case .jpegSpectralSelection, .jpegFullProgression: expectedSOF = 0xC2
+        case .jpegExtendedArithmetic: expectedSOF = 0xC9
+        case .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic: expectedSOF = 0xCA
         case .jpegLossless, .jpegLosslessFirstOrder: expectedSOF = 0xC3
+        case .jpegLosslessArithmetic: expectedSOF = 0xCB
         case .jpegLSLossless, .jpegLSNearLossless: expectedSOF = 0xF7
         default: throw DicomSourceFrameIndex.Failure.ambiguousFrameBoundaries
         }

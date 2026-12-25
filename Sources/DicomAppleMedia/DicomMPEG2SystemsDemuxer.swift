@@ -17,14 +17,14 @@ import Foundation
 /// may be MPEG-2 Transport Stream, Program Stream, Elementary Stream, PES or MP4. A Program Stream starts with a pack
 /// header (`00 00 01 BA`); bare PES packets start with a stream ID start code. Packet headers inside an access unit
 /// corrupt playback, so the first video stream (`E0`–`EF`) is reassembled before the elementary-stream parser runs.
-/// Audio, padding and private streams are dropped.
+/// Audio, padding and private streams are dropped. `DicomMPEGTransportStream` handles the transport stream.
 enum DicomMPEG2SystemsDemuxer {
-    /// The video elementary stream of a Program Stream or PES payload; nil when `stream` is neither (an elementary
-    /// stream, a Transport Stream or an ISO base media file), which is passed on unchanged.
+    /// The video elementary stream of a Program Stream or PES payload; nil when `stream` is neither.
     static func videoElementaryStream(from stream: Data) throws -> Data? {
+        let start = [UInt8](stream.prefix(4))
+        guard start.count == 4, start[0] == 0, start[1] == 0, start[2] == 1,
+              start[3] == 0xBA || isPESStreamID(start[3]) else { return nil }
         let bytes = [UInt8](stream)
-        guard bytes.count >= 4, bytes[0] == 0, bytes[1] == 0, bytes[2] == 1,
-              bytes[3] == 0xBA || isPESStreamID(bytes[3]) else { return nil }
         var output = Data()
         var videoStreamID: UInt8?
         var offset = 0

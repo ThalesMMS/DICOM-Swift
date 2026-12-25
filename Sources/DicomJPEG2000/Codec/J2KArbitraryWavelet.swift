@@ -494,7 +494,8 @@ public struct J2KArbitraryWaveletTransform: Sendable {
         guard !lowpass.isEmpty && !highpass.isEmpty else {
             throw J2KError.invalidParameter("Subbands cannot be empty")
         }
-        guard abs(lowpass.count - highpass.count) <= 1 else {
+        // The signal starts with a lowpass sample, so the lowpass band is the one that may be a sample longer.
+        guard (0...1).contains(lowpass.count - highpass.count) else {
             throw J2KError.invalidParameter(
                 "Incompatible subband sizes: lowpass=\(lowpass.count), highpass=\(highpass.count)"
             )

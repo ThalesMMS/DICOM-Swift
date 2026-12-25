@@ -46,7 +46,7 @@ struct EditCommand: ParsableCommand {
         if FileManager.default.fileExists(atPath: outputURL.path), !force { throw CLIError.outputFileExists(path: output) }
         let data = try Data(contentsOf: inputURL, options: .mappedIfSafe)
         guard DicomPart10FileMetaParser.hasPart10Prefix(data) else { throw CLIError.invalidDICOMFile(path: input, reason: "not a Part 10 file") }
-        let source = try DicomPart10PixelDataPreserver.dataSet(from: try DCMDecoder(data: data))
+        let source = try DicomPart10PixelDataPreserver.dataSet(from: try DCMDecoder(data: data, requiresImage: false))
         let plan = try Self.plan(set: set, remove: remove, replaceUid: replaceUid, newUid: newUid, createItems: createItems, source: source)
         let (result, edit): (DicomPart10RewriteResult, DicomDataSetEditResult)
         do {

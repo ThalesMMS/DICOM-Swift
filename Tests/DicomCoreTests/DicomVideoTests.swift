@@ -123,6 +123,22 @@ final class DicomVideoTests: XCTestCase {
         }
     }
 
+    /// `Data(_:)` of a range copied the whole stream, hundreds of megabytes in a long video, to the heap.
+    func testStreamOnlyVideoOfOneFragmentSharesTheBytesOfItsFile() throws {
+        let stream = Data((0..<4_096).map { UInt8(truncatingIfNeeded: $0) })
+        let pixelData = try DicomVideoPixelData(streamData: stream, columns: 640, rows: 480, numberOfFrames: 1)
+        let decoder = try open(video: pixelData, options: DicomVideoBuildOptions(kind: .endoscopic))
+        func address(_ data: Data) -> UInt { data.withUnsafeBytes { UInt(bitPattern: $0.baseAddress) } }
+
+        let video = try XCTUnwrap(decoder.video(payloadMode: .streamOnly))
+
+        let fragment = try XCTUnwrap(video.encapsulatedPixelDataDescriptor.fragments.first)
+        XCTAssertEqual(address(video.streamData), address(decoder.dicomData) + UInt(fragment.valueRange.lowerBound))
+        XCTAssertEqual(video.streamData.startIndex, 0)
+        XCTAssertEqual(video.streamData, stream)
+        XCTAssertEqual(decoder.video?.streamData, stream)
+    }
+
     func testHEVCVideoRoundTripsAsForwardableStreamWhenFramesAreNotIndividuallyIndexed() throws {
         let stream = Data([0x00, 0x00, 0x01, 0x40, 0x00, 0x00, 0x01, 0x26])
         let pixelData = try DicomVideoPixelData(

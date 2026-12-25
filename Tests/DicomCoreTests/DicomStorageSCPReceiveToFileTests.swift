@@ -70,6 +70,88 @@ final class DicomStorageSCPReceiveToFileTests: XCTestCase {
         }
     }
 
+    func test_spaceFreedAfterARefusal_acceptsTheNextObject() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("receive-freed-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let volume = SimulatedVolume(freeBytes: 10_000_000)
+        let service = makeService(storage: try DicomFileStorageCache(directoryURL: directory), preflight: volume.preflight)
+        let refused = try StreamedStoreTransport(pixelBytes: 48_000)
+        XCTAssertTrue(try service.handleAssociation(using: refused).storedInstances.isEmpty)
+        XCTAssertEqual(refused.statuses, [0xA700])
+
+        volume.setFreeBytes(4_000_000_000)
+
+        let accepted = try StreamedStoreTransport(pixelBytes: 48_000)
+        XCTAssertEqual(try service.handleAssociation(using: accepted).storedInstances.count, 1)
+        XCTAssertEqual(accepted.statuses, [0])
+    }
+
+    /// `/dev` is a file system with no free space. Pointing the link elsewhere changes the volume behind the same
+    /// URL, whose cached values would go on answering for the first one.
+    func test_volumeWithSpaceAfterARefusal_isReadAgain() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("receive-volume-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let volume = root.appendingPathComponent("volume")
+        try FileManager.default.createDirectory(at: volume.appendingPathComponent("fd"), withIntermediateDirectories: true)
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/dev")
+        let preflight = DicomFileStoragePreflight(directoryURL: link.appendingPathComponent("fd"), reserveBytes: 1)
+        XCTAssertThrowsError(try preflight.checkStorageAvailability(requiredBytes: 1))
+
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: volume.path)
+
+        XCTAssertNoThrow(try preflight.checkStorageAvailability(requiredBytes: 1))
+    }
+
+    func test_spaceBelowTheReserveDuringReceive_refusesWithoutMeasuringEveryFragment() throws {
+        // Free space ends while the 3,000 fragments arrive.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("receive-reserve-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let volume = SimulatedVolume(freeBytes: 4_000_000_000, freeBytesAfterFirstMeasurement: 10_000_000)
+        let service = makeService(storage: try DicomFileStorageCache(directoryURL: directory), preflight: volume.preflight)
+        let transport = try StreamedStoreTransport(pixelBytes: 48_000_000)
+        XCTAssertTrue(try service.handleAssociation(using: transport).storedInstances.isEmpty)
+        XCTAssertEqual(transport.statuses, [0xA700])
+        XCTAssertEqual(volume.measurements, 2)
+    }
+
+    func test_concurrentAssociations_shareTheMeasuredCapacity() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("receive-shared-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = try DicomFileStorageCache(directoryURL: directory)
+        let received = try XCTUnwrap(storage.receivedFileDirectory)
+        // Room for 10 MB above the reserve, reduced by what the directory holds.
+        let volume = SimulatedVolume(freeBytes: 64 * 1_024 * 1_024 + 10_000_000, usedBy: received)
+        let preflight = volume.preflight
+        let service = makeService(storage: storage, preflight: preflight)
+        // Another association has 6 MB of an object on disk and is still receiving it.
+        let other = try XCTUnwrap(DicomReceivedPart10File(directory: received, sopClassUID: sopClass,
+            sopInstanceUID: "2.25.4250", transferSyntax: .explicitVRLittleEndian))
+        for _ in 0 ..< 6 {
+            try service.resourceGovernor.appendReceivedFragment(Data(count: 1_000_000), to: other, preflight: preflight)
+        }
+        XCTAssertEqual(volume.measurements, 1)
+
+        let refused = try StreamedStoreTransport(pixelBytes: 6_000_000)
+        _ = try service.handleAssociation(using: refused)
+        XCTAssertEqual(refused.statuses, [0xA700])
+        XCTAssertEqual(volume.measurements, 2, "the bytes of both associations are counted before measuring again")
+
+        other.remove()
+        let accepted = try StreamedStoreTransport(pixelBytes: 6_000_000)
+        _ = try service.handleAssociation(using: accepted)
+        XCTAssertEqual(accepted.statuses, [0])
+    }
+
+    private func makeService(storage: DicomFileStorageCache,
+                             preflight: any DicomStoragePreflightChecking) -> DicomStorageSCPService {
+        DicomStorageSCPService(
+            configuration: DicomStorageSCPConfiguration(aeTitle: "ISIS", supportedStorageSOPClassUIDs: [sopClass],
+                                                        transferSyntaxes: [.explicitVRLittleEndian]),
+            storage: storage, storagePreflight: preflight)
+    }
+
     func test_objectAboveTheMemoryBudget_isReceivedIntoAFileBitForBit() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("isis-2793-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -100,6 +182,44 @@ final class DicomStorageSCPReceiveToFileTests: XCTestCase {
             .filter { $0.hasSuffix(".received") }, [], "the received file was moved, not copied")
         print("ISIS_2793 object \(transport.sentByteCount) bytes, footprint growth \(growth) bytes")
         XCTAssertLessThan(growth, 64 * 1_048_576, "the object was held in memory")
+    }
+}
+
+/// Stands for the volume the capacity check asks, so no test fills a disk. All mutable state is under `lock`.
+private final class SimulatedVolume: @unchecked Sendable {
+    private let lock = NSLock()
+    private var freeBytes: Int64
+    private var freeBytesAfterFirstMeasurement: Int64?
+    private let directory: URL?
+    private var measured = 0
+
+    /// - Parameter usedBy: a directory whose files take from `freeBytes`.
+    init(freeBytes: Int64, freeBytesAfterFirstMeasurement: Int64? = nil, usedBy directory: URL? = nil) {
+        self.freeBytes = freeBytes
+        self.freeBytesAfterFirstMeasurement = freeBytesAfterFirstMeasurement
+        self.directory = directory
+    }
+
+    var measurements: Int { lock.withLock { measured } }
+    func setFreeBytes(_ bytes: Int64) { lock.withLock { freeBytes = bytes } }
+
+    /// The lifetime outlasts the test: only the admitted bytes and a refusal ask the volume again.
+    var preflight: DicomFileStoragePreflight {
+        DicomFileStoragePreflight(directoryURL: FileManager.default.temporaryDirectory, measurementLifetime: 600,
+                                  availableBytes: { [self] in try measure() })
+    }
+
+    private func measure() throws -> Int64 {
+        try lock.withLock {
+            measured += 1
+            let free = freeBytes
+            if let next = freeBytesAfterFirstMeasurement { freeBytes = next }
+            guard let directory else { return free }
+            return try FileManager.default.contentsOfDirectory(atPath: directory.path).reduce(free) { free, name in
+                let path = directory.appendingPathComponent(name).path
+                return try free - ((FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0)
+            }
+        }
     }
 }
 

@@ -121,6 +121,12 @@ public struct DicomDecodedFrameMetadata: Equatable, Sendable {
     public let nominalScannedPixelSpacing: [Double]
     /// Pixel Spacing Calibration Type (0028,0A02), when present.
     public let pixelSpacingCalibrationType: String?
+    /// Estimated Radiographic Magnification Factor (0018,1114), the source-to-detector over the source-to-object
+    /// distance; nil when absent (issue #3401).
+    public let estimatedRadiographicMagnificationFactor: Double?
+    /// Pixel Aspect Ratio (0028,0034), a pixel's vertical then horizontal size (PS3.3 C.7.6.3.1.7); empty when
+    /// absent (issue #3402).
+    public let pixelAspectRatio: [Double]
     /// The pixel attributes the decoder read differently from how the file declares them (issue #3342).
     public let dataCorrections: [DicomPixelDataCorrection]
 
@@ -212,14 +218,15 @@ public struct DicomDecodedFrameReader: Sendable {
     }
 
     /// Number of frames this reader can address: mapped frames for
-    /// encapsulated objects, declared frames for native objects, and 1 for
-    /// defined-length compressed payloads (which carry no frame map).
+    /// encapsulated objects, declared frames for native objects (no more than
+    /// the Pixel Data can hold), and 1 for defined-length compressed payloads
+    /// (which carry no frame map).
     public var frameCount: Int {
         if decoder.compressedImage {
             // JPEG 2000 Part 2 objects carry their frames as codestream components (PS3.5 8.2.4): the fragments are
             // component collections, so the declared frame count is the authority (#2331).
             if DicomJ2KPart2Profile.isPart2(decoder.transferSyntaxUID) {
-                return decoder.fileReadSucceeded ? max(1, decoder.nImages) : 0
+                return decoder.fileReadSucceeded ? decoder.storableFrameCount : 0
             }
             if let reader = try? decoder.makeEncapsulatedPixelFrameReader() {
                 return reader.frameCount
@@ -229,7 +236,7 @@ public struct DicomDecodedFrameReader: Sendable {
         if let descriptor = decoder.pixelDataDescriptor {
             return descriptor.numberOfFrames
         }
-        return decoder.fileReadSucceeded ? max(1, decoder.nImages) : 0
+        return decoder.fileReadSucceeded ? decoder.storableFrameCount : 0
     }
 
     /// Header metadata shared by every frame of the object.
@@ -238,6 +245,15 @@ public struct DicomDecodedFrameReader: Sendable {
             throw ReadError.noPixelData
         }
         return makeMetadata(width: decoder.width, height: decoder.height)
+    }
+
+    /// Header metadata of one frame, without decoding it: an Enhanced frame's functional groups (rescale, VOI,
+    /// Pixel Measures) win over the top level, as in the frame it describes (issue #3433).
+    public func metadata(forFrame frameIndex: Int) throws -> DicomDecodedFrameMetadata {
+        guard decoder.fileReadSucceeded else {
+            throw ReadError.noPixelData
+        }
+        return makeMetadata(width: decoder.width, height: decoder.height, frameIndex: frameIndex)
     }
 
     /// Decodes one frame. Extraction and decode touch only the requested
@@ -455,6 +471,9 @@ public struct DicomDecodedFrameReader: Sendable {
         guard base != .unavailable, let layers = base.qualityLayerCount, layers > 1 else { return base }
         let frameData = try compressedFrameData(at: index)
         let codestream = try DicomJ2KCodestreamInspector.unwrap(frameData).codestream
+        // The index allocates for the blocks the header declares, so the header passes the checks of a decode first.
+        try DicomJ2KSwiftBackend.checkSIZ(DicomJ2KCodestreamInspector.inspect(codestream),
+                                          descriptor: compressedFrameDescriptor(), partial: true)
         let totals = try await J2KQualityRefinementSession(data: codestream).index()
         return DicomPartialFrameDecodeCapabilities(
             supportsRegion: base.supportsRegion, supportsResolutionReduction: base.supportsResolutionReduction,
@@ -724,7 +743,7 @@ public struct DicomDecodedFrameReader: Sendable {
     /// * YBR_RCT and YBR_ICT name the JPEG 2000 codestream colour transform (PS3.5 8.2.4) and say nothing of
     ///   native samples;
     /// * YBR_FULL_422 pairs horizontally adjacent pixels, which an odd number of columns leaves undefined.
-    private func refuseUndefinedNativeColour() throws {
+    func refuseUndefinedNativeColour() throws {
         guard decoder.samplesPerPixel == 3 else { return }
         let photometric = decoder.photometricInterpretation.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let reason: String
@@ -1412,10 +1431,15 @@ public struct DicomDecodedFrameReader: Sendable {
                 reason: "the \(decision.backend) backend did not produce a typed pixel buffer"
             )
         }
-        var rightAligned = false
+        // The samples of a lossless JPEG frame whose precision does not reach High Bit are at bit 0 already: moving them
+        // down by the declared High Bit would drop their low bits (issue #4492).
+        let declaredHighBit = decoder.intValue(for: Int(DicomTag.highBit.rawValue))
+        var rightAligned = decision.backend == .nativeJPEGLossless && result.bitDepth <= declaredHighBit ?? 0
         if case .rgb16(let interleaved) = pixels {
             let photometric = decoder.photometricInterpretation.trimmingCharacters(in: .whitespaces).uppercased()
-            guard ["RGB", "YBR_RCT", "YBR_ICT"].contains(photometric) else {
+            // The own DCT decoder has already converted its YCbCr components to RGB (issue #3397).
+            let convertedByDecoder = decision.backend == .nativeJPEG && ["YBR_FULL", "YBR_FULL_422"].contains(photometric)
+            guard ["RGB", "YBR_RCT", "YBR_ICT"].contains(photometric) || convertedByDecoder else {
                 throw ReadError.decodeFailed(
                     transferSyntaxUID: decoder.transferSyntaxUID,
                     reason: "16-bit \(photometric) colour has no typed conversion; only RGB is delivered"
@@ -1423,7 +1447,7 @@ public struct DicomDecodedFrameReader: Sendable {
             }
             // RLE and other word-preserving backends return the stored words: keep only Bits Stored, at bit 0.
             pixels = .rgb16(interleaved: Self.rightAligned(interleaved, bitsStored: bitsStored ?? 16,
-                                                           highBit: decoder.intValue(for: Int(DicomTag.highBit.rawValue)).map {
+                                                           highBit: rightAligned ? nil : declaredHighBit.map {
                                                                DicomHighBit.effective(declared: $0, bitsStored: bitsStored ?? 16)
                                                            }))
             rightAligned = true
@@ -1436,6 +1460,8 @@ public struct DicomDecodedFrameReader: Sendable {
                 height: result.height,
                 frameCount: frameCount,
                 frameIndex: index,
+                // As `decodeJPEGLSFrame` describes the same grey frame; the colour samples were cut to Bits Stored above.
+                codestreamPrecision: decision.backend == .nativeJPEGLS && result.samplesPerPixel == 1 ? result.bitDepth : nil,
                 decodedSampleBits: result.bitDepth,
                 rightAlignsStoredBits: rightAligned
             )
@@ -1530,7 +1556,7 @@ public struct DicomDecodedFrameReader: Sendable {
     /// `decodedSampleBits` is the size of the samples a codec delivered: 8-bit samples under Bits Allocated 16
     /// (a codestream of 8-bit precision) are described as 8-bit words, which is how GDCM hands them over
     /// (issue #2856). `rightAlignsStoredBits` reports a High Bit of Bits Stored - 1 for samples the reader shifted
-    /// down to bit 0 (16-bit colour, issue #3034).
+    /// down to bit 0 (16-bit colour, issue #3034), or that its codec delivered there.
     func makeMetadata(
         width: Int,
         height: Int,
@@ -1601,9 +1627,11 @@ public struct DicomDecodedFrameReader: Sendable {
                 ?? optionalString(for: .rescaleType),
             modalityLUTs: decoder.modalityLookupTables,
             pixelSpacing: frameSpacing ?? decimals(for: DicomTag.pixelSpacing.rawValue),
-            imagerPixelSpacing: decimals(for: 0x0018_1164),
+            imagerPixelSpacing: frameGroups?.imagerPixelSpacing.map { [$0.x, $0.y] } ?? decimals(for: 0x0018_1164),
             nominalScannedPixelSpacing: decimals(for: 0x0018_2010),
             pixelSpacingCalibrationType: optionalString(for: 0x0028_0A02),
+            estimatedRadiographicMagnificationFactor: decoder.doubleValue(for: 0x0018_1114),
+            pixelAspectRatio: decimals(for: 0x0028_0034),
             dataCorrections: decoder.pixelDataCorrections
         )
     }

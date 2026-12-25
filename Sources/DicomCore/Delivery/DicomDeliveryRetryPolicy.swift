@@ -25,13 +25,19 @@ public struct DicomDeliveryRetryPolicy: Sendable {
         self.random = random
     }
 
-    /// Attempts includes the attempt just finished. Retry-After is a lower bound, including beyond maxDelay.
+    /// Attempts includes the attempt just finished. Retry-After is a lower bound, including beyond maxDelay; one of
+    /// more than seven days counts as none given, as in `DicomWebError`.
+    /// `previousClass` is the class of the attempt before it. All classes share one count, so an uncertain outcome right
+    /// after a transient one is tried again even when the transient attempts have used up the uncertain budget.
     public func nextAttempt(after attempts: Int, class errorClass: DicomDeliveryErrorClass,
+                            previousClass: DicomDeliveryErrorClass? = nil,
                             retryAfter: TimeInterval? = nil, now: Date) -> Date? {
-        guard attempts < maxAttempts[errorClass, default: 0] else { return nil }
+        let budget = maxAttempts[errorClass, default: 0]
+        let followsTransient = errorClass == .uncertain && previousClass == .transient && budget > 0
+        guard attempts < budget || followsTransient else { return nil }
         let ceiling = min(max(0, maxDelay), max(0, baseDelay) * pow(2, Double(min(62, max(0, attempts - 1)))))
         let jitter = ceiling * min(1, max(0, random()))
-        let requested = retryAfter.flatMap { $0.isFinite ? max(0, $0) : nil } ?? 0
+        let requested = retryAfter.flatMap { (0...DicomWebError.maximumRetryAfter).contains($0) ? $0 : nil } ?? 0
         return now.addingTimeInterval(max(jitter, requested))
     }
 }

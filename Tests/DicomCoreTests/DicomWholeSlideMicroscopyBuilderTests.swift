@@ -102,6 +102,49 @@ final class DicomWholeSlideMicroscopyBuilderTests: XCTestCase {
             .sequenceItems(for: 0x00082112)[0].dataSet
         XCTAssertEqual(sourceRef.ints(for: 0x00081160), [2, 4])
     }
+    /// IsiX issue #4157: every frame of the slide was copied before the region was selected.
+    func test_region_readsOnlyTheFramesOfTheRegion() throws {
+        for o in [Self.options(), Self.compressedOptions()] {
+            let source = try DicomWholeSlideMicroscopyBuilder.part10Data(from: o)
+            let decoder = try DCMDecoder(data: source)
+            var frames = try DicomWholeSlideMicroscopyBuilder.FrameSource(decoder)
+            let read = frames.data
+            var indices: [Int] = []
+            frames.data = { index in
+                indices.append(index)
+                return try read(index)
+            }
+            let output = try DicomWholeSlideMicroscopyBuilder.tileAlignedRegion(of: decoder, frames: frames,
+                columns: 2..<4, rows: 1..<3, sopInstanceUID: "2.25.2348992", seriesInstanceUID: "2.25.2348993")
+            XCTAssertEqual(Set(indices), [1, 3])
+            XCTAssertEqual(try DicomWholeSlideMicroscopyBuilder.frameBytes(DCMDecoder(data: output)), [o.frames[1], o.frames[3]])
+        }
+    }
+    func test_declaredFrameCountOtherThanTheFragments_isRefused() throws {
+        let data = try DicomWholeSlideMicroscopyBuilder.dataSet(from: Self.compressedOptions())
+            .setting(DicomRegistrationCoding.text(0x00280008, .IS, "3"))
+        let source = try DicomDataSetWriter.part10Data(from: data, options: .init(transferSyntax: .rleLossless))
+        XCTAssertThrowsError(try DicomWholeSlideMicroscopyBuilder.tileAlignedRegion(from: source, columns: 2..<4, rows: 1..<3,
+            sopInstanceUID: "2.25.2348992", seriesInstanceUID: "2.25.2348993"))
+        XCTAssertThrowsError(try DicomWholeSlideMicroscopyBuilder.rewrappedContainer(from: source) {
+            $0 = $0.setting(DicomRegistrationCoding.text(0x00080018, .UI, "2.25.2348991"))
+        })
+    }
+    func test_workingMemoryLimit_countsTheFramesToCopy() throws {
+        // Four frames of 12 bytes: twice 48 for the whole container, twice 24 for a region of two.
+        let source = try DicomWholeSlideMicroscopyBuilder.part10Data(from: Self.options())
+        func rewrap(_ limit: Int) throws -> Data {
+            try DicomWholeSlideMicroscopyBuilder.rewrappedContainer(from: source, maximumWorkingBytes: limit) {
+                $0 = $0.setting(DicomRegistrationCoding.text(0x00080018, .UI, "2.25.2348991"))
+            }
+        }
+        XCTAssertNoThrow(try rewrap(96))
+        XCTAssertThrowsError(try rewrap(95)) {
+            XCTAssertEqual($0 as? DicomWholeSlideMicroscopyBuilder.BuildError, .workingMemoryLimit(required: 96))
+        }
+        XCTAssertNoThrow(try DicomWholeSlideMicroscopyBuilder.tileAlignedRegion(from: source, columns: 2..<4, rows: 1..<3,
+            sopInstanceUID: "2.25.2348992", seriesInstanceUID: "2.25.2348993", maximumWorkingBytes: 48))
+    }
     func test_regionWithoutSharedFunctionalGroups_refusesWithoutTrapping() throws {
         let data = try DicomWholeSlideMicroscopyBuilder.dataSet(from: Self.options())
             .removing(0x52009229)

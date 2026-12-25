@@ -7,6 +7,7 @@
 //  Thales Matheus Mendonça Santos — June 2026
 //
 
+import DicomData
 import Foundation
 
 extension DCMDecoder {
@@ -38,10 +39,10 @@ extension DCMDecoder {
 
         var value: String?
         var offset = metadata.offset
-        let characterSet = activeCharacterSet
+        // A Private Creator is in the default repertoire whatever the file declares (PS3.5 7.8.1).
+        let characterSet: DicomSpecificCharacterSet = DicomData.DicomPrivateDictionary.isCreatorTag(tag) ? .defaultCharacterSet : activeCharacterSet
 
-        let effectiveVR = metadata.vr == .implicitRaw
-            ? DicomVR(code: dict.vrCode(forTag: tag) ?? "") ?? metadata.vr : metadata.vr
+        let effectiveVR = self.effectiveVR(for: tag, metadata: metadata)
 
         // Read value based on VR type (mirroring headerInfo logic)
         switch effectiveVR {

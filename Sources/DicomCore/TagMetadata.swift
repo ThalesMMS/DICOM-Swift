@@ -55,6 +55,10 @@ internal struct TagMetadata {
     /// not the character count after string parsing.
     let elementLength: Int
 
+    /// True for a sequence the file encodes with explicit VR UN: its items are in Implicit VR Little Endian
+    /// whatever the transfer syntax (PS3.5 6.2.2).
+    let valueIsImplicitVRLittleEndian: Bool
+
     // MARK: - Initialization
 
     /// Creates a new tag metadata record.
@@ -64,7 +68,8 @@ internal struct TagMetadata {
     ///   - offset: Byte offset to the tag's value in the file
     ///   - vr: Value representation of the tag
     ///   - elementLength: Length of the tag's value in bytes
-    init(tag: Int, offset: Int, vr: DicomVR, elementLength: Int) {
+    init(tag: Int, offset: Int, vr: DicomVR, elementLength: Int, valueIsImplicitVRLittleEndian: Bool = false) {
+        self.valueIsImplicitVRLittleEndian = valueIsImplicitVRLittleEndian
         self.tag = tag
         self.offset = offset
         self.vr = vr
@@ -79,7 +84,8 @@ extension TagMetadata: Equatable {
         return lhs.tag == rhs.tag &&
                lhs.offset == rhs.offset &&
                lhs.vr == rhs.vr &&
-               lhs.elementLength == rhs.elementLength
+               lhs.elementLength == rhs.elementLength &&
+               lhs.valueIsImplicitVRLittleEndian == rhs.valueIsImplicitVRLittleEndian
     }
 }
 

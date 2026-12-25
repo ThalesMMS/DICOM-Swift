@@ -414,6 +414,39 @@ final class JPEGLosslessCodecTests: XCTestCase {
         }
     }
 
+    /// Issue #4492: a codestream of 12 bits has its samples at bit 0, whatever High Bit says; one of 16 bits has whole
+    /// words, whose samples end at High Bit. Neither loses its low bits in the reader or in a conversion.
+    func test_highBit15_overTwelveBitSamples_keepsTheirLowBits() async throws {
+        let width = 6, height = 4
+        let values = (0..<(width * height)).map { UInt16($0 * 83 + 91) }
+        let expected = Self.littleEndianBytes(values, bitsAllocated: 16)
+        for (precision, shift) in [(12, UInt16(0)), (16, 4)] {
+            var dataSet = try DicomPart10PixelDataPreserver.dataSet(
+                from: DCMDecoder(data: Self.nativeFile(samples: values, width: width, height: height, bitsStored: 12)))
+            dataSet.set(DicomDataElement(tag: DicomTag.highBit.rawValue, vr: .US, value: .unsignedIntegers([15])))
+            let codestream = try JPEGLosslessEncoder.encode(samples: values.map { $0 << shift }, width: width, height: height,
+                                                            precision: precision, componentCount: 1)
+            DicomTranscoder.replaceEncapsulatedPixelData(in: &dataSet, with: try DicomTranscoder.encapsulate(fragments: [codestream]))
+            let file = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: .jpegLosslessFirstOrder))
+            let label = "precision \(precision)"
+
+            let frame = try await DicomDecodedFrameReader(decoder: DCMDecoder(data: file)).frame(at: 0)
+            XCTAssertEqual(frame.storedSampleData(), expected, label)
+            let session = try await DicomSourceFrameSession.open(source: DicomByteSource(data: file))
+            let selected = try await session.frame(at: 0)
+            XCTAssertEqual(selected.storedSampleData(), expected, label)
+
+            let transcoder = DicomTranscoder()
+            let streamed = try await transcoder.execute(try transcoder.plan(file, to: .explicitVRLittleEndian), source: file).data
+            for output in [try XCTUnwrap(streamed), try transcoder.transcode(file, to: .explicitVRLittleEndian)] {
+                let decoder = try DCMDecoder(data: output)
+                XCTAssertEqual(decoder.dataSet.int(for: .highBit), 11, label)
+                let converted = try await DicomDecodedFrameReader(decoder: decoder).frame(at: 0)
+                XCTAssertEqual(converted.storedSampleData(), expected, label)
+            }
+        }
+    }
+
     // MARK: - Release timing
 
     func test_releaseTimingOfTheOwnLosslessCodecAgainstTheVendoredDecoder() throws {

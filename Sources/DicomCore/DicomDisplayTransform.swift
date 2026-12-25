@@ -214,6 +214,20 @@ public struct DicomDisplayWindow: Equatable, Hashable, Sendable {
     }
 }
 
+/// VOI LUT Function (0028,1056), how a window maps values to grays (PS3.3 C.11.2.1.3).
+public enum DicomVOILUTFunction: String, Hashable, Sendable {
+    case linear = "LINEAR"
+    case linearExact = "LINEAR_EXACT"
+    case sigmoid = "SIGMOID"
+
+    /// Absent or unknown means LINEAR.
+    init(dicomValue: String?) {
+        self = dicomValue.flatMap {
+            Self(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+        } ?? .linear
+    }
+}
+
 public enum DicomDisplaySelection: Equatable, Hashable, Sendable {
     case window(index: Int)
     case voiLUT(index: Int)
@@ -231,6 +245,14 @@ public struct DicomDisplayTransformProfile: Equatable, Sendable {
     public let presentationLUTShape: DicomPresentationLUTShape?
     public let photometricInterpretation: String
     public let suggestedPresets: [MedicalPreset]
+    /// The profile presents an image under a presentation state, whose Presentation LUT alone decides the inversion
+    /// (PS3.3 C.11.6.1.2, issue #4254).
+    public let presentationStateApplied: Bool
+    /// The function of `windows`.
+    public let voiLUTFunction: DicomVOILUTFunction
+    /// The function of a window the operator sets, a preset included: LINEAR in the place of a VOI LUT, else the
+    /// function of the image, as in the viewer.
+    public let manualWindowFunction: DicomVOILUTFunction
 
     public init(rescaleParameters: RescaleParameters = RescaleParameters(intercept: 0, slope: 1),
                 rescaleType: String? = nil,
@@ -240,8 +262,14 @@ public struct DicomDisplayTransformProfile: Equatable, Sendable {
                 presentationLUTShape: DicomPresentationLUTShape? = nil,
                 photometricInterpretation: String = "MONOCHROME2",
                 suggestedPresets: [MedicalPreset] = [],
-                presentationLUT: DicomLookupTable? = nil) {
+                presentationLUT: DicomLookupTable? = nil,
+                presentationStateApplied: Bool = false,
+                voiLUTFunction: DicomVOILUTFunction = .linear,
+                manualWindowFunction: DicomVOILUTFunction? = nil) {
+        self.voiLUTFunction = voiLUTFunction
+        self.manualWindowFunction = manualWindowFunction ?? (voiLUTs.isEmpty ? voiLUTFunction : .linear)
         self.presentationLUT = presentationLUT
+        self.presentationStateApplied = presentationStateApplied
         self.rescaleParameters = rescaleParameters
         self.rescaleType = rescaleType
         self.modalityLUTs = modalityLUTs
@@ -258,8 +286,15 @@ public struct DicomDisplayTransformProfile: Equatable, Sendable {
         photometricInterpretation.uppercased() == "MONOCHROME1"
     }
 
+    /// The inversion the photometric interpretation of the image asks for.
+    private var isPhotometricInverted: Bool {
+        isMonochrome1 && !presentationStateApplied
+    }
+
+    /// In an image, INVERSE states the inversion that MONOCHROME1 already asks for (PS3.3 C.8.11.3.1.2 requires the
+    /// pair), so the two do not cancel out.
     public var isPresentationInverted: Bool {
-        isMonochrome1 != (presentationLUTShape == .inverse)
+        isPhotometricInverted || presentationLUTShape == .inverse
     }
 
     public var defaultSelection: DicomDisplaySelection? {
@@ -286,24 +321,27 @@ public struct DicomDisplayTransformProfile: Equatable, Sendable {
         let selected = selection ?? defaultSelection
         let modalityValue = modalityValue(forStoredPixelValue: storedValue)
         let normalized: Double?
+        var function = DicomVOILUTFunction.linear
+        var window: WindowSettings?
 
         switch selected {
         case .window(let index):
-            normalized = windows.indices.contains(index)
-                ? Self.normalizedWindowValue(modalityValue, settings: windows[index].settings)
-                : nil
+            function = voiLUTFunction
+            window = windows.indices.contains(index) ? windows[index].settings : nil
+            normalized = window.flatMap { Self.normalizedWindowValue(modalityValue, settings: $0, function: function) }
         case .voiLUT(let index):
             // `Int(_:)` traps on a non-finite or out-of-range value (#3326).
             normalized = voiLUTs.indices.contains(index)
                 ? Int(exactly: modalityValue.rounded()).flatMap { voiLUTs[index].normalizedValue(for: $0) }
                 : nil
         case .preset(let preset):
-            normalized = Self.normalizedWindowValue(
-                modalityValue,
-                settings: DCMWindowingProcessor.getPresetValuesV2(preset: preset)
-            )
+            function = manualWindowFunction
+            window = DCMWindowingProcessor.getPresetValuesV2(preset: preset)
+            normalized = window.flatMap { Self.normalizedWindowValue(modalityValue, settings: $0, function: function) }
         case .customWindow(let settings):
-            normalized = Self.normalizedWindowValue(modalityValue, settings: settings)
+            function = manualWindowFunction
+            window = settings
+            normalized = Self.normalizedWindowValue(modalityValue, settings: settings, function: function)
         case nil:
             normalized = nil
         }
@@ -313,21 +351,49 @@ public struct DicomDisplayTransformProfile: Equatable, Sendable {
             guard !lut.data.isEmpty else { return nil }
             let lastIndex = Double(lut.data.count - 1)
             let scaled = min(max(normalized, 0), 1) * lastIndex
-            let index = Int((isMonochrome1 ? lastIndex - scaled : scaled).rounded())
+            let index = Int((isPhotometricInverted ? lastIndex - scaled : scaled).rounded())
             let maximum = (1 << min(lut.descriptor.bitsPerEntry, 16)) - 1
             return UInt8((min(Int(lut.data[index]), maximum) * 255) / maximum)
         }
-        let byte = UInt8(Int(min(max(normalized, 0.0), 1.0) * 255.0))
+        let byte: UInt8
+        if let window, function != .linear {
+            byte = Self.gray(modalityValue, settings: window, function: function)
+        } else {
+            byte = UInt8(Int(min(max(normalized, 0.0), 1.0) * 255.0))
+        }
         return isPresentationInverted ? 255 - byte : byte
     }
 
-    private static func normalizedWindowValue(_ value: Double, settings: WindowSettings) -> Double? {
-        guard value.isFinite, settings.width > 0 else { return nil }
-        if settings.width <= 1 {
-            return value <= settings.center - 0.5 ? 0 : 1
+    private static func normalizedWindowValue(
+        _ value: Double, settings: WindowSettings, function: DicomVOILUTFunction
+    ) -> Double? {
+        guard value.isFinite, settings.isValid else { return nil }
+        switch function {
+        case .linearExact:
+            return min(max((value - (settings.center - settings.width / 2)) / settings.width, 0), 1)
+        case .sigmoid:
+            return 1 / (1 + exp(-4 * (value - settings.center) / settings.width))
+        case .linear:
+            if settings.width <= 1 {
+                return value <= settings.center - 0.5 ? 0 : 1
+            }
+            let lower = settings.center - 0.5 - (settings.width - 1) / 2
+            return min(max((value - lower) / (settings.width - 1), 0), 1)
         }
-        let lower = settings.center - 0.5 - (settings.width - 1) / 2
-        return min(max((value - lower) / (settings.width - 1), 0), 1)
+    }
+
+    /// The gray of LINEAR_EXACT and SIGMOID in the viewer's single precision and truncation, so that the film and the
+    /// screen have the same bytes (issue #4258).
+    private static func gray(_ value: Double, settings: WindowSettings, function: DicomVOILUTFunction) -> UInt8 {
+        let value = Float(value), center = Float(settings.center), width = Float(settings.width)
+        let normalized: Float
+        if function == .sigmoid {
+            normalized = 1 / (1 + exp(-4 * (value - center) / width))
+        } else {
+            // The vector division of the viewer multiplies by the reciprocal, which differs in the last bit.
+            normalized = (value - (center - width / 2)) * (1 / width)
+        }
+        return normalized > 0 ? UInt8(min(normalized * 255, 255)) : 0
     }
 }
 
@@ -336,6 +402,35 @@ extension DCMDecoder {
         synchronized {
             makeDisplayTransformProfileUnsafe()
         }
+    }
+
+    /// The profile of one zero-based frame: the rescale and the VOI of its Enhanced functional groups, else of the
+    /// shared ones, else of the object (issue #4255). An object without functional groups has one profile.
+    public func displayTransformProfile(forFrame frameIndex: Int) -> DicomDisplayTransformProfile {
+        let object = displayTransformProfile
+        guard let frame = try? DicomDecodedFrameReader(decoder: self).metadata(forFrame: frameIndex) else { return object }
+        let groups = [frame.perFrameVOI, frame.sharedFrameVOI].compactMap { $0 }
+        let voi = groups.first { !$0.windows.isEmpty || !$0.voiLUTs.isEmpty }
+        let function = DicomVOILUTFunction(dicomValue: frame.voiLUTFunction)
+        let hasVOILUT = !object.voiLUTs.isEmpty || groups.contains { !$0.voiLUTs.isEmpty }
+        return DicomDisplayTransformProfile(
+            rescaleParameters: frame.rescaleParameters,
+            rescaleType: frame.rescaleType,
+            modalityLUTs: object.modalityLUTs,
+            windows: voi.map {
+                $0.windows.enumerated().map { index, window in
+                    DicomDisplayWindow(settings: WindowSettings(center: window.center, width: window.width),
+                                       explanation: window.explanation, source: .dicom(index: index))
+                }
+            } ?? object.windows,
+            voiLUTs: voi?.voiLUTs ?? object.voiLUTs,
+            presentationLUTShape: object.presentationLUTShape,
+            photometricInterpretation: object.photometricInterpretation,
+            suggestedPresets: object.suggestedPresets,
+            presentationLUT: object.presentationLUT,
+            voiLUTFunction: function,
+            manualWindowFunction: hasVOILUT ? .linear : function
+        )
     }
 
     /// The Modality LUT Sequence (0028,3000) items that form lookup tables, as `displayTransformProfile` reads
@@ -443,15 +538,58 @@ extension DCMDecoder {
                 }
             }
 
-            guard !values.isEmpty else { return nil }
-            values.sort()
-            let lowerIndex = Int((Double(values.count - 1) * lower).rounded(.down))
-            let upperIndex = Int((Double(values.count - 1) * upper).rounded(.up))
-            let low = values[max(0, min(values.count - 1, lowerIndex))]
-            let high = values[max(0, min(values.count - 1, upperIndex))]
-            let width = max(high - low, 1.0)
-            return WindowSettings(center: (low + high) / 2.0, width: width)
+            return Self.percentileWindow(sorting: &values, lower: lower, upper: upper)
         }
+    }
+
+    /// The window of a frame that states none: the central 98% of its values, in the units of `profile`.
+    func percentileWindow(forFrame frameIndex: Int, profile: DicomDisplayTransformProfile) -> WindowSettings? {
+        // Compressed Pixel Data has no values to read in place.
+        let values = compressedImage
+            ? (try? DicomDecodedFrameReader(decoder: self).frame(at: frameIndex))?.storedGrayValues()
+            : storedPixelValues(frame: frameIndex)
+        return values.flatMap { Self.percentileWindow(ofStoredValues: $0, profile: profile) }
+    }
+
+    /// Counts the values of 16 bits or fewer instead of sorting them: a second buffer of 8 bytes a pixel for each of
+    /// the images of a film does not fit a phone (issue #4255).
+    static func percentileWindow(ofStoredValues values: [Int], profile: DicomDisplayTransformProfile) -> WindowSettings? {
+        let lower = 0.01, upper = 0.99
+        guard let least = values.min(), let greatest = values.max(), greatest - least < 1 << 16 else {
+            var mapped = values.map { profile.modalityValue(forStoredPixelValue: Double($0)) }
+            return percentileWindow(sorting: &mapped, lower: lower, upper: upper)
+        }
+        var counts = [Int](repeating: 0, count: greatest - least + 1)
+        for value in values { counts[value - least] += 1 }
+        let levels = counts.indices.filter { counts[$0] > 0 }
+            .map { (value: profile.modalityValue(forStoredPixelValue: Double(least + $0)), count: counts[$0]) }
+            .sorted { $0.value < $1.value }
+        return percentileWindow(count: values.count, lower: lower, upper: upper) { index in
+            var passed = 0
+            return levels.first { level in
+                passed += level.count
+                return passed > index
+            }?.value ?? 0
+        }
+    }
+
+    /// The window between two percentiles of `values`, which are in the units the window is applied to.
+    static func percentileWindow(sorting values: inout [Double], lower: Double, upper: Double) -> WindowSettings? {
+        values.sort()
+        return percentileWindow(count: values.count, lower: lower, upper: upper) { values[$0] }
+    }
+
+    /// `value` gives the value at an index of the sorted `count` values.
+    private static func percentileWindow(
+        count: Int, lower: Double, upper: Double, value: (Int) -> Double
+    ) -> WindowSettings? {
+        guard count > 0 else { return nil }
+        let lowerIndex = Int((Double(count - 1) * lower).rounded(.down))
+        let upperIndex = Int((Double(count - 1) * upper).rounded(.up))
+        let low = value(max(0, min(count - 1, lowerIndex)))
+        let high = value(max(0, min(count - 1, upperIndex)))
+        let width = max(high - low, 1.0)
+        return WindowSettings(center: (low + high) / 2.0, width: width)
     }
 
     private func makeDisplayTransformProfileUnsafe() -> DicomDisplayTransformProfile {
@@ -472,7 +610,8 @@ extension DCMDecoder {
             ),
             photometricInterpretation: photometric,
             suggestedPresets: DCMWindowingProcessor.suggestPresets(for: modality, bodyPart: bodyPart.nilIfBlank),
-            presentationLUT: makeLookupTablesUnsafe(sequenceTag: .presentationLUTSequence, typeTag: nil).first
+            presentationLUT: makeLookupTablesUnsafe(sequenceTag: .presentationLUTSequence, typeTag: nil).first,
+            voiLUTFunction: DicomVOILUTFunction(dicomValue: dataSet.string(for: .voiLUTFunction))
         )
     }
 
@@ -512,30 +651,8 @@ extension DCMDecoder {
     }
 
     private func parseDisplaySequenceItemsUnsafe(for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= dicomData.count else {
-            return []
-        }
-
-        let syntax = DicomTransferSyntax(uid: transferSyntaxUID) ?? .explicitVRLittleEndian
-        let valueLengthLimit: DicomSequenceValueParser.ValueLengthLimit?
-        if tag == .voiLUTSequence {
-            valueLengthLimit = Self.voiLUTValueLengthLimit
-        } else {
-            valueLengthLimit = nil
-        }
-        return (try? DicomSequenceValueParser.parseItems(
-            in: dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: activeCharacterSet,
-            valueLengthLimit: valueLengthLimit,
-            parentContext: contextualVRContextUnsafe(), parentSequenceTag: tag.rawValue
-        )) ?? []
+        let limit: DicomSequenceValueParser.ValueLengthLimit? = if tag == .voiLUTSequence { Self.voiLUTValueLengthLimit } else { nil }
+        return sequenceItemsUnsafe(for: tag, valueLengthLimit: limit, context: contextualVRContextUnsafe())
     }
 
     static func voiLUTValueLengthLimit(
@@ -610,7 +727,7 @@ extension DCMDecoder {
         } else {
             sampleIndex = pixelIndex * descriptor.samplesPerPixel + sample
         }
-        let byteOffset = descriptor.frameOffsets[frame] + sampleIndex * descriptor.bytesPerSample
+        let byteOffset = descriptor.frameBitOffset(frame) / 8 + sampleIndex * descriptor.bytesPerSample
         guard byteOffset >= 0,
               byteOffset + descriptor.bytesPerSample <= dicomData.count else {
             return nil

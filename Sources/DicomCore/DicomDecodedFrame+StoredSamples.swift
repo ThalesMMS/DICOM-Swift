@@ -80,6 +80,24 @@ extension DicomDecodedFrame {
             return bytes
         }
     }
+
+    /// The stored values of a one-sample frame, signed ones with their sign; nil for a color frame.
+    func storedGrayValues() -> [Int]? {
+        let signed = metadata.pixelRepresentation == 1
+        switch pixels {
+        case .gray8:
+            return storedSampleData().map { signed ? Int(Int8(bitPattern: $0)) : Int($0) }
+        case .gray16:
+            return storedSampleData().withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                (0..<bytes.count / 2).map { index in
+                    let pattern = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self))
+                    return signed ? Int(Int16(bitPattern: pattern)) : Int(pattern)
+                }
+            }
+        case .rgb8, .rgb16:
+            return nil
+        }
+    }
 }
 
 /// PS3.5 8.1.1: only Bits Stored bits, ending at High Bit, belong to a sample; any others in the allocated

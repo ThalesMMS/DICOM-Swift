@@ -92,6 +92,9 @@ internal final class PixelInterpretationTagHandler: TagHandler {
         addInfo: (Int, String?) -> Void,
         addInfoInt: (Int, Int) -> Void
     ) -> Bool {
+        // An empty number leaves the default: its 2 bytes would be those of the next element (issue #4386).
+        if parser.currentElementLength < 2, tag != Tag.photometricInterpretation.rawValue { return true }
+
         // Process based on specific tag type
         switch tag {
         case Tag.samplesPerPixel.rawValue:

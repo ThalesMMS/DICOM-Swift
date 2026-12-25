@@ -42,8 +42,9 @@ extension DicomWebClient {
                                            requester: String? = nil) async throws -> DicomWebWorkitemResponse {
         try await worklistRequest(.post, path: ["workitems", uid, "cancelrequest"], query: requester.map { [.init(name: "requester", value: $0)] } ?? [], attributes: information)
     }
-    public func searchWorkitems(_ parameters: DicomWebSearchParameters = .init()) async throws -> DicomWebWorkitemResponse {
-        try await worklistRequest(.get, path: ["workitems"], query: parameters.queryItems())
+    public func searchWorkitems(_ parameters: DicomWebSearchParameters = .init(),
+                                accept: String = "application/dicom+json") async throws -> DicomWebWorkitemResponse {
+        try await worklistRequest(.get, path: ["workitems"], query: parameters.queryItems(), accept: accept)
     }
     public func subscribe(_ uid: String, subscriber: String, deletionLock: Bool = false,
                           filter: String? = nil) async throws -> DicomWebSubscriptionResponse {
@@ -82,10 +83,15 @@ extension DicomWebClient {
         if !response.body.isEmpty {
             let type = response.headers.dicomWebHeaderValue("Content-Type") ?? ""
             let mediaType = type.split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces).lowercased()
-            if mediaType == "application/dicom+json" { sets = try DicomJSONCodec.decode(response.body).map(\.dataSet) }
+            if mediaType == "application/dicom+json" {
+                // Text outside ASCII without (0008,0005) is declared ISO_IR 192, so the caller can write the workitem.
+                var options = DicomJSONCodec.DecodingOptions()
+                options.declaresUnicodeCharacterSet = true
+                sets = try DicomJSONCodec.decode(response.body, options: options).map(\.dataSet)
+            }
             else if mediaType == "multipart/related" {
                 sets = try DicomWebMultipartStreamParser.parts(from: response.body, contentType: type, limits: configuration.multipartLimits).map {
-                    try DicomNativeXMLCodec.decode($0.body).dataSet
+                    try DicomNativeXMLCodec.decode($0.body).dataSet.declaringUnicodeCharacterSetForText()
                 }
             }
         }

@@ -65,6 +65,30 @@ final class DicomJ2KChromaSubsamplingTests: XCTestCase {
         XCTAssertTrue(dataBacked.metadata.isLossy)
     }
 
+    /// Issue #3846: a native file written from JPEG 2000 frames under a YBR label takes the label of the decoded samples:
+    /// YBR_FULL when the codestream applies no colour transform, RGB when it does.
+    func test_decompression_labelsTheSamplesAsTheCodestreamLeavesThem() async throws {
+        let plain = try Self.object(codestream: Self.codestream422, photometric: "YBR_FULL_422")
+        let descriptor = DicomCompressedFrameDescriptor(
+            transferSyntaxUID: DicomTransferSyntax.jpeg2000Lossless.rawValue, rows: Self.height, columns: Self.width,
+            bitsAllocated: 8, bitsStored: 8, highBit: 7, pixelRepresentation: 0, samplesPerPixel: 3,
+            photometricInterpretation: "RGB", planarConfiguration: 0)
+        let rgb = Data((0..<(Self.width * Self.height * 3)).map { UInt8($0 * 7 % 251) })
+        let transformed = try await DicomJ2KSwiftBackend().encode(DicomFrameEncodeRequest(
+            frame: DicomCodecDecodedFrame(buffer: .owned(rgb), width: Self.width, height: Self.height, bitsPerSample: 8, componentCount: 3),
+            descriptor: descriptor, targetTransferSyntaxUID: DicomTransferSyntax.jpeg2000Lossless.rawValue, intent: .reversible))
+        let mislabelled = try Self.object(codestream: transformed, photometric: "YBR_FULL")
+
+        for (source, expected) in [(plain, "YBR_FULL"), (mislabelled, "RGB")] {
+            let stored = try await DicomDecodedFrameReader(decoder: DCMDecoder(data: source)).frame(at: 0).storedSampleData()
+            let output = try DCMDecoder(data: try await DicomTranscoder().transcode(
+                source, to: .explicitVRLittleEndian, intent: .reversible))
+            XCTAssertEqual(output.photometricInterpretation, expected)
+            let written = try await DicomDecodedFrameReader(decoder: output).frame(at: 0).storedSampleData()
+            XCTAssertEqual(written, stored)
+        }
+    }
+
     func test_otherSubsamplingShapes_keepTheirRefusal() async throws {
         let cases: [(String, Data, String, String)] = [
             ("4:2:0", Self.codestream420, "YBR_FULL_422", "component 1 is subsampled 2x2"),

@@ -124,7 +124,7 @@ extension DicomTranscoder {
         }
 
         let encapsulation = try Self.encapsulate(fragments: fragments)
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
         dataSet.remove(.extendedOffsetTable)
         dataSet.remove(.extendedOffsetTableLengths)
         if let offsets = encapsulation.extendedOffsetTable,
@@ -327,7 +327,7 @@ extension DicomTranscoder {
             start = end
         }
         let encapsulation = try Self.encapsulate(fragments: fragments, emptyBasicOffsetTable: true)
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
         dataSet.remove(.extendedOffsetTable)
         dataSet.remove(.extendedOffsetTableLengths)
         dataSet.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(encapsulation.pixelData)))

@@ -305,6 +305,44 @@ final class DicomJPEGSwiftBackendTests: XCTestCase {
         XCTAssertEqual(decoded.buffer.data.count, 128)
     }
 
+    /// Issue #3442: a 12-bit codestream under Bits Stored 10 or 11 (gdcmData D_CLUNIE_RG2/RG3/XA1_JPLY) left the own
+    /// backend for the floating-point native decoder, one step from libjpeg on about 1 % of the samples. It now
+    /// decodes as its Bits Stored 12 twin, in the IJG integer arithmetic, and the frame keeps the declared value.
+    func test_twelveBitCodestreamUnderNarrowerBitsStored_decodesAsItsTwelveBitTwin() async throws {
+        let width = 19, height = 11
+        var stored = Data()
+        for value in Self.gray12(width, height) { stored.append(UInt8((value >> 2) & 0xFF)); stored.append(UInt8(value >> 10)) }
+        let extended = Self.descriptor(.jpegExtended, width: width, height: height, bitsStored: 12, samples: 1, photometric: "MONOCHROME2")
+        let frame = DicomCodecDecodedFrame(buffer: .owned(stored), width: width, height: height, bitsPerSample: 12, componentCount: 1)
+        let encoded = try await DicomJPEGSwiftBackend().encode(DicomFrameEncodeRequest(
+            frame: frame, descriptor: extended, targetTransferSyntaxUID: extended.transferSyntaxUID, intent: .irreversible(quality: 0.9)))
+        XCTAssertEqual(try DicomJPEGFrameInspector.inspect(encoded).precision, 12)
+        let twin = try await DicomDecodedFrameReader(decoder: try DCMDecoder(data: try dicomFile(
+            jpeg: encoded, syntax: .jpegExtended, width: width, height: height, bitsStored: 12, samples: 1,
+            photometric: "MONOCHROME2"))).frameExecution(at: 0, environment: [:])
+        for bitsStored in [10, 11] {
+            let file = try dicomFile(jpeg: encoded, syntax: .jpegExtended, width: width, height: height, bitsStored: bitsStored,
+                                     samples: 1, photometric: "MONOCHROME2")
+            let narrower = try await DicomDecodedFrameReader(decoder: try DCMDecoder(data: file)).frameExecution(at: 0, environment: [:])
+            XCTAssertEqual(narrower.backendIdentifier, "jpegswift", "Bits Stored \(bitsStored)")
+            XCTAssertEqual(narrower.frame.pixels, twin.frame.pixels, "Bits Stored \(bitsStored)")
+            XCTAssertEqual(narrower.frame.metadata.bitsStored, bitsStored)
+            XCTAssertEqual(narrower.frame.metadata.bitsAllocated, 16)
+        }
+        // Colour and the 8-bit Baseline process keep their refusals; encoding still takes 8 or 12 bits only.
+        let colour = DicomCompressedFrameDescriptor(
+            transferSyntaxUID: DicomTransferSyntax.jpegExtended.rawValue, rows: height, columns: width, bitsAllocated: 16,
+            bitsStored: 10, highBit: 9, pixelRepresentation: 0, samplesPerPixel: 3, photometricInterpretation: "RGB",
+            planarConfiguration: 0)
+        XCTAssertThrowsError(try DicomJPEGSwiftBackend.validateDescriptor(colour, operation: .decode))
+        let narrower = Self.descriptor(.jpegExtended, width: width, height: height, bitsStored: 10, samples: 1, photometric: "MONOCHROME2")
+        XCTAssertNoThrow(try DicomJPEGSwiftBackend.validateDescriptor(narrower, operation: .decode))
+        XCTAssertThrowsError(try DicomJPEGSwiftBackend.validateDescriptor(narrower, operation: .encode))
+        XCTAssertThrowsError(try DicomJPEGSwiftBackend.validateDescriptor(
+            Self.descriptor(.jpegBaseline, width: width, height: height, bitsStored: 10, samples: 1, photometric: "MONOCHROME2"),
+            operation: .decode))
+    }
+
     func test_signedLosslessWithWiderCodestream_keepsItsSignedPrecision() async throws {
         let words: [UInt16] = [0x8000, 0xFFFF, 0, 1, 0x7FFF]
         let full = Self.descriptor(.jpegLossless, width: 5, height: 1, bitsStored: 16, samples: 1, photometric: "MONOCHROME2")
@@ -395,10 +433,10 @@ final class DicomJPEGSwiftBackendTests: XCTestCase {
         XCTAssertFalse(clean.diagnostics.contains { $0.code == .codestreamProfileMismatch || $0.code == .invalidCodestream || $0.code == .codestreamPayloadUnverified })
         let corrupt = DicomJPEGFrameValidator.validate(try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: try dicomFile(jpeg: jpeg, syntax: .jpegBaseline, width: width, height: height, bitsStored: 8, samples: 1, photometric: "MONOCHROME2"))), frame: badTables, transferSyntax: .jpegBaseline)
         XCTAssertTrue(corrupt.diagnostics.contains { $0.code == .invalidCodestream })
-        // Arithmetic coding is an explicit refusal of the inspector.
-        var arithmetic = jpeg
-        if let sof = jpeg.range(of: Data([0xFF, 0xC0])) { arithmetic[sof.lowerBound + 1] = 0xC9 }
-        XCTAssertThrowsError(try DicomJPEGFrameInspector.inspect(arithmetic)) { XCTAssertEqual($0 as? DicomJPEGFrameInspector.Failure, .unsupportedProcess) }
+        // A differential frame (SOF5, hierarchical JPEG) is an explicit refusal of the inspector; SOF9, SOF10 and SOF11 are parsed since #3394.
+        var differential = jpeg
+        if let sof = jpeg.range(of: Data([0xFF, 0xC0])) { differential[sof.lowerBound + 1] = 0xC5 }
+        XCTAssertThrowsError(try DicomJPEGFrameInspector.inspect(differential)) { XCTAssertEqual($0 as? DicomJPEGFrameInspector.Failure, .unsupportedProcess) }
     }
 
     // MARK: - DICOM pipeline and rollout

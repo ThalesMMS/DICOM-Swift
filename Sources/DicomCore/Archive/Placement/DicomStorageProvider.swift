@@ -71,6 +71,16 @@ public protocol DicomStorageProvider: Sendable {
     func get(_ locator: String, to destination: URL, expectedSHA256: String,
              isCancelled: @Sendable () -> Bool) async throws -> DicomStorageObjectInfo
     func list(prefix: String) async throws -> [DicomStorageObjectInfo]
+    /// Whether the object is there, without reading its content. False has the meaning of a nil `head`.
+    func exists(_ locator: String) async throws -> Bool
+    /// The locators of `list(prefix:)`, without reading the content of any object.
+    func listLocators(prefix: String) async throws -> [String]
     func delete(_ locator: String, authorization: DicomDeleteAuthorization) async throws
     func reachability() async -> DicomProviderReachability
+}
+
+/// For a provider whose `head` and `list` read no content.
+public extension DicomStorageProvider {
+    func exists(_ locator: String) async throws -> Bool { try await head(locator) != nil }
+    func listLocators(prefix: String) async throws -> [String] { try await list(prefix: prefix).map(\.locator) }
 }

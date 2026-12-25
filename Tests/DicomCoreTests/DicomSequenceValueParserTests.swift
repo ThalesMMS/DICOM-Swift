@@ -181,6 +181,37 @@ final class DicomSequenceValueParserTests: XCTestCase {
         XCTAssertEqual(parsedItem.dataSet.string(for: codeValueTag), "CHEST")
     }
 
+    /// PS3.5 6.2.2: a standard sequence written as UN has Implicit VR Little Endian items, at the root and in an item
+    /// (issue #4388). A value that cannot be read as items stays UN.
+    func test_standardSequenceWrittenAsUN_isASequence() throws {
+        func opaque(_ value: Data) -> Data {
+            elementHeader(procedureCodeSequenceTag, vr: "UN", length: UInt32(value.count), uses32BitLength: true) + value
+        }
+        let items = item(explicitValue: implicitElement(codeValueTag, value: "CHEST"))
+        let following = element(DicomTag.patientName.rawValue, vr: "PN", value: "Doe^Jane")
+
+        let root = try DicomDataSetParser.dataSet(from: opaque(items) + following)
+        XCTAssertEqual(root[procedureCodeSequenceTag]?.vr, .SQ)
+        XCTAssertEqual(root.sequenceItems(for: procedureCodeSequenceTag).first?[codeValueTag]?.stringValue, "CHEST")
+        XCTAssertEqual(root.string(for: .patientName), "Doe^Jane")
+
+        let nested = try DicomDataSetParser.dataSet(from: sequence(modifierSequenceTag, explicitValue: item(explicitValue: opaque(items))))
+        XCTAssertEqual(nested.sequenceItems(for: modifierSequenceTag).first?
+            .dataSet.sequenceItems(for: procedureCodeSequenceTag).first?[codeValueTag]?.stringValue, "CHEST")
+
+        // A system that only renames the VR leaves the items in Explicit VR.
+        let renamed = try DicomDataSetParser.dataSet(
+            from: opaque(item(explicitValue: element(codeValueTag, vr: "SH", value: "CHEST"))) + following)
+        XCTAssertEqual(renamed.sequenceItems(for: procedureCodeSequenceTag).first?[codeValueTag]?.stringValue, "CHEST")
+        XCTAssertEqual(renamed.string(for: .patientName), "Doe^Jane")
+
+        let unreadable = Data(items.dropLast(2)) // The item declares more bytes than the value has.
+        let kept = try DicomDataSetParser.dataSet(from: opaque(unreadable) + following)
+        XCTAssertEqual(kept[procedureCodeSequenceTag]?.vr, .UN)
+        XCTAssertEqual(kept[procedureCodeSequenceTag]?.value, .bytes(unreadable))
+        XCTAssertEqual(kept.string(for: .patientName), "Doe^Jane")
+    }
+
     func testImplicitVRUndefinedLengthUNParsesAsSequenceAndContinues() throws {
         let data = implicitElementHeader(privateUndefinedLengthUNTag, length: .max)
             + item(undefinedValue: implicitElement(codeValueTag, value: "PRIVATE"))

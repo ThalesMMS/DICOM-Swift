@@ -33,11 +33,14 @@ final class DicomRTStructureSetBuilderTests: XCTestCase {
                 .init(number: 1, referencedROINumber: 1, label: "FIRST", interpretedType: "PTV", interpreter: "PARITY",
                     identificationCode: code, therapeuticRoleTypeCode: code,
                     physicalProperties: [.init(name: "MEAN_EXCI_ENERGY", value: 75)]),
-                .init(number: 2, referencedROINumber: 1, label: "SECOND", interpretedType: "CTV", interpreter: "PARITY")])
+                .init(number: 2, referencedROINumber: 1, label: "SECOND", interpretedType: "CTV", interpreter: "PARITY")],
+            approvalStatus: "REJECTED", reviewDate: "20260102", reviewTime: "130000", reviewerName: "PARITY^REVIEWER")
         let data = DicomRTStructureSetBuilder.dataSet(from: model, studyInstanceUID: "2.25.1", seriesInstanceUID: "2.25.2")
         let parsed = try XCTUnwrap(DCMDecoder(data: DicomGeometryCorpusTests.bytes(data)).rtStructureSet)
         XCTAssertEqual(parsed, model)
         XCTAssertEqual(parsed.observations.count, 2)
+        XCTAssertEqual(parsed.approvalStatus, "REJECTED")
+        XCTAssertEqual(parsed.reviewerName, "PARITY^REVIEWER")
         XCTAssertEqual(parsed.observations.first?.physicalProperties.first?.units, "eV")
         XCTAssertEqual(parsed.roiContours.first?.contours.first?.sourcePixelPlanes, planes)
         XCTAssertTrue(DicomRTContourGeometryValidator.validate(parsed).diagnostics.contains { $0.code == .unknownGeometricType })
@@ -46,5 +49,34 @@ final class DicomRTStructureSetBuilderTests: XCTestCase {
         let roiItem = try XCTUnwrap(data.sequenceItems(for: 0x30060039).first?.dataSet)
         XCTAssertEqual(roiItem.sequenceItems(for: 0x3006004A).count, 1)
         XCTAssertFalse(roiItem.sequenceItems(for: 0x30060040)[0].dataSet.contains(0x3006004A))
+
+        // Issue #4388: the same object with its sequences written as UN.
+        let sequences = Set(data.elements.filter { $0.vr == .SQ }.map(\.tag))
+        XCTAssertTrue(sequences.isSuperset(of: [0x30060020, 0x30060039]))
+        for undefinedLength in [false, true] {
+            let opaque = try data.givingSequencesAsUN(sequences, undefinedLength: undefinedLength)
+            for transferSyntax in [DicomTransferSyntax.explicitVRLittleEndian, .explicitVRBigEndian] {
+                let file = try DicomDataSetWriter.part10Data(from: opaque, options: .init(transferSyntax: transferSyntax))
+                XCTAssertEqual(try DCMDecoder(data: file).rtStructureSet, model, "\(transferSyntax), undefined length: \(undefinedLength)")
+            }
+        }
+        // Items left in the Explicit VR of the file.
+        for transferSyntax in [DicomTransferSyntax.explicitVRLittleEndian, .explicitVRBigEndian] {
+            let renamed = try data.givingSequencesAsUN(sequences, undefinedLength: false, itemSyntax: transferSyntax)
+            let decoder = try DCMDecoder(data: DicomDataSetWriter.part10Data(from: renamed, options: .init(transferSyntax: transferSyntax)))
+            XCTAssertEqual(decoder.rtStructureSet, model, "\(transferSyntax), items in Explicit VR")
+            XCTAssertTrue(decoder.unreadableSequences.isEmpty)
+        }
+    }
+
+    func test_structureSetWithoutTheApprovalModule_hasNoStatus() throws {
+        let model = DicomRTStructureSet(sopInstanceUID: "2.25.4474", rois: [.init(number: 1, name: "ROI")], roiContours: [])
+        let data = DicomRTStructureSetBuilder.dataSet(from: model, studyInstanceUID: "2.25.1", seriesInstanceUID: "2.25.2")
+        for tag in [0x300E0002, 0x300E0004, 0x300E0005, 0x300E0008] { XCTAssertFalse(data.contains(tag)) }
+        let parsed = try XCTUnwrap(DCMDecoder(data: DicomGeometryCorpusTests.bytes(data)).rtStructureSet)
+        XCTAssertNil(parsed.approvalStatus)
+        XCTAssertNil(parsed.reviewDate)
+        XCTAssertNil(parsed.reviewTime)
+        XCTAssertNil(parsed.reviewerName)
     }
 }

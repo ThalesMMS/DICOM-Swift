@@ -18,12 +18,12 @@ public struct DicomPart10Rewriter: Sendable {
 
     /// Inspects UID identity and reference values in a Part 10 file.
     public func inspectUIDs(contentsOf url: URL) throws -> DicomPart10UIDInspection {
-        try inspectUIDs(in: DCMDecoder(contentsOf: url).dataSet)
+        try inspectUIDs(in: DCMDecoder(contentsOf: url, requiresImage: false).dataSetForWriting())
     }
 
     /// Inspects UID identity and reference values in in-memory Part 10 bytes.
     public func inspectUIDs(_ data: Data) throws -> DicomPart10UIDInspection {
-        try inspectUIDs(in: DCMDecoder(data: data).dataSet)
+        try inspectUIDs(in: DCMDecoder(data: data, requiresImage: false).dataSetForWriting())
     }
 
     /// Inspects UID identity and reference values in a decoded dataset.
@@ -47,7 +47,7 @@ public struct DicomPart10Rewriter: Sendable {
         uidValueReplacements: [String: String] = [:]
     ) throws -> DicomPart10RewriteResult {
         try rewrite(
-            decoder: DCMDecoder(contentsOf: url),
+            decoder: DCMDecoder(contentsOf: url, requiresImage: false),
             replacing: elements,
             removing: removedTags,
             uidValueReplacements: uidValueReplacements
@@ -62,19 +62,21 @@ public struct DicomPart10Rewriter: Sendable {
         uidValueReplacements: [String: String] = [:]
     ) throws -> DicomPart10RewriteResult {
         try rewrite(
-            decoder: DCMDecoder(data: data),
+            decoder: DCMDecoder(data: data, requiresImage: false),
             replacing: elements,
             removing: removedTags,
             uidValueReplacements: uidValueReplacements
         )
     }
 
-    /// Rewrites an already loaded decoder without parsing the source a second time.
+    /// Rewrites an already loaded decoder without parsing the source a second time. `textValueReplacements` gives every
+    /// Unlimited Text (UT) value equal to a key the value of that key, inside sequences too.
     public func rewrite(
         decoder: DCMDecoder,
         replacing elements: [DicomDataElement] = [],
         removing removedTags: Set<Int> = [],
-        uidValueReplacements: [String: String] = [:]
+        uidValueReplacements: [String: String] = [:],
+        textValueReplacements: [String: String] = [:]
     ) throws -> DicomPart10RewriteResult {
         for element in elements where Self.disallowedEditTags.contains(element.tag)
             || element.group == 0x0002 || element.element == 0 {
@@ -89,11 +91,20 @@ public struct DicomPart10Rewriter: Sendable {
             throw DicomPart10RewriteError.unsupportedTransferSyntax(sourceTransferSyntaxUID)
         }
 
-        let source = try DicomPart10PixelDataPreserver.dataSet(from: decoder)
+        try decoder.requireWholeDataSet()
+        let replacedTags = removedTags.union(elements.map(\.tag))
+        // Its UIDs cannot be replaced; an edit elsewhere keeps its bytes.
+        if uidValueReplacements.contains(where: { $0.key != $0.value }),
+           let unreadable = decoder.unreadableSequences.first(where: { !replacedTags.contains($0.tag) }) {
+            throw DicomPart10RewriteError.unreadableSequence(tag: unreadable.tag)
+        }
+        let source = try decoder.restoringUnreadableSequences(
+            in: DicomPart10PixelDataPreserver.dataSet(from: decoder), except: replacedTags)
         let sourcePixelBytes = source.element(for: .pixelData)?.bytesValue
         var rewritten = Self.rewriteUIDs(
             in: source,
-            replacements: uidValueReplacements
+            replacements: uidValueReplacements,
+            textReplacements: textValueReplacements
         )
         for element in elements {
             rewritten.set(element)
@@ -102,39 +113,72 @@ public struct DicomPart10Rewriter: Sendable {
             rewritten.remove(tag)
         }
 
-        let sourceImplementationClassUID = decoder.info(for: 0x0002_0012)
-        let sourceImplementationVersionName = decoder.info(for: 0x0002_0013)
-        let fileData = try DicomDataSetWriter.part10Data(
-            from: rewritten,
-            options: DicomPart10WriterOptions(
-                transferSyntax: transferSyntax,
-                mediaStorageSOPClassUID: rewritten.string(for: .sopClassUID),
-                mediaStorageSOPInstanceUID: rewritten.string(for: .sopInstanceUID),
-                implementationClassUID: sourceImplementationClassUID.isEmpty
-                    ? DicomDataSetWriter.defaultImplementationClassUID
-                    : sourceImplementationClassUID,
-                implementationVersionName: sourceImplementationVersionName.isEmpty
-                    ? "DICOMCORE_1"
-                    : sourceImplementationVersionName
-            )
+        // An object without SOP Common, such as a DICOMDIR, keeps the identity its File Meta gives (issue #3438).
+        func fileMeta(_ tag: Int) -> String? {
+            let value = decoder.info(for: tag)
+            return value.isEmpty ? nil : value
+        }
+        let mediaStorageSOPClassUID = rewritten.string(for: .sopClassUID) ?? fileMeta(0x0002_0002)
+        let mediaStorageSOPInstanceUID = rewritten.string(for: .sopInstanceUID) ?? fileMeta(0x0002_0003)
+        var options = DicomPart10WriterOptions(
+            transferSyntax: transferSyntax,
+            mediaStorageSOPClassUID: mediaStorageSOPClassUID,
+            mediaStorageSOPInstanceUID: mediaStorageSOPInstanceUID
         )
+        options.preamble = Self.preservedPreamble(of: decoder)
+        options.additionalFileMetaElements = Self.preservedFileMetaElements(of: decoder)
+        var fileData = try DicomDataSetWriter.part10Data(from: rewritten, options: options)
+        if mediaStorageSOPClassUID == DicomDirectoryWriter.mediaStorageDirectoryStorageSOPClassUID {
+            // The offsets of a DICOMDIR are byte positions: they follow the records to where the rewrite put them.
+            fileData = try DicomDirectoryWriter.relinkingRecordOffsets(in: fileData, from: decoder.dicomDataSnapshot())
+        }
 
-        let reopened = try DCMDecoder(data: fileData)
+        let reopened = try DCMDecoder(data: fileData, requiresImage: false)
         try Self.validate(
+            original: decoder,
             source: source,
             intended: rewritten,
+            mediaStorageSOPClassUID: mediaStorageSOPClassUID,
+            mediaStorageSOPInstanceUID: mediaStorageSOPInstanceUID,
             reopened: reopened,
             sourceTransferSyntaxUID: sourceTransferSyntaxUID,
             sourcePixelBytes: sourcePixelBytes,
             edits: elements,
             removedTags: removedTags,
-            uidValueReplacements: uidValueReplacements
+            uidValueReplacements: uidValueReplacements,
+            textValueReplacements: textValueReplacements
         )
         return DicomPart10RewriteResult(
             fileData: fileData,
             dataSet: reopened.dataSet,
             transferSyntax: transferSyntax
         )
+    }
+
+    /// The preamble of the source, nil for the header of a TIFF file: its offsets are byte positions of the source,
+    /// and the rewritten file is DICOM only (issue #4370).
+    private static func preservedPreamble(of decoder: DCMDecoder) -> Data? {
+        let preamble = Data(decoder.dicomDataSnapshot().prefix(128))
+        let tiffHeaders: [[UInt8]] = [[0x49, 0x49, 0x2A, 0], [0x4D, 0x4D, 0, 0x2A], [0x49, 0x49, 0x2B, 0], [0x4D, 0x4D, 0, 0x2B]]
+        return tiffHeaders.contains { preamble.starts(with: $0) } ? nil : preamble
+    }
+
+    /// The File Meta elements of the source that stay true of the rewritten file: the AEs that sent and received its
+    /// content (0002,0017) and (0002,0018), and the private information (0002,0102) with its creator (0002,0100), one
+    /// never without the other. Source Application Entity Title (0002,0016) names the AE that wrote or last updated
+    /// the content (PS3.10 7.1), which the one of the source did not do here (issue #4370).
+    private static func preservedFileMetaElements(of decoder: DCMDecoder) -> [DicomDataElement] {
+        func text(_ tag: Int, _ vr: DicomVR) -> DicomDataElement? {
+            let values = decoder.info(for: tag).dicomMultiValues
+            guard !values.isEmpty, let bytes = decoder.valueBytes(for: tag) else { return nil }
+            let value = DicomDataValue.strings(values)
+            return DicomDataElement(tag: tag, vr: vr, value: value, verbatimText: DicomVerbatimText(bytes: bytes, value: value))
+        }
+        var elements = [text(0x0002_0017, .AE), text(0x0002_0018, .AE)].compactMap { $0 }
+        if let creator = text(0x0002_0100, .UI), let information = decoder.valueBytes(for: 0x0002_0102), !information.isEmpty {
+            elements += [creator, DicomDataElement(tag: 0x0002_0102, vr: .OB, value: .bytes(information))]
+        }
+        return elements
     }
 
     /// Identity elements a rewrite may replace but never drop.
@@ -161,7 +205,8 @@ public struct DicomPart10Rewriter: Sendable {
 
     private static func rewriteUIDs(
         in dataSet: DicomDataSet,
-        replacements: [String: String]
+        replacements: [String: String],
+        textReplacements: [String: String]
     ) -> DicomDataSet {
         var result = DicomDataSet()
         for element in dataSet.elements {
@@ -173,7 +218,9 @@ public struct DicomPart10Rewriter: Sendable {
                     tag: element.tag,
                     vr: element.vr,
                     value: .sequence(items.map {
-                        DicomSequenceItem(dataSet: rewriteUIDs(in: $0.dataSet, replacements: replacements))
+                        DicomSequenceItem(dataSet: rewriteUIDs(
+                            in: $0.dataSet, replacements: replacements, textReplacements: textReplacements
+                        ))
                     }),
                     name: element.name
                 ))
@@ -184,6 +231,13 @@ public struct DicomPart10Rewriter: Sendable {
                     value: .strings(element.stringValues.map { replacements[$0] ?? $0 }),
                     name: element.name
                 ))
+            } else if element.vr == .UT, let text = element.stringValues.first, let replacement = textReplacements[text] {
+                result.set(DicomDataElement(
+                    tag: element.tag,
+                    vr: element.vr,
+                    value: .strings([replacement]),
+                    name: element.name
+                ))
             } else {
                 result.set(element)
             }
@@ -192,32 +246,36 @@ public struct DicomPart10Rewriter: Sendable {
     }
 
     private static func validate(
+        original: DCMDecoder,
         source: DicomDataSet,
         intended: DicomDataSet,
+        mediaStorageSOPClassUID: String?,
+        mediaStorageSOPInstanceUID: String?,
         reopened: DCMDecoder,
         sourceTransferSyntaxUID: String,
         sourcePixelBytes: Data?,
         edits: [DicomDataElement],
         removedTags: Set<Int>,
-        uidValueReplacements: [String: String]
+        uidValueReplacements: [String: String],
+        textValueReplacements: [String: String]
     ) throws {
         var preservationFailures = [DicomPart10PreservationFailure]()
+        let reopenedDataSet = try DicomPart10PixelDataPreserver.dataSet(from: reopened)
         if reopened.info(for: .transferSyntaxUID) != sourceTransferSyntaxUID {
             preservationFailures.append(.transferSyntax)
         }
         let editedTags = Set(edits.map(\.tag))
         if !editedTags.contains(DicomTag.sopClassUID.rawValue),
-           reopened.dataSet.string(for: .sopClassUID) != source.string(for: .sopClassUID) {
+           reopenedDataSet.string(for: .sopClassUID) != source.string(for: .sopClassUID) {
             preservationFailures.append(.sopClassUID)
         }
-        if reopened.info(for: 0x0002_0002) != intended.string(for: .sopClassUID) {
+        if let mediaStorageSOPClassUID, reopened.info(for: 0x0002_0002) != mediaStorageSOPClassUID {
             preservationFailures.append(.mediaStorageSOPClassUID)
         }
-        if reopened.info(for: 0x0002_0003) != intended.string(for: .sopInstanceUID) {
+        if let mediaStorageSOPInstanceUID, reopened.info(for: 0x0002_0003) != mediaStorageSOPInstanceUID {
             preservationFailures.append(.mediaStorageSOPInstanceUID)
         }
-        let reopenedPixels = try DicomPart10PixelDataPreserver.dataSet(from: reopened)
-            .element(for: .pixelData)?.bytesValue
+        let reopenedPixels = reopenedDataSet.element(for: .pixelData)?.bytesValue
         if reopenedPixels != sourcePixelBytes {
             preservationFailures.append(.pixelData(
                 beforeByteCount: sourcePixelBytes?.count,
@@ -228,10 +286,10 @@ public struct DicomPart10Rewriter: Sendable {
             throw DicomPart10RewriteError.preservationFailed(preservationFailures)
         }
 
-        guard uidValuesByPath(in: reopened.dataSet) == uidValuesByPath(in: intended) else {
+        guard uidValuesByPath(in: reopenedDataSet) == uidValuesByPath(in: intended) else {
             throw DicomPart10RewriteError.uidRoundTripFailed
         }
-        let reopenedUIDValues = collectUIDValueSet(in: reopened.dataSet)
+        let reopenedUIDValues = collectUIDValueSet(in: reopenedDataSet)
         let replacementUIDValues = Set(uidValueReplacements.values)
         for (original, replacement) in uidValueReplacements where
             replacement != original
@@ -240,13 +298,36 @@ public struct DicomPart10Rewriter: Sendable {
             throw DicomPart10RewriteError.replacedUIDRemains
         }
         for edit in edits {
-            guard let actual = reopened.dataSet.element(for: edit.tag),
+            guard let actual = reopenedDataSet.element(for: edit.tag),
                   actual.vr == edit.vr, actual.value == edit.value else {
                 throw DicomPart10RewriteError.editRoundTripFailed(tag: edit.tag)
             }
         }
-        for tag in removedTags where !editedTags.contains(tag) && reopened.dataSet.contains(tag) {
+        for tag in removedTags where !editedTags.contains(tag) && reopenedDataSet.contains(tag) {
             throw DicomPart10RewriteError.editRoundTripFailed(tag: tag)
+        }
+
+        let originalValues: DicomDataSet
+        let reopenedValues: DicomDataSet
+        do {
+            originalValues = try original.sourceValues()
+            reopenedValues = try reopened.sourceValues()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw DicomPart10RewriteError.preservationFailed([.unreadableDataSet])
+        }
+        let comparison = DicomPart10ValueComparison(
+            uidValueReplacements: uidValueReplacements,
+            ignoresDirectoryOffsets: mediaStorageSOPClassUID == DicomDirectoryWriter.mediaStorageDirectoryStorageSOPClassUID,
+            assumedSourceCharacterSet: original.assumedCharacterSet,
+            textValueReplacements: textValueReplacements
+        )
+        var changedTags = editedTags.union(removedTags)
+        // It describes the words the pixels were read as (issue #4516).
+        if DicomPart10PixelDataPreserver.readsTwelveBitAllocationAsWords(original) { changedTags.insert(DicomTag.bitsAllocated.rawValue) }
+        if let tag = comparison.firstChangedTag(from: originalValues, to: reopenedValues, ignoring: changedTags) {
+            throw DicomPart10RewriteError.preservationFailed([.element(tag: tag)])
         }
     }
 

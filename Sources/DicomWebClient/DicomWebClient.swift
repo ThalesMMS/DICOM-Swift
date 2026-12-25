@@ -778,9 +778,18 @@ public struct DicomWebClient: Sendable {
                     for offset in stride(from: 0, to: chunk.count, by: 16 * 1024) {
                         let start = chunk.index(chunk.startIndex, offsetBy: offset)
                         let end = chunk.index(start, offsetBy: min(16 * 1024, chunk.count - offset))
-                        for event in try Self.drainingAutoreleasedObjects({ try parser.feed(Data(chunk[start..<end])) }) {
-                            try await sink.receive(event)
+                        // The parts that ended before a failure in the same block are whole, and reach the sink first.
+                        var events: [DicomWebMultipartEvent] = []
+                        var failure: (any Error)?
+                        Self.drainingAutoreleasedObjects {
+                            do {
+                                try parser.feed(Data(chunk[start..<end]), into: &events)
+                            } catch {
+                                failure = error
+                            }
                         }
+                        for event in events { try await sink.receive(event) }
+                        if let failure { throw failure }
                     }
                 }
                 for event in try parser.finish() { try await sink.receive(event) }

@@ -18,3 +18,11 @@ package func dicomIsValidUID(_ uid: String) -> Bool {
         !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } && ($0 == "0" || !$0.hasPrefix("0"))
     }
 }
+
+/// A UID whose only fault can be a leading zero in a component, as equipment that builds its UIDs from dates and times
+/// writes them.
+func dicomIsUIDAllowingLeadingZeros(_ uid: String) -> Bool {
+    guard uid.utf8.count <= 64 else { return false }
+    let components = uid.split(separator: ".", omittingEmptySubsequences: false)
+    return components.count >= 2 && components.allSatisfy { !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
+}

@@ -8,6 +8,7 @@
 //  Thales Matheus Mendonça Santos — July 2026
 //
 
+import DicomCodecs
 import Foundation
 import XCTest
 @testable import DicomCore
@@ -379,6 +380,76 @@ final class DicomCodecWorkflowEngineTests: XCTestCase {
         XCTAssertTrue(selected.report.backends.contains {
             $0.identifier == "jlswift" && $0.role == .production
         })
+    }
+
+    // MARK: - Decoded comparison (issue #4342)
+
+    /// 16x8 RLE frames of one value each, or a fragment no decoder reads for nil.
+    private static func rleFile(frames: [UInt8?]) throws -> Data {
+        func number(_ tag: DicomTag, _ value: UInt) -> DicomDataElement { DicomDataElement(tag: tag.rawValue, vr: .US, value: .unsignedIntegers([value])) }
+        func text(_ tag: DicomTag, _ vr: DicomVR, _ value: String) -> DicomDataElement { DicomDataElement(tag: tag.rawValue, vr: vr, value: .strings([value])) }
+        var dataSet = DicomDataSet(elements: [
+            text(.sopClassUID, .UI, "1.2.840.10008.5.1.4.1.1.7.2"), text(.sopInstanceUID, .UI, "2.25.43420001"),
+            text(.studyInstanceUID, .UI, "2.25.43420002"), text(.seriesInstanceUID, .UI, "2.25.43420003"),
+            text(.modality, .CS, "OT"), text(.numberOfFrames, .IS, "\(frames.count)"), number(.rows, 8), number(.columns, 16),
+            number(.samplesPerPixel, 1), text(.photometricInterpretation, .CS, "MONOCHROME2"), number(.bitsAllocated, 8),
+            number(.bitsStored, 8), number(.highBit, 7), number(.pixelRepresentation, 0)
+        ])
+        let fragments = try frames.map { value in
+            try value.map { try DicomRLECodec.encodeFrame(Data(repeating: $0, count: 128), width: 16, height: 8, samplesPerPixel: 1, bytesPerSample: 1) }
+                ?? Data([0, 0])
+        }
+        DicomTranscoder.replaceEncapsulatedPixelData(in: &dataSet, with: try DicomTranscoder.encapsulate(fragments: fragments))
+        return try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: .rleLossless))
+    }
+
+    func test_decodedComparison_acceptsEqualFramesAndRefusesADifferenceOrAnotherCount() async throws {
+        let source = try Self.rleFile(frames: [10, 20, 30])
+        let equal = try await engine.decodesToTheSameSamples(source, Self.rleFile(frames: [10, 20, 30]), environment: [:])
+        XCTAssertTrue(equal)
+        let lastDiffers = try await engine.decodesToTheSameSamples(source, Self.rleFile(frames: [10, 20, 31]), environment: [:])
+        XCTAssertFalse(lastDiffers)
+        for frames: [UInt8?] in [[10, 20], [10, 20, 30, 30]] {
+            let otherCount = try await engine.decodesToTheSameSamples(source, Self.rleFile(frames: frames), environment: [:])
+            XCTAssertFalse(otherCount, "\(frames.count) frames")
+        }
+    }
+
+    /// The frame after the difference cannot be decoded: reaching it would be an error and not a refusal.
+    func test_decodedComparison_stopsAtTheFirstDifference() async throws {
+        let accepted = try await engine.decodesToTheSameSamples(
+            Self.rleFile(frames: [10, 20, nil]), Self.rleFile(frames: [10, 21, 30]), environment: [:])
+        XCTAssertFalse(accepted)
+        do {
+            _ = try await engine.decodesToTheSameSamples(
+                Self.rleFile(frames: [10, 20, nil]), Self.rleFile(frames: [10, 20, 30]), environment: [:])
+            XCTFail("the damaged frame was accepted")
+        } catch DicomCodecWorkflowError.corruptFrame(let index, _) {
+            XCTAssertEqual(index, 2)
+        }
+    }
+
+    func test_lossyConversion_isComparedByTheShapeOfItsFrames() async throws {
+        let result = try await engine.transcode(Self.rleFile(frames: [10, 20, 30]), to: .jpegBaseline,
+                                                intent: .irreversible(quality: 0.9), environment: [:])
+        XCTAssertEqual(result.report.artifact?.comparisonMode, "decoded-shape")
+        XCTAssertEqual(result.report.artifact?.comparisonPassed, true)
+        XCTAssertEqual(DicomDecodedFrameReader(decoder: try DCMDecoder(data: result.data)).frameCount, 3)
+    }
+
+    /// The last progress report comes when the conversion is written, before the comparison.
+    func test_cancellationDuringTheDecodedComparison_endsTheConversion() async throws {
+        let engine = DicomCodecWorkflowEngine(), source = try Self.rleFile(frames: [10, 20, 30])
+        let conversion = Task {
+            try await engine.transcode(source, to: .explicitVRLittleEndian, environment: [:], destinationURL: nil, progress: { progress in
+                guard progress.framesCompleted == progress.frameCount else { return }
+                withUnsafeCurrentTask { task in if let task { task.cancel() } }
+            })
+        }
+        do {
+            _ = try await conversion.value
+            XCTFail("the cancelled conversion was returned")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
     }
 
     private static let fixturesDirectory = URL(fileURLWithPath: #filePath)

@@ -16,6 +16,27 @@ final class DicomStudyPackageReaderTests: StudyPackageTestCase {
         let url = try zip(manifest([entry("A", data: data)]), payloads: [("A", data)], first: false)
         assertError(.manifestNotFirst) { try DicomStudyPackageReader(url: url) }
     }
+    func test_firstEntryNotTheManifest_refusedWithoutReadingTheOthers() throws {
+        let data = Data([1])
+        // The second name is invalid: reaching it would give that error instead.
+        let url = try zip(manifest([]), payloads: [("A", data), ("../B", data)], first: false)
+        assertError(.manifestNotFirst) { try DicomStudyPackageReader(url: url) }
+        var entriesRead = 0
+        assertError(.manifestNotFirst) {
+            try DicomStudyPackageReader(url: url, isCancelled: { entriesRead += 1; return false })
+        }
+        XCTAssertEqual(entriesRead, 0)
+    }
+    func test_cancellationWhileReadingEntries_stops() throws {
+        let data = Data([1])
+        let names = (0..<50).map { "F\($0)" }
+        let url = try zip(manifest(names.map { entry($0, data: data) }), payloads: names.map { ($0, data) })
+        var entriesRead = 0
+        assertError(.cancelled) {
+            try DicomStudyPackageReader(url: url, isCancelled: { entriesRead += 1; return entriesRead == 3 })
+        }
+        XCTAssertEqual(entriesRead, 3)
+    }
     func test_selectiveRead_ignoresOtherCorruptionAndVerifyListsIt() throws {
         let data = Data(repeating: 12, count: 150_000)
         let url = try zip(manifest([entry("GOOD", data: data), entry("BAD", data: data)]), payloads: [("GOOD", data), ("BAD", Data(repeating: 13, count: data.count))])

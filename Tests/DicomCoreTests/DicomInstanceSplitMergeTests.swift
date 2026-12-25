@@ -141,6 +141,38 @@ final class DicomInstanceSplitMergeTests: XCTestCase {
         }
     }
 
+    /// Issue #4572: a sequence with an item longer than what is left of it was written empty in the derived objects.
+    func test_aDamagedSequence_refusesTheMergeAndTheSplitNamingItsTag() throws {
+        let reference = DicomDataElement(tag: 0x0008_1140, vr: .SQ, value: .sequence([
+            DicomSequenceItem(dataSet: DicomDataSet(elements: [
+                DicomDataElement(tag: 0x0008_1155, vr: .UI, value: .strings(["2.25.45720001"]))
+            ]))
+        ]))
+        let whole = try (1...2).map {
+            try DicomStructuralFixtures.ctSlice(index: $0, position: [0, 0, Double($0)], extra: [reference])
+        }
+        XCTAssertEqual(try DicomInstanceMerger().merge(whole).frameCount, 2)
+        let damagedSlice = try DicomPart10RewriterTests.damagingFirstItem(of: whole[1])
+        XCTAssertThrowsError(try DicomInstanceMerger().merge([whole[0], damagedSlice])) {
+            guard case .unreadable(let index, let reason)? = $0 as? DicomInstanceMerger.MergeError else { return XCTFail("\($0)") }
+            XCTAssertEqual(index, 1)
+            XCTAssertTrue(reason.contains("(0008,1140)"), reason)
+        }
+
+        func damagedFrames(_ tag: Int) throws -> Data {
+            let source = try DicomStructuralFixtures.multiframeSecondaryCapture(frames: 2)
+            var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: source))
+            dataSet.set(DicomDataElement(tag: tag, vr: .SQ, value: reference.value))
+            return try DicomPart10RewriterTests.damagingFirstItem(of: DicomDataSetWriter.part10Data(from: dataSet))
+        }
+        XCTAssertThrowsError(try DicomInstanceSplitter().split(damagedFrames(0x0008_1140))) {
+            guard case .unreadable(let reason)? = $0 as? DicomInstanceSplitter.SplitError else { return XCTFail("\($0)") }
+            XCTAssertTrue(reason.contains("(0008,1140)"), reason)
+        }
+        // The split writes this one anew.
+        XCTAssertEqual(try DicomInstanceSplitter().split(damagedFrames(0x0008_2112)).instances.count, 2)
+    }
+
     func test_split_secondaryCaptureFramesNativeAndEncapsulated() throws {
         let source = try DicomStructuralFixtures.multiframeSecondaryCapture(frames: 3, bitsAllocated: 16)
         let ids = DicomInstanceSplitter.Identifiers(seriesInstanceUID: "2.25.23269960", sopInstanceUIDs: ["2.25.23269961", "2.25.23269962", "2.25.23269963"])
@@ -194,6 +226,10 @@ final class DicomInstanceSplitMergeTests: XCTestCase {
             do { _ = try DicomInstanceSplitter().split(data, identifiers: identifiers); return nil } catch let error as DicomInstanceSplitter.SplitError { return error } catch { XCTFail("\(error)"); return nil }
         }
         XCTAssertEqual(failure(Data([1, 2, 3])), .notPart10)
+        // A Number of Frames the fragments cannot hold is refused before an identifier is made for each frame.
+        encapsulated.set(DicomDataElement(tag: DicomTag.numberOfFrames.rawValue, vr: .IS, value: .strings(["999999999999"])))
+        XCTAssertEqual(failure(try DicomDataSetWriter.part10Data(from: encapsulated, options: .init(transferSyntax: .jpegBaseline))),
+                       .pixelDataSizeMismatch(expected: 999_999_999_999, actual: 2))
         XCTAssertEqual(failure(try DicomStructuralFixtures.ctSlice(index: 1)), .unsupportedSOPClass("1.2.840.10008.5.1.4.1.1.2"))
         XCTAssertEqual(failure(try DicomStructuralFixtures.multiframeSecondaryCapture(frames: 1)), .singleFrame)
         XCTAssertEqual(failure(source, identifiers: .init(seriesInstanceUID: "2.25.1", sopInstanceUIDs: ["2.25.2"])), .invalidIdentifiers("expected 3 SOP Instance UIDs"))

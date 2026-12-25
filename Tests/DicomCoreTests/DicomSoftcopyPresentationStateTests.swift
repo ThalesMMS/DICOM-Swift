@@ -156,6 +156,44 @@ final class DicomSoftcopyPresentationStateTests: XCTestCase {
         }
     }
 
+    func test_voiLUTFunction_roundTripsWithTheWindowsOfEachItem() throws {
+        let window = DicomDisplayWindow(settings: .init(center: 40, width: 400), explanation: nil, source: .dicom(index: 0))
+        let descriptor = try XCTUnwrap(DicomLUTDescriptor(storedEntryCount: 3, firstMappedValue: 0, bitsPerEntry: 16))
+        let table = DicomLookupTable(descriptor: descriptor, explanation: nil, lutType: nil, data: [0, 32000, 65535])
+        let functions: [DicomVOILUTFunction] = [.sigmoid, .linearExact, .linear]
+        var profiles = functions.map { DicomDisplayTransformProfile(windows: [window], voiLUTFunction: $0) }
+        profiles.append(DicomDisplayTransformProfile(voiLUTs: [table], voiLUTFunction: .sigmoid))
+        let selections = profiles.enumerated().map { index, profile in
+            DicomPresentationVOISelection(
+                referencedImages: [DicomPresentationReferencedImage(referencedSOPClassUID: "1.2.840.10008.5.1.4.1.1.1.2",
+                                                                    referencedSOPInstanceUID: "2.25.4124.\(index)")],
+                displayTransformProfile: profile
+            )
+        }
+
+        let data = try DicomGrayscalePresentationStateBuilder.part10Data(
+            referencedSeries: [], graphicAnnotations: [], options: .init(voiSelections: selections))
+
+        let decoder = try DCMDecoder(data: data)
+        // Its absence means LINEAR, and a VOI LUT has no function.
+        XCTAssertEqual(decoder.dataSet.sequenceItems(for: .softcopyVOILUTSequence).map {
+            $0.dataSet.string(for: .voiLUTFunction)?.trimmingCharacters(in: .whitespaces)
+        }, ["SIGMOID", "LINEAR_EXACT", nil, nil])
+        XCTAssertEqual(decoder.grayscalePresentationState?.voiSelections.map(\.displayTransformProfile.voiLUTFunction),
+                       functions + [.linear])
+
+        let items = [DicomPresentationBlendingItem.Position.underlying, .superimposed].map {
+            DicomPresentationBlendingItem(position: $0, studyInstanceUID: "2.25.1", referencedSeries: [],
+                                          voiSelections: [selections[0]])
+        }
+        let blending = try DicomGrayscalePresentationStateBuilder.part10Data(
+            referencedSeries: [], graphicAnnotations: [],
+            options: .init(kind: .blending, blendingItems: items, relativeOpacity: 0.5))
+        XCTAssertEqual(try DCMDecoder(data: blending).grayscalePresentationState?.blendingItems.map {
+            $0.voiSelections.first?.displayTransformProfile.voiLUTFunction
+        }, [.sigmoid, .sigmoid])
+    }
+
     func test_presentationLUT_roundTripsPackedEightBitAndReadsLegacyWords() throws {
         for count in [3, 4] {
             let entries = Array([UInt16(0), 64, 128, 255].prefix(count))
@@ -304,6 +342,29 @@ final class DicomSoftcopyPresentationStateTests: XCTestCase {
         }
     }
 
+    /// A PET slope and a window dragged on screen have more digits than the 16 characters of a DS (issue #4186).
+    func test_grayscaleBuilder_valuesWithMoreDigitsThanDSHolds_areRounded() throws {
+        let slope = 0.30000000000000004
+        let dataSet = try DicomGrayscalePresentationStateBuilder.dataSet(
+            referencedSeries: [DicomPresentationReferencedSeries(seriesInstanceUID: "2.25.418601", images: [
+                DicomPresentationReferencedImage(referencedSOPClassUID: "1.2.840.10008.5.1.4.1.1.128",
+                                                 referencedSOPInstanceUID: "2.25.418602")
+            ])],
+            graphicAnnotations: [],
+            options: .init(displayTransformProfile: DicomDisplayTransformProfile(
+                rescaleParameters: .init(intercept: -1.0 / 3, slope: slope),
+                windows: [DicomDisplayWindow(settings: WindowSettings(center: 1000.0 / 3, width: 2000.0 / 3),
+                                             explanation: nil, source: .dicom(index: 0))]
+            ))
+        )
+        let parsed = try XCTUnwrap(
+            try DCMDecoder(data: DicomDataSetWriter.part10Data(from: dataSet)).grayscalePresentationState
+        ).displayTransformProfile
+        XCTAssertEqual(parsed.rescaleParameters.slope, slope, accuracy: 1e-12)
+        XCTAssertEqual(parsed.rescaleParameters.intercept, -1.0 / 3, accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(parsed.windows.first).settings.center, 1000.0 / 3, accuracy: 1e-9)
+    }
+
     func test_referencedSeries_rejectsEmptyUIDAndPreservesValidUID() throws {
         for uid in ["", " \n\0"] {
             XCTAssertThrowsError(try DicomPresentationReferencedSeries(seriesInstanceUID: uid, images: [])) { error in
@@ -365,6 +426,25 @@ final class DicomSoftcopyPresentationStateTests: XCTestCase {
         XCTAssertEqual(palette.green, [255, 170, 85, 0])
         XCTAssertEqual(palette.blue, [0, 255, 255, 0])
         XCTAssertFalse(state.diagnostics.contains { $0.code == "invalid-pseudo-color-palette" })
+    }
+
+    func test_pseudoColorSoftcopyPresentationState_decodesEightBitEntriesInWords() throws {
+        var dataSet = try DCMDecoder(data: presentationStateData(
+            sopClassUID: DicomGrayscalePresentationState.pseudoColorStorageSOPClassUID,
+            includesPalette: true
+        )).dataSet
+        let tables: [(Int, [UInt8])] = [
+            (0x0028_1201, [0, 85, 170, 255]), (0x0028_1202, [255, 170, 85, 0]), (0x0028_1203, [0, 255, 255, 0])
+        ]
+        for (tag, values) in tables {
+            dataSet.set(DicomDataElement(tag: tag - 0x100, vr: .US, value: .unsignedIntegers([4, 0, 8])))
+            dataSet.set(DicomDataElement(tag: tag, vr: .OW, value: .bytes(Data(values.flatMap { [$0, 0] }))))
+        }
+
+        let state = try XCTUnwrap(DCMDecoder(data: DicomDataSetWriter.part10Data(from: dataSet)).grayscalePresentationState)
+
+        let palette = try XCTUnwrap(state.paletteColorLookupTable)
+        XCTAssertEqual([palette.red, palette.green, palette.blue], tables.map { $0.1 })
     }
 
     func test_pseudoColorSoftcopyPresentationState_missingPaletteReportsDiagnostic() throws {
@@ -481,6 +561,37 @@ final class DicomSoftcopyPresentationStateTests: XCTestCase {
         XCTAssertTrue(state.diagnostics.contains { $0.code == "invalid-compound-graphic" })
     }
 
+    /// Written as LO: the writer refuses a DS that is not a number, and both are read as text.
+    func test_graphicDataTextThatIsNotANumber_leavesOutThePointsOfItsGraphicWhole() throws {
+        func graphicData(_ values: [String]) throws -> [[Double]] {
+            func text(_ tag: DicomTag, _ values: [String], _ vr: DicomVR = .CS) -> DicomDataElement {
+                DicomDataElement(tag: tag.rawValue, vr: vr, value: .strings(values))
+            }
+            func sequence(_ tag: DicomTag, _ elements: [DicomDataElement]) -> DicomDataElement {
+                DicomDataElement(tag: tag.rawValue, vr: .SQ,
+                                 value: .sequence([DicomSequenceItem(dataSet: DicomDataSet(elements: elements))]))
+            }
+            let data = try presentationStateData(
+                sopClassUID: DicomGrayscalePresentationState.colorStorageSOPClassUID, includesPalette: false
+            ) { dataSet in
+                dataSet.set(sequence(.graphicAnnotationSequence, [
+                    text(.graphicLayer, ["MEASUREMENTS"]),
+                    sequence(.graphicObjectSequence, [text(.graphicType, ["POLYLINE"]), text(.graphicData, values, .LO)]),
+                    sequence(.compoundGraphicSequence, [
+                        DicomDataElement(tag: DicomTag.compoundGraphicInstanceID.rawValue, vr: .UL, value: .unsignedIntegers([1])),
+                        text(.compoundGraphicUnits, ["PIXEL"]), text(.compoundGraphicType, ["MULTILINE"]),
+                        text(.graphicData, values, .LO)
+                    ])
+                ]))
+            }
+            let annotation = try XCTUnwrap(try DCMDecoder(data: data).grayscalePresentationState?.graphicAnnotations.first)
+            return annotation.graphicObjects.map(\.graphicData) + annotation.compoundGraphics.map(\.graphicData)
+        }
+
+        XCTAssertEqual(try graphicData(["1", "2", "x", "4", "5", "6"]), [[], []])
+        XCTAssertEqual(try graphicData(["1", "2.5", "3", "4"]), [[1, 2.5, 3, 4], [1, 2.5, 3, 4]])
+    }
+
     private func presentationStateData(
         sopClassUID: String,
         includesPalette: Bool,
@@ -586,7 +697,9 @@ final class DicomSoftcopyPresentationStateTests: XCTestCase {
 
 extension DicomSoftcopyPresentationStateTests {
     /// A 4×4 overlay with one set bit at Overlay Origin (2,3), used as the bitmap shutter of `shutterGroup`.
-    private func bitmapShutterState(overlayGroup: Int, shutterGroup: Int) throws -> DicomGrayscalePresentationState {
+    private func bitmapShutterState(
+        overlayGroup: Int, shutterGroup: Int?, activationLayer: String? = nil
+    ) throws -> DicomGrayscalePresentationState {
         let base = overlayGroup << 16
         let data = try presentationStateData(sopClassUID: "1.2.840.10008.5.1.4.1.1.11.1", includesPalette: false) { dataSet in
             dataSet.set(DicomDataElement(tag: base | 0x0010, vr: .US, value: .unsignedIntegers([4])))
@@ -596,6 +709,10 @@ extension DicomSoftcopyPresentationStateTests {
             dataSet.set(DicomDataElement(tag: base | 0x0100, vr: .US, value: .unsignedIntegers([1])))
             dataSet.set(DicomDataElement(tag: base | 0x0102, vr: .US, value: .unsignedIntegers([0])))
             dataSet.set(DicomDataElement(tag: base | 0x3000, vr: .OW, value: .bytes(Data([0x01, 0x00]))))
+            if let activationLayer {
+                dataSet.set(DicomDataElement(tag: base | 0x1001, vr: .CS, value: .strings([activationLayer])))
+            }
+            guard let shutterGroup else { return }
             dataSet.set(DicomDataElement(tag: 0x0018_1600, vr: .CS, value: .strings(["BITMAP"])))
             dataSet.set(DicomDataElement(tag: 0x0018_1623, vr: .US, value: .unsignedIntegers([UInt(shutterGroup)])))
             dataSet.set(DicomDataElement(tag: 0x0018_1622, vr: .US, value: .unsignedIntegers([0])))
@@ -610,6 +727,23 @@ extension DicomSoftcopyPresentationStateTests {
         XCTAssertEqual(bitmap.originRow, 1, "Overlay Origin is 1-based; the shutter carries it 0-based")
         XCTAssertEqual(bitmap.originColumn, 2)
         XCTAssertFalse(state.diagnostics.contains { $0.code.contains("shutter") }, "\(state.diagnostics)")
+    }
+
+    /// The marks of a state in an overlay plane are not drawn, and nothing said so.
+    func test_overlayPlaneWithAnActivationLayer_isReportedUnlessItIsTheShutter() throws {
+        func diagnostics(shutterGroup: Int?, activationLayer: String?) throws -> [String] {
+            let state = try bitmapShutterState(
+                overlayGroup: 0x6000, shutterGroup: shutterGroup, activationLayer: activationLayer
+            )
+            XCTAssertEqual(state.shutters.count, shutterGroup == nil ? 0 : 1)
+            return state.diagnostics.filter { $0.code == "overlay-plane-not-rendered" }.map(\.message)
+        }
+        let activated = try diagnostics(shutterGroup: nil, activationLayer: "MARKS")
+        XCTAssertEqual(activated.count, 1)
+        XCTAssertTrue(activated.first?.contains("6000") == true)
+        XCTAssertEqual(try diagnostics(shutterGroup: nil, activationLayer: nil), [])
+        XCTAssertEqual(try diagnostics(shutterGroup: 0x6000, activationLayer: nil), [])
+        XCTAssertEqual(try diagnostics(shutterGroup: 0x6000, activationLayer: "MARKS"), [])
     }
 
     func test_bitmapShutter_oddOrOutOfRangeOverlayGroupIsIgnoredWithADiagnostic() throws {

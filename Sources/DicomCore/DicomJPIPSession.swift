@@ -46,6 +46,15 @@ public actor DicomJPIPSession: Equatable {
         closeOperation = close
     }
 
+    /// Keeps the channel of a response from its header, before anything else of it is looked at: a request that is
+    /// cancelled or refused from there on has a channel to close.
+    func opened(channelHeader: String, close: @escaping @Sendable (String) async throws -> Void) {
+        let fields = channelHeader.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let cid = fields.first(where: { $0.hasPrefix("cid=") })?.dropFirst(4), !cid.isEmpty else { return }
+        channelID = String(cid)
+        closeOperation = close
+    }
+
     func receive(_ messages: [DicomJPIPMessage]) throws -> DicomJPIPDatabinCache {
         for message in messages { try cache.insert(message) }
         return cache

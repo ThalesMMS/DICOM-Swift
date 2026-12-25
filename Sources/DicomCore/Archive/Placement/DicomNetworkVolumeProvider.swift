@@ -56,6 +56,12 @@ public final class DicomNetworkVolumeProvider: DicomStorageProvider, StoragePart
     public func list(prefix: String) async throws -> [DicomStorageObjectInfo] {
         try await checked { try await local.list(prefix: prefix) }
     }
+    public func exists(_ locator: String) async throws -> Bool {
+        try await checked { try await local.exists(locator) }
+    }
+    public func listLocators(prefix: String) async throws -> [String] {
+        try await checked { try await local.listLocators(prefix: prefix) }
+    }
     func discardPartial(_ locator: String) async throws {
         try await checked { try await local.discardPartial(locator) }
     }

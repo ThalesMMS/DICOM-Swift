@@ -54,4 +54,14 @@ final class DicomWebMediaTypeNegotiatorTests: XCTestCase {
         XCTAssertEqual(selection.transferSyntaxUID, DicomTransferSyntax.jpeg2000Lossless.rawValue)
         XCTAssertTrue(selection.isMultipart)
     }
+
+    /// Issue #3429: a frame stored in a retired JPEG syntax is served as the JPEG codestream it is.
+    func test_rawFrameSelection_retiredJPEGSyntax_isServedAsJPEG() throws {
+        for syntax in [DicomTransferSyntax.jpegSpectralSelection, .jpegFullProgression, .jpegExtendedArithmetic,
+                       .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic, .jpegLosslessArithmetic] {
+            let selection = try DicomWebMediaTypeNegotiator.rawFrameSelection(accept: "multipart/*", transferSyntax: syntax, isCompressed: true)
+            XCTAssertEqual(selection.mediaType, "image/jpeg", syntax.rawValue)
+            XCTAssertEqual(selection.transferSyntaxUID, syntax.rawValue)
+        }
+    }
 }

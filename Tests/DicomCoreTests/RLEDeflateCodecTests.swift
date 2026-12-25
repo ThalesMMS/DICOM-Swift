@@ -417,7 +417,7 @@ final class RLEDeflateCodecTests: XCTestCase {
         }
     }
 
-    func test_deflatedYBRFull422_preservesNativeBytesAndDecodesRGB8() async throws {
+    func test_deflatedYBRFull422_preservesNativeBytesAndDecodesAsTheNativeFrames() async throws {
         let packed8 = Data([0, 255, 128, 128, 76, 150, 85, 255, 16, 200, 128, 128, 100, 180, 255, 64])
         let transcoder = DicomTranscoder()
         for bits in [8, 16] {
@@ -445,13 +445,58 @@ final class RLEDeflateCodecTests: XCTestCase {
                 if bits == 8 {
                     let reference = try DCMDecoder(data: source)
                     let expected = try (0..<2).map { try reference.displayRGBPixelBuffer(frame: $0).rgbData }
-                    XCTAssertEqual(try decodedFrames(object), expected)
                     XCTAssertEqual(Array(expected[0].prefix(6)), [0, 0, 0, 255, 255, 255])
+                    // Issue #4536: Y, Cb and Cr as coded, converted once for display.
+                    XCTAssertEqual(try decodedFrames(object), try decodedFrames(source))
+                    XCTAssertEqual(try displayedFrames(object), expected)
                 }
             }
         }
         XCTAssertNil(DicomDeflatedFrameCodec.frameByteCount(rows: 1, columns: 3, samplesPerPixel: 3,
                                                            bitsAllocated: 8, photometricInterpretation: "YBR_FULL_422"))
+    }
+
+    /// Issue #4536: YBR_FULL_422 travels between its native form and the fragments without loss, and the encoders that
+    /// take RGB samples only get them converted.
+    func test_fragmentYBRFull422_isLosslessToAndFromNativeAndKeepsItsColoursInJPEG() async throws {
+        let template = try fixture(rows: 8, columns: 16, frames: 2, samples: 3, bits: 8, signed: false,
+                                   photometric: "YBR_FULL_422", planar: 0)
+        // A ramp of luma over one strong colour: chroma subsampling loses nothing.
+        var packed = Data()
+        for pair in 0..<2 * 8 * 8 {
+            let luma = UInt8(80 + pair % 64)
+            packed.append(contentsOf: [luma, luma + 1, 90, 200])
+        }
+        var dataSet = try DCMDecoder(data: template.object).dataSet
+        dataSet.set(.init(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(packed)))
+        let native = try DicomDataSetWriter.part10Data(from: dataSet)
+        let shown = try displayedFrames(native)
+        let transcoder = DicomTranscoder(), engine = DicomCodecWorkflowEngine()
+        let fragments: [DicomTransferSyntax] = [Self.deflatedFrames, .encapsulatedUncompressedExplicitVRLittleEndian]
+        for syntax in fragments {
+            let encoded = try await transcoder.transcode(native, to: syntax, intent: .reversible)
+            XCTAssertEqual(try displayedFrames(encoded), shown, syntax.rawValue)
+            var lossless = [try await engine.decodesToTheSameSamples(native, encoded, environment: [:])]
+            let others: [DicomTransferSyntax] = [.explicitVRLittleEndian, .rleLossless] + fragments.filter { $0 != syntax }
+            for destination in others {
+                let output = try await transcoder.transcode(encoded, to: destination, intent: .reversible)
+                lossless.append(try await engine.decodesToTheSameSamples(encoded, output, environment: [:]))
+                XCTAssertEqual(try displayedFrames(output), shown, "\(syntax.rawValue) to \(destination.rawValue)")
+            }
+            XCTAssertEqual(lossless, [true, true, true, true], syntax.rawValue)
+
+            let intent = DicomEncodingIntent.irreversible(quality: 0.95)
+            let whole = try await transcoder.transcode(encoded, to: .jpegBaseline, intent: intent)
+            let streamed = try await transcoder.execute(
+                try transcoder.plan(encoded, to: .jpegBaseline, intent: intent), source: encoded).data
+            for jpeg in [whole, try XCTUnwrap(streamed)] {
+                // The DCT decoder delivers RGB.
+                for (frame, expected) in zip(try decodedFrames(jpeg), shown) {
+                    let difference = zip(frame, expected).map { abs(Int($0) - Int($1)) }.max() ?? .max
+                    XCTAssertLessThanOrEqual(difference, 8, syntax.rawValue)
+                }
+            }
+        }
     }
 
     // MARK: - Dataset deflate
@@ -575,6 +620,16 @@ final class RLEDeflateCodecTests: XCTestCase {
     /// Synchronous frame read from an async test body (the async overload would otherwise be chosen).
     private static func frame(_ reader: DicomDecodedFrameReader, _ index: Int) throws -> DicomDecodedFrame {
         try reader.frame(at: index)
+    }
+
+    /// Every frame as the toolkit converts it for display.
+    private func displayedFrames(_ data: Data) throws -> [Data] {
+        let decoder = try DCMDecoder(data: data)
+        let reader = DicomDecodedFrameReader(decoder: decoder)
+        return try (0..<max(1, reader.frameCount)).map { index -> Data in
+            let frame: DicomDecodedFrame = try reader.frame(at: index)
+            return try decoder.displayRGB8(decodedFrame: frame)
+        }
     }
 
     private func decodedFrames(_ data: Data) throws -> [Data] {

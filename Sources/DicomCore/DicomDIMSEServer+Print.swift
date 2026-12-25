@@ -121,7 +121,7 @@ actor DicomPrintAssociationState {
         case DicomNetworkUID.basicGrayscaleImageBoxSOPClass, DicomNetworkUID.basicColorImageBoxSOPClass:
             allowed = [0x2020_0010, 0x2020_0020, 0x2020_0030, 0x2020_0040, 0x2020_0110, 0x2020_0111,
                        0x2130_00C0, 0x2050_0500, 0x2010_0120, 0x2010_0130]
-        case DicomNetworkUID.basicAnnotationBoxSOPClass: allowed = [0x2030_0010, 0x2030_0020]
+        case DicomNetworkUID.basicAnnotationBoxSOPClass: allowed = [0x0008_0005, 0x2030_0010, 0x2030_0020]
         case DicomNetworkUID.presentationLUTSOPClass: allowed = [0x2050_0010, 0x2050_0020]
         default: allowed = []
         }

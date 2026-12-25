@@ -59,17 +59,11 @@ public enum DicomPrintPreview {
 
 func printConfiguredPixelSpacing(_ film: DicomFilmBox, meta: String,
                                  configuration: DicomPrinterConfiguration?) throws -> (row: Double, column: Double)? {
-    guard let printer = configuration?.configuration(for: meta) else { return nil }
-    let resolution = film.requestedResolutionID ?? printer.string(for: 0x2010_0054)
-    guard let item = printer.sequenceItems(for: 0x2000_00A8).map(\.dataSet).first(where: {
-        $0.string(for: 0x2010_0010) == film.imageDisplayFormat
-            && $0.string(for: 0x2010_0040) == film.orientation.rawValue
-            && $0.string(for: 0x2010_0050) == film.filmSizeID
-            && (resolution == nil || $0.string(for: 0x2010_0052) == resolution)
-    }), let value = item.string(for: 0x2010_0376) else { return nil }
-    let values = value.split(separator: "\\").compactMap { Double($0) }
-    guard values.count == 2, values.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+    guard let configuration,
+          let item = configuration.displayFormat(filmBox: film, metaSOPClassUID: meta),
+          !item.strings(for: DicomPrintTag.printerPixelSpacing).isEmpty else { return nil }
+    guard let spacing = configuration.printerPixelSpacing(filmBox: film, metaSOPClassUID: meta) else {
         throw DicomFilmCompositionError.invalidParameter("Configured Printer Pixel Spacing")
     }
-    return (values[0], values[1])
+    return (spacing[0], spacing[1])
 }

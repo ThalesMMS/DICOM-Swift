@@ -70,7 +70,7 @@ final class DicomDataSetTests: XCTestCase {
         XCTAssertEqual(time?.fractionalSeconds ?? 0, 0.250, accuracy: 0.0001)
 
         let dateTime = dataSet.dateTime(for: acquisitionDateTime)
-        XCTAssertEqual(dateTime?.date.year, 2026)
+        XCTAssertEqual(dateTime?.date?.year, 2026)
         XCTAssertEqual(dateTime?.time?.hour, 14)
         XCTAssertEqual(dateTime?.timeZoneOffsetMinutes, -180)
 

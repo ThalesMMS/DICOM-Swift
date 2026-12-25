@@ -368,7 +368,7 @@ private extension DicomIngestCoordinator {
             batch[index].result = .init(record: records[index]!, classification: batch[index].classification, durability: achieved)
         }
         var conflicts = Set(records.values.filter(\.isConflict).map(\.path))
-        if !conflicts.isEmpty {
+        if !conflicts.isEmpty, !registrar.retainsConflicts {
             // Issue #2530: all conflicts published together must survive this batch's retention round.
             DicomConflictRetention.enforce(in: root.appendingPathComponent(".conflicts"),
                                           preserving: conflicts, fileSystem: fileSystem)

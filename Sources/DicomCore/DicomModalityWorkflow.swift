@@ -12,7 +12,12 @@ import Foundation
 public enum DicomWorkflowTag {
     public static let accessionNumber = 0x0008_0050
     public static let modality = 0x0008_0060
+    public static let referencedStudySequence = 0x0008_1110
+    public static let referencedPatientSequence = 0x0008_1120
+    public static let procedureCodeSequence = 0x0008_1032
+    public static let patientBirthDate = 0x0010_0030
     public static let requestedProcedureDescription = 0x0032_1060
+    public static let scheduledProtocolCodeSequence = 0x0040_0008
     public static let scheduledProcedureStepSequence = 0x0040_0100
     public static let scheduledStationAETitle = 0x0040_0001
     public static let scheduledProcedureStepStartDate = 0x0040_0002
@@ -29,6 +34,9 @@ public enum DicomWorkflowTag {
     public static let performedProcedureStepStatus = 0x0040_0252
     public static let performedProcedureStepID = 0x0040_0253
     public static let performedProcedureStepDescription = 0x0040_0254
+    public static let performedProcedureTypeDescription = 0x0040_0255
+    public static let performedProtocolCodeSequence = 0x0040_0260
+    public static let performedSeriesSequence = 0x0040_0340
     public static let commentsOnPerformedProcedureStep = 0x0040_0280
     public static let scheduledStepAttributesSequence = 0x0040_0270
     public static let requestedProcedureID = 0x0040_1001
@@ -68,6 +76,9 @@ public struct DicomModalityWorklistQuery: Equatable, Sendable {
         DicomDataSet(elements: [
             workflowString(DicomTag.patientName.rawValue, .PN, patientName),
             workflowString(DicomTag.patientID.rawValue, .LO, patientID),
+            workflowString(DicomWorkflowTag.patientBirthDate, .DA, nil),
+            workflowString(DicomTag.patientSex.rawValue, .CS, nil),
+            workflowString(DicomTag.studyInstanceUID.rawValue, .UI, nil),
             workflowString(DicomWorkflowTag.accessionNumber, .SH, accessionNumber),
             workflowString(DicomWorkflowTag.requestedProcedureID, .SH, nil),
             workflowString(DicomWorkflowTag.requestedProcedureDescription, .LO, nil),
@@ -81,7 +92,7 @@ public struct DicomModalityWorklistQuery: Equatable, Sendable {
                     workflowString(DicomWorkflowTag.scheduledProcedureStepID, .SH, scheduledProcedureStepID)
                 ])
             ])
-        ])
+        ]).declaringCharacterSetForText()
     }
 }
 
@@ -147,19 +158,26 @@ public struct DicomModalityWorklistItem: Equatable, Sendable {
             .joined(separator: " - ")
     }
 
+    /// The item of the Scheduled Step Attributes Sequence of an MPPS N-CREATE (PS3.4 Table F.7.2-1). Study
+    /// Instance UID and the attributes of type 2 are present even when empty.
     public var scheduledStepAttributesDataSet: DicomDataSet {
-        DicomDataSet(elements: [
+        let attributes: [DicomDataElement] = [
             workflowString(DicomTag.studyInstanceUID.rawValue, .UI, dataSet.string(for: DicomTag.studyInstanceUID)),
+            workflowSequence(DicomWorkflowTag.referencedStudySequence, []),
             workflowString(DicomWorkflowTag.accessionNumber, .SH, accessionNumber),
             workflowString(DicomWorkflowTag.requestedProcedureID, .SH, requestedProcedureID),
             workflowString(DicomWorkflowTag.requestedProcedureDescription, .LO, requestedProcedureDescription),
+            workflowString(DicomWorkflowTag.scheduledProcedureStepDescription, .LO, scheduledProcedureStepDescription),
+            workflowSequence(DicomWorkflowTag.scheduledProtocolCodeSequence, []),
+            workflowString(DicomWorkflowTag.scheduledProcedureStepID, .SH, scheduledProcedureStepID)
+        ]
+        let schedule: [DicomDataElement] = [
             workflowString(DicomWorkflowTag.scheduledStationAETitle, .AE, scheduledStationAETitle),
             workflowString(DicomWorkflowTag.scheduledProcedureStepStartDate, .DA, scheduledProcedureStepStartDate),
             workflowString(DicomWorkflowTag.scheduledProcedureStepStartTime, .TM, scheduledProcedureStepStartTime),
-            workflowString(DicomWorkflowTag.modality, .CS, modality),
-            workflowString(DicomWorkflowTag.scheduledProcedureStepDescription, .LO, scheduledProcedureStepDescription),
-            workflowString(DicomWorkflowTag.scheduledProcedureStepID, .SH, scheduledProcedureStepID)
-        ].filter { !$0.isEmptyValue })
+            workflowString(DicomWorkflowTag.modality, .CS, modality)
+        ].filter { !$0.isEmptyValue }
+        return DicomDataSet(elements: attributes + schedule)
     }
 }
 
@@ -203,23 +221,43 @@ public struct DicomMPPSCreateRequest: Equatable, Sendable {
         self.worklistItem = worklistItem
     }
 
+    /// The N-CREATE attribute list (PS3.4 Table F.7.2-1). The attributes of type 2 are present even when empty,
+    /// the Performed Series Sequence included: no series exists yet when the step starts.
     public var dataSet: DicomDataSet {
+        let patient = worklistItem?.dataSet
+        // Type 1: without a scheduled ID, the end of the SOP Instance UID gives one that a retry repeats.
+        let stepID = performedProcedureStepID?.dicomWorkflowNilIfBlank
+            ?? worklistItem?.scheduledProcedureStepID?.dicomWorkflowNilIfBlank
+            ?? String(sopInstanceUID.suffix(16))
         var elements: [DicomDataElement] = [
+            workflowString(DicomTag.patientName.rawValue, .PN, worklistItem?.patientName),
+            workflowString(DicomTag.patientID.rawValue, .LO, worklistItem?.patientID),
+            workflowString(DicomWorkflowTag.patientBirthDate, .DA, patient?.string(for: DicomWorkflowTag.patientBirthDate)),
+            workflowString(DicomTag.patientSex.rawValue, .CS, patient?.string(for: DicomTag.patientSex)),
+            workflowSequence(DicomWorkflowTag.referencedPatientSequence, []),
+            workflowString(DicomWorkflowTag.modality, .CS, worklistItem?.modality),
+            workflowString(DicomTag.studyID.rawValue, .SH, nil),
             workflowString(DicomWorkflowTag.performedProcedureStepStatus, .CS, status.rawValue),
             workflowString(DicomWorkflowTag.performedStationAETitle, .AE, performedStationAETitle),
             workflowString(DicomWorkflowTag.performedStationName, .SH, performedStationName),
             workflowString(DicomWorkflowTag.performedLocation, .SH, performedLocation),
-            workflowString(DicomWorkflowTag.performedProcedureStepID, .SH, performedProcedureStepID ?? worklistItem?.scheduledProcedureStepID),
+            workflowString(DicomWorkflowTag.performedProcedureStepID, .SH, stepID),
             workflowString(DicomWorkflowTag.performedProcedureStepDescription, .LO, performedProcedureStepDescription ?? worklistItem?.scheduledProcedureStepDescription),
+            workflowString(DicomWorkflowTag.performedProcedureTypeDescription, .LO, nil),
+            workflowSequence(DicomWorkflowTag.procedureCodeSequence, []),
             workflowString(DicomWorkflowTag.performedProcedureStepStartDate, .DA, startDate),
-            workflowString(DicomWorkflowTag.performedProcedureStepStartTime, .TM, startTime)
-        ].filter { !$0.isEmptyValue }
+            workflowString(DicomWorkflowTag.performedProcedureStepStartTime, .TM, startTime),
+            workflowString(DicomWorkflowTag.performedProcedureStepEndDate, .DA, nil),
+            workflowString(DicomWorkflowTag.performedProcedureStepEndTime, .TM, nil),
+            workflowSequence(DicomWorkflowTag.performedProtocolCodeSequence, []),
+            workflowSequence(DicomWorkflowTag.performedSeriesSequence, [])
+        ]
         if let worklistItem {
             elements.append(workflowSequence(DicomWorkflowTag.scheduledStepAttributesSequence, [
                 worklistItem.scheduledStepAttributesDataSet
             ]))
         }
-        return DicomDataSet(elements: elements)
+        return DicomDataSet(elements: elements).declaringCharacterSetForText()
     }
 }
 
@@ -248,7 +286,22 @@ public struct DicomMPPSUpdateRequest: Equatable, Sendable {
             workflowString(DicomWorkflowTag.performedProcedureStepEndDate, .DA, endDate),
             workflowString(DicomWorkflowTag.performedProcedureStepEndTime, .TM, endTime),
             workflowString(DicomWorkflowTag.commentsOnPerformedProcedureStep, .ST, comments)
-        ].filter { !$0.isEmptyValue })
+        ].filter { !$0.isEmptyValue }).declaringCharacterSetForText()
+    }
+}
+
+/// The answer of an MPPS SCP to an N-SET of a step that is already COMPLETED or DISCONTINUED: status 0x0110 with
+/// Error ID 0xA710 (PS3.4 F.7.2.2.2). When the N-SET repeats one whose answer was lost, the step has the state it set.
+public struct DicomPerformedProcedureStepClosedError: LocalizedError, Equatable, Sendable {
+    /// Error Comment (0000,0902), the peer's own text.
+    public var errorComment: String?
+
+    public init(errorComment: String? = nil) {
+        self.errorComment = errorComment
+    }
+
+    public var errorDescription: String? {
+        "The performed procedure step is already completed or discontinued and may no longer be updated."
     }
 }
 

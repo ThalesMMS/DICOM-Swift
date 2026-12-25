@@ -1100,10 +1100,11 @@ public struct J2KDecoder: Sendable {
         // fallback (correct pixels, full-decode cost) is gone.
         if level >= 0 && level < N {
             let halvings = N - level
-            let factor = 1 << halvings
-            let outW = (metadata.width + factor - 1) / factor
-            let outH = (metadata.height + factor - 1) / factor
-            pipeline.outputDimensions = (width: outW, height: outH)
+            // The corners are divided on the reference grid (T.800 Eq. B-14), so an image offset counts (#3848).
+            func reduced(_ position: Int) -> Int { EncoderPipeline.ceilDivIntegerOrigin(position, 1 << halvings) }
+            let (x, y) = metadata.imageOffset
+            pipeline.outputDimensions = (width: reduced(x + metadata.width) - reduced(x),
+                                         height: reduced(y + metadata.height) - reduced(y))
         }
         return try await pipeline.decode(data)
     }

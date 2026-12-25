@@ -69,6 +69,34 @@ final class DicomDIMSEServerAuthorizationTests: XCTestCase, @unchecked Sendable 
         XCTAssertTrue(calls.contains { $0.kind == .instance && $0.id == instanceUID })
         XCTAssertFalse(calls.contains { $0.kind == .workitem })
     }
+    /// 0xA702 is a status of C-GET and C-MOVE: a refused normalized request is not authorized, and one whose policy or
+    /// audit fails is a processing failure.
+    func test_normalizedRequest_isNotAuthorizedWhenRefusedAndFailsWithoutPolicyOrAudit() async throws {
+        let uid = DicomNetworkUID.modalityPerformedProcedureStepSOPClass
+        let create = DicomDIMSECommandSet(affectedSOPClassUID: uid, commandField: DicomDIMSECommandField.nCreateRQ,
+            messageID: 1, commandDataSetType: DicomDIMSECommandDataSetType.hasDataSet, affectedSOPInstanceUID: "2.25.4782")
+        let set = DicomDIMSECommandSet(requestedSOPClassUID: uid, commandField: DicomDIMSECommandField.nSetRQ,
+            messageID: 1, commandDataSetType: DicomDIMSECommandDataSetType.hasDataSet, requestedSOPInstanceUID: "2.25.4782")
+        let denying = AuthorizationTestPolicy()
+        await denying.deny("2.25.4782")
+        let unavailable = AuthorizationTestPolicy()
+        await unavailable.setUnavailable()
+        let cases: [(policy: AuthorizationTestPolicy, audit: DicomAuditRecorder?, status: UInt16)] = [
+            (denying, nil, 0x0124), (unavailable, nil, 0x0110),
+            (AuthorizationTestPolicy(), DicomAuditRecorder(sinks: [], policy: .failClosed), 0x0110)
+        ]
+        for (command, state) in [(create, "IN PROGRESS"), (set, "COMPLETED")] {
+            for (policy, audit, status) in cases {
+                let wire = try A2Transport(uid: uid, commands: [
+                    (command, .init(elements: [a2String(0x00400252, .CS, state)]))
+                ])
+                try DicomDIMSEServer(configuration: .init(aeTitle: "ISIS"), mpps: A2MPPSProvider(),
+                    peerPrincipalResolver: { _, _, _ in authorizationPrincipal() }, authorizer: policy, audit: audit)
+                    .handleAssociation(using: wire)
+                XCTAssertEqual(try wire.commands().last?.status, status, state)
+            }
+        }
+    }
     func test_commitmentReportAuthorization_usesReferencedInstance() async throws {
         let uid = DicomNetworkUID.storageCommitmentPushModelSOPClass
         let instanceUID = "2.25.2416.2"

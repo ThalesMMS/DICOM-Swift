@@ -47,7 +47,7 @@ enum RepresentationFixture {
                            availability: DicomArchiveRepresentation.Availability = .stored("opaque")) throws
         -> DicomArchiveRepresentation {
         let request = try DicomStoreRequest(part10Data: bytes)
-        let set = try DCMDecoder(data: bytes).dataSet
+        let set = try DCMDecoder(data: bytes, requiresImage: false).dataSet
         let hash = DicomArchiveRepresentation.hash(bytes)
         return .init(kind: kind, sourceSOPInstanceUID: source?.sourceSOPInstanceUID ?? request.sopInstanceUID,
             representationSOPInstanceUID: request.sopInstanceUID, transferSyntax: request.transferSyntax,

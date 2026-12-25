@@ -42,6 +42,70 @@ final class DicomAnonymizerTests: XCTestCase {
                        "audit must not log original PHI values")
     }
 
+    /// Issue #4364: the tables of a PALETTE COLOR image in Implicit VR, whose VR the file does not give.
+    func test_rewrite_keepsThePaletteTablesOfAnImplicitVRFile() throws {
+        var dataSet = Self.makeNativeDataSet(pixelBytes: Data([1, 0, 2, 0, 3, 0, 4, 0]))
+        dataSet.set(DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings(["PALETTE COLOR"])))
+        var tables: [Data] = []
+        for index in 0..<3 {
+            tables.append(Data((0..<512).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ index) }))
+            dataSet.set(DicomDataElement(tag: 0x0028_1101 + index, vr: .US, value: .unsignedIntegers([256, 0, 16])))
+            dataSet.set(DicomDataElement(tag: 0x0028_1201 + index, vr: .OW, value: .bytes(tables[index])))
+        }
+        let source = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: .implicitVRLittleEndian))
+
+        let output = try DicomAnonymizer().rewrite(source).fileData
+
+        let written = try DicomDataSetParser.dataSet(from: output, startingAt: DicomPart10FileMetaParser.parse(output).dataSetOffset,
+                                                     transferSyntax: .implicitVRLittleEndian)
+        XCTAssertEqual((0..<3).map { written[0x0028_1201 + $0]?.bytesValue }, tables)
+    }
+
+    /// Issue #3437, PS3.10 7.1: the de-identified file names the implementation that wrote it, not the source's.
+    func test_rewrite_sourceWrittenByAnotherImplementation_carriesTheWriterIdentityInFileMeta() throws {
+        let source = try DicomDataSetWriter.part10Data(
+            from: Self.makeNativeDataSet(pixelBytes: Data([1, 0, 2, 0, 3, 0, 4, 0])),
+            options: DicomPart10WriterOptions(
+                mediaStorageSOPClassUID: DicomDataSetWriter.defaultSecondaryCaptureImageStorageSOPClassUID,
+                mediaStorageSOPInstanceUID: "2.25.12360001",
+                implementationClassUID: "2.25.3437000099",
+                implementationVersionName: "SOURCE_1"
+            )
+        )
+
+        let decoder = try Self.open(DicomAnonymizer().rewrite(source).fileData)
+
+        XCTAssertEqual(decoder.info(for: 0x0002_0012), DicomDataSetWriter.fileMetaImplementation.classUID)
+        XCTAssertEqual(decoder.info(for: 0x0002_0013), DicomDataSetWriter.fileMetaImplementation.versionName)
+    }
+
+    /// Issue #4370: what the source's header says of where it comes from is not in the de-identified file.
+    func test_rewrite_leavesTheHeaderOfTheSourceBehind() throws {
+        var options = DicomPart10WriterOptions(
+            mediaStorageSOPClassUID: DicomDataSetWriter.defaultSecondaryCaptureImageStorageSOPClassUID,
+            mediaStorageSOPInstanceUID: "2.25.12360001"
+        )
+        options.preamble = Data(repeating: 0x41, count: 128)
+        options.additionalFileMetaElements = [
+            DicomDataElement(tag: 0x0002_0016, vr: .AE, value: .strings(["WRITER"])),
+            DicomDataElement(tag: 0x0002_0017, vr: .AE, value: .strings(["SENDER"])),
+            DicomDataElement(tag: 0x0002_0018, vr: .AE, value: .strings(["RECEIVER"])),
+            DicomDataElement(tag: 0x0002_0100, vr: .UI, value: .strings(["2.25.4370"])),
+            DicomDataElement(tag: 0x0002_0102, vr: .OB, value: .bytes(Data([1, 2])))
+        ]
+        let source = try DicomDataSetWriter.part10Data(
+            from: Self.makeNativeDataSet(pixelBytes: Data([1, 0, 2, 0, 3, 0, 4, 0])), options: options)
+        XCTAssertEqual(try DCMDecoder(data: source).info(for: 0x0002_0016), "WRITER")
+
+        let output = try DicomAnonymizer().rewrite(source).fileData
+
+        XCTAssertEqual(output.prefix(128), Data(count: 128))
+        let decoder = try DCMDecoder(data: output)
+        for tag in [0x0002_0016, 0x0002_0017, 0x0002_0018, 0x0002_0100, 0x0002_0102] {
+            XCTAssertNil(decoder.valueBytes(for: tag), String(format: "%08X", tag))
+        }
+    }
+
     // MARK: - Compressed byte-for-byte pass-through
 
     func testCompressedRewritePreservesEncapsulatedPixelDataByteForByte() throws {
@@ -91,6 +155,43 @@ final class DicomAnonymizerTests: XCTestCase {
             return XCTFail("expected 16-bit grayscale")
         }
         XCTAssertEqual(decodedPixels, [100, 200, 300, 400], "the preserved payload must still decode")
+    }
+
+    /// Issue #4367: the compressed icon the reader now keeps shows the patient as the image does. The default policy
+    /// removes it, as Table E.1-1 has it, and a policy without that action keeps it as it is.
+    func test_rewrite_removesTheCompressedIconUnlessThePolicyKeepsIt() throws {
+        let fragments = DicomInstanceSplitter.encapsulate(Data([1, 2, 3, 4]))
+        var dataSet = EncapsulatedFixtureFactory.makeDataSet(
+            transferSyntax: .jpegLosslessFirstOrder, fragments: [Data([1, 2, 3, 4])], declaredFrames: 1)
+        dataSet.set(DicomDataElement(tag: 0x0088_0200, vr: .SQ, value: .sequence([
+            DicomSequenceItem(dataSet: DicomDataSet(elements: [
+                DicomDataElement(tag: DicomTag.rows.rawValue, vr: .US, value: .unsignedIntegers([1])),
+                DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(fragments),
+                                 hasUndefinedLengthFragments: true)
+            ]))
+        ])))
+        let source = try DicomDataSetWriter.part10Data(
+            from: dataSet, options: DicomPart10WriterOptions(transferSyntax: .jpegLosslessFirstOrder))
+
+        let anonymized = try DicomAnonymizer().rewrite(source)
+        XCTAssertFalse(try Self.open(anonymized.fileData).dataSet.contains(0x0088_0200))
+        let kept = try DicomAnonymizer(policy: DicomRewritePolicy(actions: [:], removePrivateTags: false)).rewrite(source)
+        XCTAssertEqual(try Self.open(kept.fileData).dataSet[0x0088_0200]?.sequenceItems.first?.dataSet[.pixelData]?.value,
+                       .bytes(fragments))
+    }
+
+    /// Issue #4341: a policy cannot reach the identity a damaged sequence may hold, so the copy is refused unless the
+    /// policy removes the sequence.
+    func test_rewrite_ofAFileWithADamagedSequence_isRefusedUnlessThePolicyRemovesIt() throws {
+        let source = try DicomPart10RewriterTests.damagingFirstItem(
+            of: DicomDataSetWriter.part10Data(from: DicomPart10RewriterTests.nativeDataSetWithReference()))
+
+        XCTAssertThrowsError(try DicomAnonymizer().rewrite(source)) {
+            XCTAssertEqual($0 as? DicomPart10RewriteError, .unreadableSequence(tag: 0x0008_1140))
+        }
+        var policy = DicomRewritePolicy.defaultAnonymization
+        policy.actions[0x0008_1140] = .remove
+        XCTAssertFalse(try DicomAnonymizer(policy: policy).rewrite(source).dataSet.contains(0x0008_1140))
     }
 
     // MARK: - Nested sequences and UID relationships
@@ -363,6 +464,64 @@ final class DicomAnonymizerTests: XCTestCase {
         for leaked in ["STATION-A", "SERIAL-123", "PROC-9", "STUDY-42", "2.25.88880001", "2.25.88880002"] {
             XCTAssertNil(result.fileData.range(of: Data(leaked.utf8)),
                          "\(leaked) must not survive into the rewritten file")
+        }
+    }
+
+    /// Issue #3731: the attributes PS3.15 Table E.1-1 removes are removed and those it zeroes are emptied, sequences
+    /// included, but for the content of a report and an encapsulated document.
+    func test_defaultPolicy_followsTheDeidentificationTable() throws {
+        func item(_ elements: [DicomDataElement]) -> DicomDataValue { .sequence([DicomSequenceItem(dataSet: DicomDataSet(elements: elements))]) }
+        var dataSet = Self.makeNativeDataSet(pixelBytes: Data([1, 0, 2, 0, 3, 0, 4, 0]))
+        dataSet.set(DicomDataElement(tag: 0x0008_009C, vr: .PN, value: .strings(["DOE^CONSULTING"])))
+        dataSet.set(DicomDataElement(tag: 0x0010_1000, vr: .LO, value: .strings(["RECORD-1"])))
+        dataSet.set(DicomDataElement(tag: 0x0010_1020, vr: .DS, value: .strings(["1.72"])))
+        dataSet.set(DicomDataElement(tag: 0x0010_1030, vr: .DS, value: .strings(["71"])))
+        dataSet.set(DicomDataElement(tag: 0x0010_1100, vr: .SQ, value: item([
+            DicomDataElement(tag: 0x0008_1160, vr: .IS, value: .strings(["7"]))
+        ])))
+        dataSet.set(DicomDataElement(tag: 0x0040_0275, vr: .SQ, value: item([
+            DicomDataElement(tag: 0x0008_0104, vr: .LO, value: .strings(["REQUEST-1"]))
+        ])))
+        dataSet.set(DicomDataElement(tag: 0x0008_0082, vr: .SQ, value: item([
+            DicomDataElement(tag: 0x0008_0104, vr: .LO, value: .strings(["HOSPITAL-1"]))
+        ])))
+        dataSet.set(DicomDataElement(tag: 0x0040_A730, vr: .SQ, value: item([
+            DicomDataElement(tag: 0x0040_A040, vr: .CS, value: .strings(["TEXT"])),
+            DicomDataElement(tag: 0x0040_A160, vr: .UT, value: .strings(["FINDING-1"])),
+            DicomDataElement(tag: 0x0040_1010, vr: .PN, value: .strings(["DOE^RECIPIENT"])),
+            DicomDataElement(tag: 0x0040_1101, vr: .SQ, value: item([
+                DicomDataElement(tag: 0x0008_0100, vr: .SH, value: .strings(["LICENSE-1"])),
+                DicomDataElement(tag: 0x0008_0104, vr: .LO, value: .strings(["DOE^OBSERVER"]))
+            ]))
+        ])))
+        dataSet.set(DicomDataElement(tag: 0x0040_A073, vr: .SQ, value: item([
+            DicomDataElement(tag: 0x0040_A075, vr: .PN, value: .strings(["DOE^VERIFIER"])),
+            DicomDataElement(tag: 0x0040_A088, vr: .SQ, value: item([
+                DicomDataElement(tag: 0x0008_0100, vr: .SH, value: .strings(["LICENSE-2"])),
+                DicomDataElement(tag: 0x0008_0104, vr: .LO, value: .strings(["DOE^VERIFIER"]))
+            ]))
+        ])))
+        dataSet.set(DicomDataElement(tag: 0x0042_0011, vr: .OB, value: .bytes(Data("%PDF".utf8))))
+
+        let result = try DicomAnonymizer().rewrite(Self.makeNativeFile(from: dataSet))
+
+        for tag in [0x0010_1000, 0x0010_1020, 0x0010_1030, 0x0010_1100, 0x0040_0275, 0x0008_0082] {
+            XCTAssertNil(result.dataSet[tag], String(tag, radix: 16))
+        }
+        XCTAssertEqual(result.dataSet[0x0008_009C]?.value, .empty, "a Z keeps the attribute, without its value")
+        let content = try XCTUnwrap(result.dataSet.sequenceItems(for: 0x0040_A730).first?.dataSet)
+        XCTAssertEqual(content.string(for: 0x0040_A040), "TEXT")
+        XCTAssertEqual(content.string(for: 0x0040_A160), "REDACTED")
+        XCTAssertNil(content[0x0040_1010])
+        XCTAssertEqual(content[0x0040_1101]?.value, .sequence([]), "the code of a person goes, the attribute stays")
+        // Read back from the file: the attribute, Type 2 in the item, is there without a code.
+        let written = try DCMDecoder(data: result.fileData).dataSet
+        let verifier = try XCTUnwrap(written.sequenceItems(for: 0x0040_A073).first?.dataSet)
+        XCTAssertEqual(verifier[0x0040_A088]?.vr, .SQ)
+        XCTAssertEqual(verifier[0x0040_A088]?.sequenceItems.count, 0)
+        XCTAssertEqual(result.dataSet[0x0042_0011]?.bytesValue, Data("%PDF".utf8))
+        for leaked in ["DOE^", "RECORD-1", "REQUEST-1", "HOSPITAL-1", "FINDING-1", "LICENSE-"] {
+            XCTAssertNil(result.fileData.range(of: Data(leaked.utf8)), leaked)
         }
     }
 

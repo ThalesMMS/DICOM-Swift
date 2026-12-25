@@ -256,10 +256,138 @@ extension DicomDeliveryEngineTests {
         let waiting = try await store.fetch(states: [.retryWait])
         XCTAssertEqual(waiting.first?.idempotencyKey, "a#retry1")
         XCTAssertEqual(waiting.first?.payload, .objects([files[1]]))
+        let rejected = try await store.fetch(states: [.deadLetter])
+        XCTAssertEqual(rejected.map(\.idempotencyKey), ["a#rejected1"])
+        XCTAssertEqual(rejected.first?.payload, .objects([files[2]]))
+        XCTAssertEqual(rejected.first?.lastErrorClass, .permanent)
+        XCTAssertEqual(rejected.first?.lastError, "permanent")
         let completed = try await store.fetch(states: [.delivered])
         XCTAssertEqual(completed.first?.receipt, receipt)
         clock.advance(2)
         let retried = await engine.runOnce(now: clock.now())
         XCTAssertEqual(retried.delivered, 1)
+        let kept = try await store.fetch(states: [.deadLetter])
+        XCTAssertEqual(kept, rejected)
     }
+}
+
+/// Issue #4251: a long send holds only its own slot.
+extension DicomDeliveryEngineTests {
+    func test_longSend_doesNotHoldTheStatDeliveryOfAnotherDestination() async throws {
+        let gate = DeliveryGate()
+        let store = DicomInMemoryDeliveryOutbox()
+        let fast = DeliveryFake(id: "fast")
+        let engine = DicomDeliveryEngine(outbox: store, destinations: [
+            "slow": DeliveryGatedDestination(id: "slow", gate: gate), "fast": fast
+        ], owner: "engine")
+        try await engine.enqueue([deliveryItem("long", destination: "slow")])
+        let stop = DicomDeliveryCancellation()
+        let running = Task { await engine.run(until: { stop.isCancelled }) }
+        try await waitUntil { await gate.active == 1 }
+        try await engine.enqueue([deliveryItem("next", destination: "slow"),
+                                  deliveryItem("urgent", destination: "fast", priority: .stat)])
+        try await waitUntil { try await store.fetch(states: [.delivered]).map(\.deliveryID) == ["urgent"] }
+        let sending = try await store.fetch(states: [.leased])
+        XCTAssertEqual(sending.map(\.deliveryID), ["long"])
+        let waiting = try await store.fetch(states: [.pending])
+        XCTAssertEqual(waiting.map(\.deliveryID), ["next"])
+        stop.cancel()
+        // With "next" due the loop looks at `stop` every 0.1 s; it must leave before the slot is free.
+        try await Task.sleep(for: .milliseconds(300))
+        await gate.release()
+        await running.value
+        await engine.drain()
+        let peaks = await gate.peakByDestination
+        XCTAssertEqual(peaks, ["slow": 1])
+        let counts = try await store.counts()
+        XCTAssertEqual(counts, [.delivered: 2, .pending: 1])
+    }
+
+    func test_sendLongerThanItsLease_isRenewedAndNotStartedAgain() async throws {
+        let gate = DeliveryGate()
+        let clock = DeliveryTestClock()
+        let store = DicomInMemoryDeliveryOutbox()
+        let inProgress = DicomDeliveriesInProgress()
+        let engines = ["first", "second"].map { owner in
+            DicomDeliveryEngine(outbox: store, destinations: ["slow": DeliveryGatedDestination(id: "slow", gate: gate)],
+                                limits: .init(leaseSeconds: 10), owner: owner, clock: clock.now, inProgress: inProgress)
+        }
+        try await store.enqueue([deliveryItem("long", destination: "slow")])
+        let running = Task { await engines[0].runOnce(now: clock.now()) }
+        try await waitUntil { await gate.active == 1 }
+        // The second engine, built for a new configuration, looks after the send of the first.
+        for engine in engines {
+            clock.advance(11)
+            let again = await engine.runOnce(now: clock.now())
+            XCTAssertEqual(again.attempted, 0)
+            let leased = try await store.fetch(states: [.leased])
+            XCTAssertEqual(leased.first?.leaseUntil, clock.now().addingTimeInterval(10))
+            XCTAssertEqual(leased.first?.attempts, 1)
+        }
+        await gate.release()
+        let report = await running.value
+        XCTAssertEqual(report.delivered, 1)
+        XCTAssertTrue(inProgress.isEmpty)
+    }
+
+    func test_cancelledSend_keepsItsSlotUntilItStops() async throws {
+        let gate = DeliveryGate()
+        let store = DicomInMemoryDeliveryOutbox()
+        let engine = DicomDeliveryEngine(outbox: store,
+            destinations: ["slow": DeliveryGatedDestination(id: "slow", gate: gate)], owner: "engine")
+        try await engine.enqueue([deliveryItem("long", destination: "slow")])
+        let running = Task { await engine.runOnce(now: Date()) }
+        try await waitUntil { await gate.active == 1 }
+        try await engine.cancel(deliveryID: "long")
+        try await engine.enqueue([deliveryItem("next", destination: "slow")])
+        let early = await engine.runOnce(now: Date())
+        XCTAssertEqual(early.attempted, 0)
+        await gate.release()
+        _ = await running.value
+        let cycle = await engine.admit(now: Date())
+        XCTAssertFalse(cycle.isEmpty)
+        try await waitUntil { await gate.active == 1 }
+        await gate.release()
+        let report = await engine.finish(cycle)
+        XCTAssertEqual(report.delivered, 1)
+        let peak = await gate.maximum
+        XCTAssertEqual(peak, 1)
+    }
+
+    func test_backpressureDuringALongSend_admitsNothingAndRenewsItsLease() async throws {
+        let gate = DeliveryGate()
+        let clock = DeliveryTestClock()
+        let store = DicomInMemoryDeliveryOutbox()
+        let pressure = SwitchedBackpressure()
+        let engine = DicomDeliveryEngine(outbox: store, destinations: [
+            "slow": DeliveryGatedDestination(id: "slow", gate: gate), "fast": DeliveryFake(id: "fast")
+        ], limits: .init(leaseSeconds: 10), backpressure: pressure, owner: "engine", clock: clock.now)
+        try await engine.enqueue([deliveryItem("long", destination: "slow")])
+        let running = Task { await engine.runOnce(now: clock.now()) }
+        try await waitUntil { await gate.active == 1 }
+        try await engine.enqueue([deliveryItem("urgent", destination: "fast", priority: .stat)])
+        await pressure.pause()
+        clock.advance(11)
+        let report = await engine.runOnce(now: clock.now())
+        XCTAssertTrue(report.paused)
+        let counts = try await store.counts()
+        XCTAssertEqual(counts, [.leased: 1, .pending: 1])
+        await gate.release()
+        let long = await running.value
+        XCTAssertEqual(long.delivered, 1)
+    }
+
+    private func waitUntil(_ condition: () async throws -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while try await !condition() {
+            guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}
+
+private actor SwitchedBackpressure: DicomDeliveryBackpressure {
+    private var paused = false
+    func pause() { paused = true }
+    func admission() async -> DicomDeliveryAdmission { paused ? .pause(retryAfter: 1) : .proceed }
 }

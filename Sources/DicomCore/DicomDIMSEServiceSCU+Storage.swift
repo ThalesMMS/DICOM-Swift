@@ -8,14 +8,48 @@
 //
 
 import Foundation
+#if canImport(Network)
+import Network
+#endif
 
 extension DicomDIMSEServiceSCU {
+    /// Runs a C-STORE under the retry policy. When no attempt got as far as sending the request, a network failure is
+    /// reported as `associationNotOpened`: a timeout after the request left cannot prove that the peer has no object,
+    /// and this one can.
+    private func storing<Response>(
+        progress: ((DicomDIMSEProgress) -> Void)?,
+        _ body: (DicomAssociationTransport) throws -> Response
+    ) throws -> Response {
+        var attempts: [DicomDIMSEReplayTrackingTransport] = []
+        do {
+            return try performWithResilience(operation: .store, progress: progress) { transport in
+                if let tracked = transport as? DicomDIMSEReplayTrackingTransport { attempts.append(tracked) }
+                return try body(transport)
+            }
+        } catch {
+            guard !attempts.contains(where: \.requestWasSent), Self.isNetworkFailure(error) else { throw error }
+            var peerAborted = false
+            if case .associationAborted? = error as? DicomNetworkError { peerAborted = true }
+            throw DicomNetworkError.associationNotOpened(error.localizedDescription, peerAborted: peerAborted)
+        }
+    }
+
+    static func isNetworkFailure(_ error: any Error) -> Bool {
+        #if canImport(Network)
+        if error is NWError { return true }
+        #endif
+        switch error as? DicomNetworkError {
+        case .networkTimeout?, .networkUnavailable?, .associationAborted?: return true
+        default: return false
+        }
+    }
+
     public func store(dataSet: DicomDataSet,
                       sopClassUID: String? = nil,
                       sopInstanceUID: String? = nil,
                       progress: ((DicomDIMSEProgress) -> Void)? = nil) throws -> DicomDIMSEOperationResult {
         let stable = storageDataSet(dataSet, sopClassUID: sopClassUID, sopInstanceUID: sopInstanceUID)
-        return try performWithResilience(operation: .store, progress: progress) { transport in
+        return try storing(progress: progress) { transport in
             try store(dataSet: stable.dataSet,
                       sopClassUID: stable.sopClassUID,
                       sopInstanceUID: stable.sopInstanceUID,
@@ -74,7 +108,7 @@ extension DicomDIMSEServiceSCU {
 
     public func store(request: DicomStoreRequest,
                       progress: ((DicomDIMSEProgress) -> Void)? = nil) throws -> DicomDIMSEOperationResult {
-        try performWithResilience(operation: .store, progress: progress) { transport in
+        try storing(progress: progress) { transport in
             try store(request: request, using: transport, progress: progress)
         }
     }
@@ -175,7 +209,7 @@ extension DicomDIMSEServiceSCU {
     /// Sends a batch on one association. Responses may arrive out of order; results retain input order.
     /// A refused context or failed status affects only that object. No transcoding is performed.
     public func store(requests: [DicomStoreRequest]) throws -> [Result<DicomDIMSEOperationResult, DicomNetworkError>] {
-        try performWithResilience(operation: .store, progress: nil) {
+        try storing(progress: nil) {
             try store(requests: requests, using: $0)
         }
     }
@@ -282,7 +316,7 @@ extension DicomDIMSEServiceSCU {
                     try Task.checkCancellation()
                     let response = try await send(request)
                     guard DicomDIMSEStatusClass(status: response.status).isSuccessOrWarning else {
-                        throw DicomNetworkError.dimseStatusFailure(response.status)
+                        throw DicomNetworkError.dimseStatusFailure(response.status, comment: response.errorComment)
                     }
                     attempts.append(.init(transferSyntax: request.transferSyntax, result: .success(response)))
                     result = .success(response)
@@ -310,7 +344,7 @@ extension DicomDIMSEServiceSCU {
                         try Task.checkCancellation()
                         let response = try await send(converted)
                         guard DicomDIMSEStatusClass(status: response.status).isSuccessOrWarning else {
-                            throw DicomNetworkError.dimseStatusFailure(response.status)
+                            throw DicomNetworkError.dimseStatusFailure(response.status, comment: response.errorComment)
                         }
                         attempts.append(.init(transferSyntax: target, result: .success(response)))
                         result = .success(response)
@@ -384,7 +418,7 @@ public extension DicomDIMSEServiceSCU {
                     try Task.checkCancellation()
                     let response = try await send(request)
                     guard DicomDIMSEStatusClass(status: response.status).isSuccessOrWarning else {
-                        throw DicomNetworkError.dimseStatusFailure(response.status)
+                        throw DicomNetworkError.dimseStatusFailure(response.status, comment: response.errorComment)
                     }
                     attempts.append(.init(transferSyntax: request.transferSyntax, result: .success(response)))
                     decision = try DicomRepresentationSelector.select(set: set,
@@ -436,7 +470,7 @@ public extension DicomDIMSEServiceSCU {
                         try Task.checkCancellation()
                         let response = try await send(converted)
                         guard DicomDIMSEStatusClass(status: response.status).isSuccessOrWarning else {
-                            throw DicomNetworkError.dimseStatusFailure(response.status)
+                            throw DicomNetworkError.dimseStatusFailure(response.status, comment: response.errorComment)
                         }
                         attempts.append(.init(transferSyntax: syntax, result: .success(response)))
                         result = .success(response)

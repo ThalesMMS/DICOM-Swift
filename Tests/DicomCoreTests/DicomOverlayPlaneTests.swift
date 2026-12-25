@@ -114,11 +114,44 @@ final class DicomOverlayPlaneTests: XCTestCase {
         XCTAssertTrue(decoder.overlayPlanes(forFrame: 2).isEmpty)
     }
 
-    func testMalformedOrTruncatedOverlayIsIgnored() throws {
+    func testOverlayLargerThanItsImageWithTruncatedDataIsIgnored() throws {
         var dataSet = makeImageDataSet()
         addOverlay(to: &dataSet, group: 0x6000, rows: 8, columns: 8, data: Data([0x01]))
 
         XCTAssertTrue(try open(dataSet).overlayPlanes().isEmpty)
+    }
+
+    /// Issue #3404: a plane without Overlay Origin (60xx,0050) is shown at 1\1 and says so.
+    func test_overlayWithoutOrigin_isReadAtTheImageOriginAndRecordsTheRepair() throws {
+        let bits: [UInt8] = [1, 0, 1, 0, 1, 1]
+        var dataSet = makeImageDataSet()
+        addOverlay(to: &dataSet, group: 0x6000, rows: 2, columns: 3, origin: nil, data: packedBits(bits))
+
+        let plane = try XCTUnwrap(open(dataSet).overlayPlanes().first)
+
+        XCTAssertEqual(plane.originRow, 0)
+        XCTAssertEqual(plane.originColumn, 0)
+        XCTAssertEqual(Array(plane.mask), bits)
+        XCTAssertEqual(plane.repairs, [.assumedOrigin])
+    }
+
+    /// Issue #3404: Overlay Data shorter than the plane is completed with zeros and says so.
+    func test_overlayWithShortData_isCompletedWithZerosAndRecordsTheRepair() throws {
+        var dataSet = makeImageDataSet(rows: 4, columns: 8)
+        addOverlay(to: &dataSet, group: 0x6000, rows: 4, columns: 8, data: Data([0b0000_0101, 0xFF]))
+
+        let plane = try XCTUnwrap(open(dataSet).overlayPlanes().first)
+
+        XCTAssertEqual(Array(plane.mask), [1, 0, 1, 0, 0, 0, 0, 0] + [UInt8](repeating: 1, count: 8)
+            + [UInt8](repeating: 0, count: 16))
+        XCTAssertEqual(plane.repairs, [.paddedOverlayData(expectedBits: 32, bits: 16)])
+    }
+
+    func test_completeOverlay_recordsNoRepair() throws {
+        var dataSet = makeImageDataSet()
+        addOverlay(to: &dataSet, group: 0x6000, rows: 2, columns: 3, data: packedBits([1, 0, 0, 1, 0, 0]))
+
+        XCTAssertEqual(try XCTUnwrap(open(dataSet).overlayPlanes().first).repairs, [])
     }
 
     func testBigEndianOWOverlayUsesWordByteOrderAndLSBFirstBits() throws {
@@ -185,7 +218,7 @@ final class DicomOverlayPlaneTests: XCTestCase {
         group: Int,
         rows: Int,
         columns: Int,
-        origin: [Int] = [1, 1],
+        origin: [Int]? = [1, 1],
         type: String = "G",
         numberOfFrames: Int? = nil,
         imageFrameOrigin: Int? = nil,
@@ -196,7 +229,9 @@ final class DicomOverlayPlaneTests: XCTestCase {
         dataSet.set(rawElement(group, 0x0010, .US, .unsignedIntegers([UInt(rows)])))
         dataSet.set(rawElement(group, 0x0011, .US, .unsignedIntegers([UInt(columns)])))
         dataSet.set(rawElement(group, 0x0040, .CS, .strings([type])))
-        dataSet.set(rawElement(group, 0x0050, .SS, .signedIntegers(origin)))
+        if let origin {
+            dataSet.set(rawElement(group, 0x0050, .SS, .signedIntegers(origin)))
+        }
         dataSet.set(rawElement(group, 0x0100, .US, .unsignedIntegers([UInt(bitsAllocated)])))
         dataSet.set(rawElement(group, 0x0102, .US, .unsignedIntegers([UInt(bitPosition)])))
         if let numberOfFrames {

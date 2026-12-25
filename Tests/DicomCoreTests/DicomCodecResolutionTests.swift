@@ -56,6 +56,15 @@ final class DicomCodecResolutionTests: XCTestCase {
             case .jpegBaseline, .jpegExtended, .jpegLSNearLossless, .jpegXLJPEGRecompression:
                 // Lossy destinations need an explicit intent; the reversible probe below asks for none.
                 expected = (true, false)
+            case .jpegSpectralSelection, .jpegFullProgression:
+                expected = (true, false) // Retired progressive syntaxes are decoded by the own JPEG backend, never written (#3393).
+            case .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic, .jpegLosslessArithmetic:
+                expected = (true, false) // Retired arithmetic syntaxes are decoded by the own JPEG backend, never written (#3394).
+            case .jpegExtendedHierarchical, .jpegExtendedHierarchicalArithmetic,
+                 .jpegSpectralSelectionHierarchical, .jpegSpectralSelectionHierarchicalArithmetic,
+                 .jpegFullProgressionHierarchical, .jpegFullProgressionHierarchicalArithmetic,
+                 .jpegLosslessHierarchical, .jpegLosslessHierarchicalArithmetic:
+                expected = (false, false) // Hierarchical JPEG: registered without a decoder (#3394).
             case .htj2kLossless, .htj2kLosslessRPCL, .htj2k:
                 expected = (true, true) // The own DicomJPEG2000 HT codec (#2330) decodes and encodes without the OpenJPEG runtime.
             case .jpeg2000Part2MulticomponentLossless, .jpeg2000Part2Multicomponent:

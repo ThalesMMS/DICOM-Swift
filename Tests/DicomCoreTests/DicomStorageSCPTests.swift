@@ -569,6 +569,8 @@ final class DicomStorageSCPTests: XCTestCase {
 
         XCTAssertEqual(transport.writtenCommands.map(\.status), [0x0122, 0x0122, 0])
         XCTAssertEqual(result.storedInstances.map(\.sopInstanceUID), ["2.25.3322.3"])
+        XCTAssertEqual(result.storedInstances.map(\.calledAETitle), ["MTKDEMO"])
+        XCTAssertNotNil(result.storedInstances.first?.callingAETitle)
         XCTAssertEqual(storage.receivedInstances.map(\.sopInstanceUID), ["2.25.3322.3"])
         XCTAssertEqual(transport.writtenPDUTypes.last, .releaseResponse)
     }
@@ -652,6 +654,47 @@ final class DicomStorageSCPTests: XCTestCase {
         XCTAssertEqual(result.storedInstances.count, 1)
         XCTAssertEqual(transport.writtenCommands.map(\.status), [0, 0xA700])
         XCTAssertEqual(transport.writtenPDUTypes.last, .releaseResponse)
+    }
+
+    /// Issue #4163: without a total limit, one object is still bounded, on its own size and in memory.
+    func test_storageSCP_withoutAssociationLimits_stillBoundsEachObjectAndMemory() throws {
+        let small = Int64(try DicomDataSetWriter.dataSetData(from: storageDataSet(),
+                                                             transferSyntax: .explicitVRLittleEndian).count)
+        let limits: [(stagedBytes: Int64, bytesPerObject: Int64?)] = [(512 * 1_024 * 1_024, small), (small, nil)]
+        for limit in limits {
+            let service = DicomStorageSCPService(
+                configuration: DicomStorageSCPConfiguration(
+                    aeTitle: "MTKDEMO",
+                    supportedStorageSOPClassUIDs: [storageSOPClassUID],
+                    transferSyntaxes: [.explicitVRLittleEndian],
+                    maximumStagedBytes: limit.stagedBytes,
+                    maximumObjectsPerAssociation: .max,
+                    maximumBytesPerAssociation: .max,
+                    maximumBytesPerObject: limit.bytesPerObject
+                ),
+                storage: FailFirstStorage(failFirst: false)
+            )
+            let large = storageDataSet(patientName: String(repeating: "A", count: 60))
+            let transport = try StorageSCUTransport(inboundPDUs: [
+                associationRequestPDU(contexts: [
+                    DicomPresentationContextRequest(id: 1, abstractSyntaxUID: storageSOPClassUID,
+                                                    transferSyntaxes: [.explicitVRLittleEndian])
+                ]),
+                commandPDU(cStoreRequest(messageID: 1), contextID: 1),
+                dataSetPDU(storageDataSet(), contextID: 1),
+                commandPDU(cStoreRequest(messageID: 2), contextID: 1),
+                dataSetPDU(large, contextID: 1),
+                commandPDU(cStoreRequest(messageID: 3), contextID: 1),
+                dataSetPDU(storageDataSet(), contextID: 1),
+                try DicomPDUCodec.encode(.releaseRequest)
+            ])
+
+            let result = try service.handleAssociation(using: transport)
+
+            XCTAssertEqual(result.storedInstances.count, 2)
+            XCTAssertEqual(transport.writtenCommands.map(\.status), [0, 0xA700, 0])
+            XCTAssertEqual(transport.writtenPDUTypes.last, .releaseResponse)
+        }
     }
 
     func test_storageSCP_discardsOversizedPayloadWithoutRetainingItAndReleases() throws {

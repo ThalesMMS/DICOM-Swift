@@ -26,6 +26,9 @@ public struct DicomTranscoder: Sendable {
         case decodeFailed(sourceUID: String, reason: String)
         /// The source's pixel shape cannot be converted with fidelity.
         case unsupportedPixelShape(reason: String)
+        /// The overlay of `group` (60xx) is in spare bits of Pixel Data, which the destination does not take, and cannot
+        /// be read out of them (issue #4491).
+        case unreadableOverlay(group: Int)
         /// A frame failed during destination encoding.
         case encodeFailed(destinationUID: String, frameIndex: Int, reason: String)
 
@@ -37,6 +40,8 @@ public struct DicomTranscoder: Sendable {
                 return "Decoding \(source) frames failed: \(reason)"
             case .unsupportedPixelShape(let reason):
                 return "The pixel shape cannot be transcoded with fidelity: \(reason)"
+            case .unreadableOverlay(let group):
+                return String(format: "The overlay of group %04X is in spare bits of Pixel Data and cannot be read out of them.", group)
             case .encodeFailed(let destination, let frameIndex, let reason):
                 return "Encoding frame \(frameIndex) for \(destination) failed: \(reason)"
             }
@@ -133,7 +138,7 @@ public struct DicomTranscoder: Sendable {
             return try writeCarryingDataset(decoder: decoder, destination: destination)
 
         case .decompress:
-            try validateDecompressionDestination(source: source, destination: destination)
+            try validateDecompressionDestination(decoder: decoder, source: source, destination: destination)
             if DicomNativeFrameFragmentCodec.handles(source) {
                 return try inflateDeflatedFramesToNative(decoder: decoder, source: source, destination: destination)
             }

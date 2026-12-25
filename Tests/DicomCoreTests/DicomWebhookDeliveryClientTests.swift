@@ -38,10 +38,17 @@ final class DicomWebhookDeliveryClientTests: XCTestCase {
         }
     }
     func test_invalidRetryAfter_ignored() async throws {
-        for value in ["-1", "NaN", "inf", "tomorrow"] {
+        for value in ["-1", "NaN", "inf", "tomorrow", "604801", "1e20", "99999999999999999999", "Fri, 31 Dec 9999 23:59:59 GMT"] {
             let result = try await client(Fake([.success(.init(statusCode: 429, headers: ["retry-after": value]))]))
                 .deliver(event: event(), to: url, idempotencyKey: "same")
             XCTAssertEqual(result, .transient(.status(429), retryAfter: nil))
+        }
+    }
+    func test_retryAfterUpToSevenDays_isKeptInSecondsOrAsADate() async throws {
+        for value in ["604800", "Thu, 08 Jan 1970 00:00:00 GMT"] {
+            let result = try await client(Fake([.success(.init(statusCode: 503, headers: ["Retry-After": value]))]))
+                .deliver(event: event(), to: url, idempotencyKey: "same", now: Date(timeIntervalSince1970: 0))
+            XCTAssertEqual(result, .transient(.status(503), retryAfter: 604_800), value)
         }
     }
     func test_transportProgress_classifiesConservatively() async throws {
@@ -88,7 +95,7 @@ final class DicomWebhookDeliveryClientTests: XCTestCase {
         let count = await fake.requests.count
         XCTAssertEqual(count, 1)
     }
-    func test_sameOriginOptIn_boundedAndNeverResigned() async throws {
+    func test_sameOriginOptIn_isAcceptedByAReceiverThatVerifiesBeforeItRedirects() async throws {
         let fake = Fake([.success(.init(statusCode: 307, headers: ["Location": "/next"])),
                          .success(.init(statusCode: 200))])
         let policy = DicomWebhookTargetPolicy(allowRedirects: true, maxRedirects: 1, resolve: { _ in ["8.8.8.8"] })
@@ -96,9 +103,16 @@ final class DicomWebhookDeliveryClientTests: XCTestCase {
         XCTAssertEqual(result, .delivered(status: 200))
         let requests = await fake.requests
         XCTAssertEqual(requests.count, 2)
-        XCTAssertEqual(requests[0].headers, requests[1].headers)
         XCTAssertEqual(requests[0].body, requests[1].body)
         XCTAssertEqual(requests[1].url.path, "/next")
+        let unsigned = requests.map { $0.headers.filter { $0.key != DicomWebhookSignatureHeader.headerName } }
+        XCTAssertEqual(unsigned[0], unsigned[1])
+        XCTAssertEqual(unsigned[1]["X-Isis-Idempotency-Key"], "same")
+        let verifier = DicomWebhookVerifier(keys: keys, nonceCache: .init())
+        for request in requests {
+            try await verifier.verify(header: XCTUnwrap(request.headers[DicomWebhookSignatureHeader.headerName]),
+                                      body: XCTUnwrap(request.body))
+        }
     }
     func test_targetRefused_beforeTransport() async throws {
         let fake = Fake([])
@@ -136,6 +150,26 @@ final class DicomWebhookDeliveryClientTests: XCTestCase {
         let requests = await fake.requests
         XCTAssertEqual(requests.count, 1)
         XCTAssertEqual(requests.first?.connectAddress, "8.8.8.8")
+    }
+
+    /// Issue #3975: a device without DNS lost the event at the first attempt.
+    func test_unresolvedName_isTransientAlsoAfterARedirect() async throws {
+        let offline = Fake([])
+        let unresolved = DicomWebhookTargetPolicy(resolve: { _ in throw DicomWebhookTargetError.resolutionFailed })
+        let first = try await client(offline, policy: unresolved).deliver(event: event(), to: url, idempotencyKey: "same")
+        XCTAssertEqual(first, .transient(.network, retryAfter: nil))
+        let sent = await offline.requests.count
+        XCTAssertEqual(sent, 0)
+
+        let resolver = WebhookRebindingResolver()
+        let redirecting = Fake([.success(.init(statusCode: 307, headers: ["Location": "/next"]))])
+        let policy = DicomWebhookTargetPolicy(allowRedirects: true, maxRedirects: 1, resolve: { _ in
+            let addresses = resolver.next()
+            guard addresses == ["8.8.8.8"] else { throw DicomWebhookTargetError.resolutionFailed }
+            return addresses
+        })
+        let second = try await client(redirecting, policy: policy).deliver(event: event(), to: url, idempotencyKey: "same")
+        XCTAssertEqual(second, .transient(.network, retryAfter: nil))
     }
 
     private actor Fake: DicomWebHTTPTransport {

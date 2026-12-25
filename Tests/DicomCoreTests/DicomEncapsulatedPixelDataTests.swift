@@ -277,6 +277,34 @@ final class DicomEncapsulatedPixelDataTests: XCTestCase {
         XCTAssertEqual(frame.data, second)
     }
 
+    /// Finding each frame through a new parse of all the fragments made a volume grow with the square of its frame count.
+    func test_fragments_areParsedOnceForEachLoadedFile() async throws {
+        let frames = (0..<6).map { Data([UInt8($0), 0x10]) }
+        let url = try makeTemporaryCompressedDICOM(fragments: frames, basicOffsetTable: [])
+        let other = try makeTemporaryCompressedDICOM(fragments: [Data([0x77, 0x78])], basicOffsetTable: [])
+        defer { [url, other].forEach { try? FileManager.default.removeItem(at: $0) } }
+        let decoder = DCMDecoder()
+        XCTAssertNil(decoder.encapsulatedPixelDataDescriptor)
+        XCTAssertNil(decoder.cachedEncapsulatedPixelDataDescriptor, "nothing is kept without a file")
+
+        try decoder.loadDicomData(Data(contentsOf: url))
+        XCTAssertNil(decoder.cachedEncapsulatedPixelDataDescriptor, "nothing is parsed before the first access")
+        let read = await withTaskGroup(of: (Int, Data?).self) { group in
+            for index in frames.indices {
+                group.addTask { (index, try? decoder.makeEncapsulatedPixelFrameReader().frameData(at: index)) }
+            }
+            return await group.reduce(into: [Int: Data]()) { $0[$1.0] = $1.1 }
+        }
+        XCTAssertEqual(read, Dictionary(uniqueKeysWithValues: frames.enumerated().map { ($0.offset, $0.element) }))
+        let kept = try XCTUnwrap(decoder.cachedEncapsulatedPixelDataDescriptor)
+        XCTAssertEqual(kept, decoder.encapsulatedPixelDataDescriptor)
+
+        try decoder.loadDicomData(Data(contentsOf: other))
+        XCTAssertNil(decoder.cachedEncapsulatedPixelDataDescriptor)
+        XCTAssertEqual(decoder.getEncapsulatedFrame(0)?.data, Data([0x77, 0x78]))
+        XCTAssertNil(decoder.getEncapsulatedFrame(1))
+    }
+
     private func diagnosticText(_ descriptor: DicomEncapsulatedPixelDataDescriptor) -> String {
         descriptor.diagnostics.map(\.message).joined(separator: "\n")
     }

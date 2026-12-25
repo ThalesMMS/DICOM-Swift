@@ -42,6 +42,9 @@ public struct DicomWebStoreFileResult: Equatable, Sendable {
     /// The URL loading error that failed the batch, when there was one. It tells a request that never reached the
     /// server (certificate refused, host unreachable) from one that ended after the upload began.
     public let transportErrorCode: URLError.Code?
+    /// Whether the connection failed before any byte of this file's batch left, as when the server drops the
+    /// connection attempts until they time out: the server holds none of it.
+    public var wasNeverSent = false
     /// The `Warning` header of the answer to this file's batch.
     public var warning: String? = nil
     /// The DICOMweb error that failed this file's batch, or that stopped the store before it, with what the server
@@ -147,6 +150,7 @@ extension DicomWebClient {
                     var result = DicomWebStoreFileResult(url: files[item.index], sopInstanceUID: item.uid, state: .failed,
                                                          reason: Self.describe(error), httpStatus: webError?.statusCode,
                                                          transportErrorCode: (error as? URLError)?.code)
+                    result.wasNeverSent = (error as? URLError)?.isDicomWebBodyUnsent == true
                     result.warning = webError?.warning
                     result.error = webError
                     results[item.index] = result

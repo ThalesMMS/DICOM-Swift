@@ -239,7 +239,7 @@ public struct DicomCodecWorkflowEngine: Sendable {
 
     /// One warning naming the text elements written as read because the
     /// source's declared Specific Character Set cannot carry them (issue
-    /// #3255). It names tags and VRs only, never values.
+    /// #3255), or because the number is not a valid DS (issue #4417). It names tags and VRs only, never values.
     static func verbatimTextDiagnostics(_ dataSet: DicomDataSet) -> [DicomCodecStructuredReport.Diagnostic] {
         let elements = DicomDataSetWriter.verbatimTextElements(in: dataSet)
         guard !elements.isEmpty else { return [] }
@@ -247,8 +247,24 @@ public struct DicomCodecWorkflowEngine: Sendable {
         return [DicomCodecStructuredReport.Diagnostic(
             severity: .warning,
             code: "codec.transcode.verbatimText",
-            message: "Kept byte for byte, as their values cannot be encoded in the declared Specific Character Set: "
+            message: "Kept byte for byte, as their values cannot be encoded in the declared Specific Character Set or as a DS: "
                 + tags.joined(separator: ", ") + "."
+        )]
+    }
+
+    /// One warning when the compressed image of an Icon Image Sequence (0088,0200) could not be decoded for the
+    /// destination and the sequence, which is optional, was left out (issue #4367).
+    static func removedIconDiagnostics(source: DicomDataSet, output: DicomDataSet) -> [DicomCodecStructuredReport.Diagnostic] {
+        func icons(in dataSet: DicomDataSet) -> Int {
+            dataSet.elements.reduce(0) { count, element in
+                element.sequenceItems.reduce(count + (element.tag == DicomTag.iconImageSequence.rawValue ? 1 : 0)) { $0 + icons(in: $1.dataSet) }
+            }
+        }
+        guard icons(in: output) < icons(in: source) else { return [] }
+        return [DicomCodecStructuredReport.Diagnostic(
+            severity: .warning,
+            code: "codec.transcode.iconImageRemoved",
+            message: "The Icon Image Sequence (0088,0200) was left out: its compressed image could not be decoded for the destination."
         )]
     }
 
@@ -336,13 +352,12 @@ public struct DicomCodecWorkflowEngine: Sendable {
         if verifyDecodedPixels {
             comparisonMode = intent.isLossy ? "decoded-shape" : "exact-decoded-pixels"
             if intent.isLossy {
-                let sourceFrames = try await decode(data, environment: environment)
-                let outputFrames = try await decode(output, environment: environment)
-                comparisonPassed = sourceFrames.report.frames.map { [$0.width, $0.height, $0.componentCount] }
-                    == outputFrames.report.frames.map { [$0.width, $0.height, $0.componentCount] }
+                comparisonPassed = try await everyFrame(of: decoder, and: outputDecoder, environment: environment) {
+                    $0.metadata.width == $1.metadata.width && $0.metadata.height == $1.metadata.height
+                        && $0.metadata.samplesPerPixel == $1.metadata.samplesPerPixel
+                }
             } else {
-                comparisonPassed = try await storedSamples(data, environment: environment)
-                    == storedSamples(output, environment: environment)
+                comparisonPassed = try await decodesToTheSameSamples(data, output, environment: environment)
             }
             guard comparisonPassed == true else {
                 throw DicomCodecWorkflowError.artifactValidation(
@@ -373,6 +388,7 @@ public struct DicomCodecWorkflowEngine: Sendable {
                 message: $0.message
             )
         } + Self.verbatimTextDiagnostics(decoder.dataSet)
+            + Self.removedIconDiagnostics(source: decoder.dataSet, output: outputDecoder.dataSet)
         let report = DicomCodecStructuredReport(
             operation: .transcode,
             success: true,
@@ -667,15 +683,43 @@ public struct DicomCodecWorkflowEngine: Sendable {
         )
     }
 
-    /// Every frame's stored samples: bits outside Bits Stored are not pixel content (PS3.5 8.1.1) and the encoders
-    /// drop them (issue #2851), so a lossless transcode is compared on the samples themselves.
-    private func storedSamples(_ data: Data, environment: [String: String]) async throws -> Data {
-        let reader = DicomDecodedFrameReader(decoder: try makeDecoder(data))
-        var samples = Data()
-        for index in 0 ..< reader.frameCount {
-            samples.append(try await reader.frameExecution(at: index, environment: environment).frame.storedSampleData())
+    /// Compares the stored samples of every frame: bits outside Bits Stored are not pixel content (PS3.5 8.1.1) and the
+    /// encoders drop them (issue #2851), so a lossless transcode is compared on the samples themselves. Colour samples
+    /// come with the Photometric Interpretation that describes them: the same bytes under another one are another image
+    /// (issue #3846).
+    func decodesToTheSameSamples(_ source: Data, _ output: Data, environment: [String: String]) async throws -> Bool {
+        let sourceDecoder = try makeDecoder(source), outputDecoder = try makeDecoder(output)
+        guard try sourceDecoder.decodedColourPhotometricInterpretation() == outputDecoder.decodedColourPhotometricInterpretation() else {
+            return false
         }
-        return samples
+        return try await everyFrame(of: sourceDecoder, and: outputDecoder, environment: environment) {
+            $0.storedSampleData() == $1.storedSampleData()
+        }
+    }
+
+    /// Whether both objects have the same number of frames and `matches` holds for each pair. One frame of each side is
+    /// decoded at a time, and the first pair that differs ends the comparison (issue #4342).
+    private func everyFrame(
+        of source: DCMDecoder, and output: DCMDecoder, environment: [String: String],
+        matches: (DicomDecodedFrame, DicomDecodedFrame) -> Bool
+    ) async throws -> Bool {
+        let sourceReader = DicomDecodedFrameReader(decoder: source), outputReader = DicomDecodedFrameReader(decoder: output)
+        let frameCount = sourceReader.frameCount
+        guard frameCount == outputReader.frameCount else { return false }
+        for index in 0 ..< frameCount {
+            try Task.checkCancellation()
+            let sourceFrame: DicomDecodedFrame, outputFrame: DicomDecodedFrame
+            do {
+                sourceFrame = try await sourceReader.frameExecution(at: index, environment: environment).frame
+                outputFrame = try await outputReader.frameExecution(at: index, environment: environment).frame
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw mapReadError(error, frameIndex: index, sourceUID: source.transferSyntaxUID)
+            }
+            guard matches(sourceFrame, outputFrame) else { return false }
+        }
+        return true
     }
 
     private func pixelData(_ pixels: DicomDecodedFramePixelBuffer) -> Data {
@@ -731,6 +775,8 @@ public struct DicomCodecWorkflowEngine: Sendable {
             return .unsupported(sourceUID: source, targetUID: nil, reasons: [reason])
         case .unsupportedPixelShape(let reason):
             return .unsupported(sourceUID: "unknown", targetUID: nil, reasons: [reason])
+        case .unreadableOverlay:
+            return .unsupported(sourceUID: "unknown", targetUID: nil, reasons: [error.localizedDescription])
         case .encodeFailed(_, let frameIndex, let reason):
             return .corruptFrame(index: frameIndex, reason: reason)
         }

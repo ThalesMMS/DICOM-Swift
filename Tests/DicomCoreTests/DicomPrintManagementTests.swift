@@ -90,6 +90,50 @@ final class DicomPrintManagementTests: XCTestCase {
         XCTAssertNil(queue.entries.first?.failureDescription)
     }
 
+    /// Issue #4310: the reader holds the values of an attribute apart, and only the first one was used.
+    func test_printerConfiguration_readsEveryValueOfTheMultiValuedAttributes() throws {
+        let gray = DicomNetworkUID.basicGrayscalePrintManagementMetaSOPClass
+        let color = DicomNetworkUID.basicColorPrintManagementMetaSOPClass
+        let annotation = DicomNetworkUID.basicAnnotationBoxSOPClass
+        func configuration(classes: [String], spacing: [String]) -> DicomDataSet {
+            let format = DicomDataSet(elements: [
+                printSCPString(DicomPrintTag.imageDisplayFormat, "STANDARD\\1,1", vr: .ST),
+                printSCPString(DicomPrintTag.filmOrientation, "PORTRAIT"),
+                printSCPString(DicomPrintTag.filmSizeID, "8INX10IN"),
+                printSCPString(DicomPrintTag.requestedImageSizeFlag, "YES"),
+                DicomDataElement(tag: DicomPrintTag.printerPixelSpacing, vr: .DS, value: .strings(spacing)),
+                DicomDataElement(tag: DicomTag.rows.rawValue, vr: .US, value: .unsignedIntegers([2000])),
+                DicomDataElement(tag: DicomTag.columns.rawValue, vr: .US, value: .unsignedIntegers([1000]))
+            ])
+            return DicomDataSet(elements: [printSCPSequence(DicomPrintTag.printerConfigurationSequence, [
+                DicomDataSet(elements: [
+                    DicomDataElement(tag: DicomPrintTag.sopClassesSupported, vr: .UI, value: .strings(classes)),
+                    printSCPSequence(DicomPrintTag.supportedImageDisplayFormatsSequence, [format])
+                ])
+            ])])
+        }
+        let written = try DicomDataSetWriter.dataSetData(
+            from: configuration(classes: [gray, color, annotation], spacing: ["0.1", "0.2"]),
+            transferSyntax: .implicitVRLittleEndian
+        )
+        let read = try DicomDataSetParser.dataSet(from: written, transferSyntax: .implicitVRLittleEndian)
+        let inMemory = configuration(classes: [[gray, color, annotation].joined(separator: "\\")], spacing: ["0.1\\0.2"])
+
+        for (name, dataSet) in [("read", read), ("in memory", inMemory)] {
+            let printer = DicomPrinterConfiguration(dataSet: dataSet)
+            XCTAssertEqual(printer.supportedSOPClassUIDs, [gray, color, annotation], name)
+            for meta in [gray, color] {
+                XCTAssertNotNil(printer.configuration(for: meta), name)
+                XCTAssertEqual(printer.requestedImageSizeAllowed(filmBox: DicomFilmBox(), metaSOPClassUID: meta), true, name)
+                XCTAssertEqual(printer.printerPixelSpacing(filmBox: DicomFilmBox(), metaSOPClassUID: meta), [0.1, 0.2], name)
+                XCTAssertEqual(printer.imageBoxSize(filmBox: DicomFilmBox(), metaSOPClassUID: meta), [200, 200], name)
+                let spacing = try XCTUnwrap(printConfiguredPixelSpacing(DicomFilmBox(), meta: meta, configuration: printer))
+                XCTAssertEqual([spacing.row, spacing.column], [0.1, 0.2], name)
+            }
+            XCTAssertNil(printer.configuration(for: DicomNetworkUID.printJobSOPClass), name)
+        }
+    }
+
     func testPrintScopeListsSupportedSOPClassesAndRejectsUnsupportedServices() throws {
         XCTAssertEqual(DicomPrintManagementSupport.supportedSOPClassUIDs, Set([
             DicomNetworkUID.basicGrayscalePrintManagementMetaSOPClass,

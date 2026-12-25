@@ -32,12 +32,33 @@ internal enum StudyPackagePath {
         }
     }
 
-    static func insert(_ path: String, into seen: inout Set<String>, limits: DicomArchiveLimits) throws {
-        try validate(path, limits: limits)
-        let normalized = key(path)
-        guard !seen.contains(normalized), !seen.contains(where: {
-            $0.hasPrefix(normalized + "/") || normalized.hasPrefix($0 + "/")
-        }) else { throw DicomStudyPackageError.duplicateRelativePath(path) }
-        seen.insert(normalized)
+    /// The paths accepted so far, as the files they are and the folders they need. A path that is already either one,
+    /// or that has a file as a folder of its own, is a collision. Each path costs its depth, not the paths before it.
+    struct Index {
+        private var files: Set<String>
+        private var folders: Set<String> = []
+
+        /// `reserved` are keys of files at the root.
+        init(reserved: Set<String> = []) { files = reserved }
+
+        mutating func insert(_ path: String, limits: DicomArchiveLimits) throws {
+            try StudyPackagePath.validate(path, limits: limits)
+            let normalized = StudyPackagePath.key(path)
+            guard !files.contains(normalized), !folders.contains(normalized) else {
+                throw DicomStudyPackageError.duplicateRelativePath(path)
+            }
+            var added: [String] = []
+            var rest = normalized[...]
+            while let slash = rest.lastIndex(of: "/") {
+                rest = rest[..<slash]
+                let folder = String(rest)
+                // A known folder was checked with all those above it.
+                if folders.contains(folder) { break }
+                guard !files.contains(folder) else { throw DicomStudyPackageError.duplicateRelativePath(path) }
+                added.append(folder)
+            }
+            folders.formUnion(added)
+            files.insert(normalized)
+        }
     }
 }

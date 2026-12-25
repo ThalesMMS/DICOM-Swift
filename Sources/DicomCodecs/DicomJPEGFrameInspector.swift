@@ -2,19 +2,19 @@
 //  DicomJPEGFrameInspector.swift
 //  DicomCodecs
 //
-//  Actual non-hierarchical Huffman JPEG marker evidence (SOF0/SOF1/SOF2/SOF3): frame header,
-//  components, scans with their progressive or lossless parameters, tables and restart interval,
-//  without entropy decode. Arithmetic, hierarchical and differential processes are explicit
-//  refusals.
+//  Actual non-hierarchical JPEG marker evidence (Huffman SOF0/SOF1/SOF2/SOF3, arithmetic
+//  SOF9/SOF10/SOF11): frame header, components, scans with their progressive or lossless parameters,
+//  tables and restart interval, without entropy decode. Hierarchical and differential processes
+//  are explicit refusals.
 //
 //  Thales Matheus Mendonça Santos — September 2026
 //
 
 import Foundation
 
-/// Actual non-hierarchical Huffman JPEG marker evidence (SOF0/SOF1/SOF2/SOF3): frame header, components,
-/// scans with their progressive or lossless parameters, tables and restart interval, without entropy decode.
-/// Arithmetic, hierarchical and differential processes are explicit refusals.
+/// Actual non-hierarchical JPEG marker evidence (Huffman SOF0/SOF1/SOF2/SOF3, arithmetic SOF9/SOF10/SOF11): frame
+/// header, components, scans with their progressive or lossless parameters, tables and restart interval, without
+/// entropy decode. Hierarchical and differential processes are explicit refusals.
 public enum DicomJPEGFrameInspector {
     public enum Failure: Error, Equatable, Sendable { case invalidStream, unsupportedProcess, limitExceeded }
 
@@ -24,6 +24,9 @@ public enum DicomJPEGFrameInspector {
         case extendedSequential = "SOF1 extended sequential DCT"
         case progressive = "SOF2 progressive DCT"
         case lossless = "SOF3 lossless predictive"
+        case extendedSequentialArithmetic = "SOF9 extended sequential DCT, arithmetic coding"
+        case progressiveArithmetic = "SOF10 progressive DCT, arithmetic coding"
+        case losslessArithmetic = "SOF11 lossless predictive, arithmetic coding"
     }
 
     public struct Component: Equatable, Sendable {
@@ -76,6 +79,9 @@ public enum DicomJPEGFrameInspector {
             case 0xC0: return .baseline
             case 0xC1: return .extendedSequential
             case 0xC2: return .progressive
+            case 0xC9: return .extendedSequentialArithmetic
+            case 0xCA: return .progressiveArithmetic
+            case 0xCB: return .losslessArithmetic
             default: return .lossless
             }
         }
@@ -123,7 +129,7 @@ public enum DicomJPEGFrameInspector {
                 guard length >= 2, length <= bytes.count - cursor else { throw Failure.invalidStream }
                 let start = cursor + 2, end = cursor + length
                 cursor = end
-                if [0xC0, 0xC1, 0xC2, 0xC3].contains(marker) {
+                if [0xC0, 0xC1, 0xC2, 0xC3, 0xC9, 0xCA, 0xCB].contains(marker) {
                     guard sof == nil, length >= 8 else { throw Failure.invalidStream }
                     precision = Int(bytes[start]); height = word(start + 1); width = word(start + 3)
                     let count = Int(bytes[start + 5])
@@ -133,7 +139,7 @@ public enum DicomJPEGFrameInspector {
                     let precisionValid: Bool
                     switch marker {
                     case 0xC0: precisionValid = precision == 8
-                    case 0xC1, 0xC2: precisionValid = [8, 12].contains(precision)
+                    case 0xC1, 0xC2, 0xC9, 0xCA: precisionValid = [8, 12].contains(precision)
                     default: precisionValid = (2...16).contains(precision)
                     }
                     guard precisionValid else { throw Failure.invalidStream }
@@ -142,13 +148,17 @@ public enum DicomJPEGFrameInspector {
                         let offset = start + 6 + index * 3
                         let identifier = bytes[offset], horizontal = Int(bytes[offset + 1] >> 4), vertical = Int(bytes[offset + 1] & 15)
                         guard identifiers.insert(identifier).inserted, (1...4).contains(horizontal), (1...4).contains(vertical),
-                              bytes[offset + 2] <= 3, marker != 0xC3 || bytes[offset + 2] == 0 else { throw Failure.invalidStream }
+                              bytes[offset + 2] <= 3, ![0xC3, 0xCB].contains(marker) || bytes[offset + 2] == 0 else { throw Failure.invalidStream }
                         components.append(.init(identifier: identifier, horizontalSampling: horizontal, verticalSampling: vertical,
                                                 quantizationTable: Int(bytes[offset + 2])))
                     }
                     sof = marker
                 } else if marker == 0xDA {
                     guard let sof, length >= 6 else { throw Failure.invalidStream }
+                    // SOF10 scans follow the progressive rules of SOF2; arithmetic scans select conditioning, not Huffman tables.
+                    let progressive = sof == 0xC2 || sof == 0xCA, arithmetic = sof >= 0xC9
+                    // SOF11 scans carry the predictor and the point transform of SOF3 (H.1.2).
+                    let predictive = sof == 0xC3 || sof == 0xCB
                     let count = Int(bytes[start])
                     guard (1...4).contains(count), length == 6 + count * 2 else { throw Failure.invalidStream }
                     let ss = Int(bytes[end - 3]), se = Int(bytes[end - 2]), ah = Int(bytes[end - 1] >> 4), al = Int(bytes[end - 1] & 15)
@@ -157,20 +167,20 @@ public enum DicomJPEGFrameInspector {
                         let identifier = bytes[start + 1 + index * 2], table = bytes[start + 2 + index * 2]
                         // Progressive scans revisit components; sequential and lossless scans cover each component once.
                         guard let component = components.first(where: { $0.identifier == identifier }),
-                              sof == 0xC2 || scanned.insert(identifier).inserted,
-                              table >> 4 <= 3, table & 15 <= 3, sof != 0xC3 || table & 15 == 0 else { throw Failure.invalidStream }
-                        if sof == 0xC2 { scanned.insert(identifier) }
+                              progressive || scanned.insert(identifier).inserted,
+                              table >> 4 <= 3, table & 15 <= 3, !predictive || table & 15 == 0 else { throw Failure.invalidStream }
+                        if progressive { scanned.insert(identifier) }
                         identifiers.append(identifier)
                         // B.2.3: the DC table (class 0), the AC table (class 1) and the quantization table selected must be defined.
                         // Progressive DC scans use DC tables only; AC scans use AC tables only; refinement DC scans use none.
-                        let needsDC = sof == 0xC3 || (sof != 0xC2) || (ss == 0 && ah == 0)
-                        let needsAC = sof != 0xC3 && (sof != 0xC2 || ss > 0)
+                        let needsDC = !arithmetic && (predictive || !progressive || (ss == 0 && ah == 0))
+                        let needsAC = !arithmetic && !predictive && (!progressive || ss > 0)
                         defined = defined && (!needsDC || huffman.contains(Int(table >> 4))) && (!needsAC || huffman.contains(16 + Int(table & 15)))
-                            && (sof == 0xC3 || quantization.contains(component.quantizationTable))
+                            && (predictive || quantization.contains(component.quantizationTable))
                     }
-                    if sof == 0xC3 {
+                    if predictive {
                         guard (1...7).contains(ss), se == 0, ah == 0, al < precision else { throw Failure.invalidStream }
-                    } else if sof == 0xC2 {
+                    } else if progressive {
                         // G.1.1.1.1: DC scans have Ss = Se = 0; AC scans carry one component with 1 <= Ss <= Se <= 63;
                         // successive approximation refines one bit at a time (Ah = 0 or Ah = Al + 1).
                         guard ss <= se, se <= 63, ah <= 13, al <= 13, ss == 0 ? se == 0 : count == 1, ah == 0 || ah == al + 1 else {
@@ -181,9 +191,9 @@ public enum DicomJPEGFrameInspector {
                         // coefficient with a warning (issue #2852).
                         guard ss == 0, se == 63 || se == 0, ah == 0, al == 0 else { throw Failure.invalidStream }
                     }
-                    scans.append(.init(componentIdentifiers: identifiers, predictor: sof == 0xC3 ? ss : 0, pointTransform: sof == 0xC3 ? al : 0,
-                                       tablesDefined: defined, spectralStart: sof == 0xC2 ? ss : 0, spectralEnd: sof == 0xC2 ? se : 0,
-                                       successiveHigh: sof == 0xC2 ? ah : 0, successiveLow: sof == 0xC2 ? al : 0))
+                    scans.append(.init(componentIdentifiers: identifiers, predictor: predictive ? ss : 0, pointTransform: predictive ? al : 0,
+                                       tablesDefined: defined, spectralStart: progressive ? ss : 0, spectralEnd: progressive ? se : 0,
+                                       successiveHigh: progressive ? ah : 0, successiveLow: progressive ? al : 0))
                     entropy = true
                 } else if marker == 0xC4 {
                     // B.2.4.2: each DHT segment defines one or more (class, destination) tables.
@@ -211,12 +221,15 @@ public enum DicomJPEGFrameInspector {
                         quantization.insert(Int(selector & 15))
                         offset += 1 + 64 * width
                     }
+                } else if marker == 0xCC {
+                    // B.2.4.3: arithmetic conditioning, pairs of (class and destination, value).
+                    guard (length - 2).isMultiple(of: 2) else { throw Failure.invalidStream }
                 } else if marker == 0xDD {
                     // B.2.4.4: the restart interval in MCUs; zero disables restart markers.
                     guard length == 4 else { throw Failure.invalidStream }
                     restartInterval = word(start)
                 } else if !(marker == 0xFE || (0xE0...0xEF).contains(marker)) {
-                    // Arithmetic (SOF9–SOF15), hierarchical (SOF5–SOF7, DHP/EXP) and differential processes stay explicit refusals.
+                    // Hierarchical (SOF5–SOF7, SOF13–SOF15, DHP/EXP) and differential processes stay explicit refusals.
                     throw Failure.unsupportedProcess
                 }
             }

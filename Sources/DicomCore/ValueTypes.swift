@@ -76,10 +76,10 @@ public struct WindowSettings: Codable, Equatable, Hashable, Sendable {
 
     /// Returns true if the window settings are valid for display
     ///
-    /// Valid window settings must have a positive width. A width of zero or negative
-    /// would result in invalid display mapping.
+    /// Valid window settings must have a finite center and a finite, positive width. Any other
+    /// value would result in invalid display mapping.
     public var isValid: Bool {
-        return width > 0
+        return center.isFinite && width.isFinite && width > 0
     }
 
     // MARK: - Initialization

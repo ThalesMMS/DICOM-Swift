@@ -137,6 +137,7 @@ public final class DicomDIMSEOperationHandle: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var cancelAction: (() -> Void)?
+    private var activityHandler: (@Sendable () -> Void)?
 
     public init(id: UUID = UUID()) {
         self.id = id
@@ -174,6 +175,21 @@ public final class DicomDIMSEOperationHandle: @unchecked Sendable {
         lock.lock()
         cancelAction = nil
         lock.unlock()
+    }
+
+    /// Called for every PDU the operation reads, on the thread that reads it, so a caller can tell a peer that is slowly
+    /// sending a large object from one that went silent.
+    public func setActivityHandler(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        activityHandler = handler
+        lock.unlock()
+    }
+
+    func recordActivity() {
+        lock.lock()
+        let handler = activityHandler
+        lock.unlock()
+        handler?()
     }
 
     public func checkCancellation(operation: DicomDIMSEOperation) throws {
@@ -403,6 +419,9 @@ final class DicomDIMSEPooledAssociationSession: @unchecked Sendable {
     let transport: DicomAssociationTransport
     let association: DicomAssociation
     let request: DicomAssociationRequest
+    /// Whether the last checkout found the association idle instead of opening it. A peer that ended it meanwhile goes
+    /// unnoticed until the next read, since nothing reads an idle association.
+    fileprivate(set) var isReused = false
     private let releaseTimeout: TimeInterval
 
     init(
@@ -421,16 +440,17 @@ final class DicomDIMSEPooledAssociationSession: @unchecked Sendable {
 
     var isOpen: Bool { transport.isOpen }
 
-    func close(gracefully: Bool = false) {
+    /// - Parameter limit: a bound tighter than the release timeout, for a release that another operation waits for.
+    func close(gracefully: Bool = false, within limit: TimeInterval? = nil) {
         if gracefully, transport.isOpen {
-            try? release()
+            try? release(within: limit)
         } else {
             (transport as? DicomCancellableAssociationTransport)?.close()
         }
     }
 
-    func release() throws {
-        let deadline = DispatchTime.now() + max(0, releaseTimeout)
+    func release(within limit: TimeInterval? = nil) throws {
+        let deadline = DispatchTime.now() + max(0, min(releaseTimeout, limit ?? releaseTimeout))
         // Closing a cancellable transport interrupts a blocked read or write, including a partial PDU.
         // The timer belongs to this retired session; it cannot close a later checkout's connection.
         let timeout = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
@@ -475,21 +495,32 @@ final class DicomDIMSEPooledAssociationSession: @unchecked Sendable {
 }
 
 final class DicomDIMSEAssociationLease: DicomCancellableAssociationTransport, @unchecked Sendable {
+    /// Opens a transport, handing it to its argument before the wait for the connection.
+    typealias TransportFactory = (
+        _ willOpen: @escaping (DicomCancellableAssociationTransport) -> Void
+    ) throws -> DicomAssociationTransport
+
     private let pool: DicomDIMSEAssociationPool
     private let configuration: DicomDIMSEConnectionConfiguration
-    private let transportFactory: () throws -> DicomAssociationTransport
+    private let transportFactory: TransportFactory
     private let lock = NSLock()
     private var session: DicomDIMSEPooledAssociationSession?
+    /// The transport of an association still being opened, which `close()` has to interrupt.
+    private var openingTransport: DicomCancellableAssociationTransport?
+    private let reusesIdleAssociation: Bool
+    private var tookIdleAssociation = false
     private var isCancelled = false
     private var isFinished = false
 
     init(
         pool: DicomDIMSEAssociationPool,
         configuration: DicomDIMSEConnectionConfiguration,
-        transportFactory: @escaping () throws -> DicomAssociationTransport
+        reusesIdleAssociation: Bool,
+        transportFactory: @escaping TransportFactory
     ) {
         self.pool = pool
         self.configuration = configuration
+        self.reusesIdleAssociation = reusesIdleAssociation
         self.transportFactory = transportFactory
     }
 
@@ -499,6 +530,9 @@ final class DicomDIMSEAssociationLease: DicomCancellableAssociationTransport, @u
         lock.unlock()
         return value
     }
+
+    /// Whether the lease ran, or ended, on an association the pool had kept idle.
+    var usedIdleAssociation: Bool { lock.withLock { tookIdleAssociation } }
 
     func association(for request: DicomAssociationRequest) throws -> DicomAssociation {
         lock.lock()
@@ -518,10 +552,13 @@ final class DicomDIMSEAssociationLease: DicomCancellableAssociationTransport, @u
             throw DicomNetworkError.networkUnavailable("Pooled association lease is no longer available.")
         }
 
+        defer { lock.withLock { openingTransport = nil } }
         let checkedOut = try pool.checkoutSession(
             for: configuration,
             request: request,
-            transportFactory: transportFactory
+            reusesIdleAssociation: reusesIdleAssociation,
+            transportFactory: { try transportFactory(registerOpening) },
+            willNegotiate: registerOpening
         )
 
         lock.lock()
@@ -534,6 +571,7 @@ final class DicomDIMSEAssociationLease: DicomCancellableAssociationTransport, @u
             throw DicomNetworkError.networkUnavailable("Pooled association lease closed during checkout.")
         }
         session = checkedOut
+        tookIdleAssociation = checkedOut.isReused
         lock.unlock()
         return checkedOut.association
     }
@@ -551,6 +589,15 @@ final class DicomDIMSEAssociationLease: DicomCancellableAssociationTransport, @u
         if let checkedOut {
             pool.discardSession(checkedOut, error: nil)
         }
+        lock.withLock { openingTransport }?.close()
+    }
+
+    private func registerOpening(_ transport: DicomCancellableAssociationTransport) {
+        let isUnavailable = lock.withLock {
+            openingTransport = transport
+            return isCancelled || isFinished
+        }
+        if isUnavailable { transport.close() }
     }
 
     func finish(reusable: Bool, error: Error?) throws {
@@ -605,6 +652,8 @@ public final class DicomDIMSEAssociationPool: @unchecked Sendable {
     /// Releases idle associations once they pass `policy.idleTimeout`, so a peer never drops them first.
     private let idleSweepQueue = DispatchQueue(label: "DicomDIMSEAssociationPool.idleSweep", qos: .utility)
     private var isIdleSweepScheduled = false
+    /// How long a new association waits for a peer to acknowledge the release of an idle one, in seconds.
+    private static let displacedReleaseLimit: TimeInterval = 5
 
     public init(policy: DicomDIMSEAssociationPoolPolicy = DicomDIMSEAssociationPoolPolicy(),
                 logger: DicomDIMSEAssociationPoolLogging? = nil) {
@@ -709,22 +758,32 @@ public final class DicomDIMSEAssociationPool: @unchecked Sendable {
 
     func makeLease(
         for configuration: DicomDIMSEConnectionConfiguration,
-        fallbackTransportFactory: @escaping () throws -> DicomAssociationTransport
+        reusesIdleAssociation: Bool = true,
+        fallbackTransportFactory: @escaping DicomDIMSEAssociationLease.TransportFactory
     ) -> DicomDIMSEAssociationLease {
-        let factory = transportFactory.map { configuredFactory in
-            { try configuredFactory(configuration) }
-        } ?? fallbackTransportFactory
+        let factory: DicomDIMSEAssociationLease.TransportFactory
+        if let transportFactory {
+            factory = { _ in try transportFactory(configuration) }
+        } else {
+            factory = fallbackTransportFactory
+        }
         return DicomDIMSEAssociationLease(
             pool: self,
             configuration: configuration,
+            reusesIdleAssociation: reusesIdleAssociation,
             transportFactory: factory
         )
     }
 
+    /// - Parameters:
+    ///   - reusesIdleAssociation: false opens a new association even when an idle one serves the request.
+    ///   - willNegotiate: receives a new transport before the wait for the peer's answer to the association.
     func checkoutSession(
         for configuration: DicomDIMSEConnectionConfiguration,
         request: DicomAssociationRequest,
+        reusesIdleAssociation: Bool = true,
         transportFactory: () throws -> DicomAssociationTransport,
+        willNegotiate: ((DicomCancellableAssociationTransport) -> Void)? = nil,
         now: Date = Date()
     ) throws -> DicomDIMSEPooledAssociationSession {
         let expiredSessions = takeExpiredIdle(now: now)
@@ -753,8 +812,9 @@ public final class DicomDIMSEAssociationPool: @unchecked Sendable {
             return true
         }
 
-        if let index = entries.firstIndex(where: { $0.session.request == request }) {
+        if reusesIdleAssociation, let index = entries.firstIndex(where: { $0.session.request == request }) {
             let entry = entries.remove(at: index)
+            entry.session.isReused = true
             if entries.isEmpty {
                 entriesByKey.removeValue(forKey: key)
             } else {
@@ -766,19 +826,27 @@ public final class DicomDIMSEAssociationPool: @unchecked Sendable {
             return entry.session
         }
 
-        if entries.isEmpty {
-            entriesByKey.removeValue(forKey: key)
-        } else {
-            entriesByKey[key] = entries
+        // A peer may serve one association at a time, and an idle one of this pool would then keep the new one out. Any
+        // idle one of the peer does, whatever its key: a retrieve does not share the timeouts and syntaxes of a query.
+        entriesByKey[key] = entries
+        var displacedEntries: [Entry] = []
+        for (idleKey, idleEntries) in entriesByKey where idleKey.host == key.host && idleKey.port == key.port {
+            entriesByKey.removeValue(forKey: idleKey)
+            displacedEntries.append(contentsOf: idleEntries)
+            for _ in idleEntries {
+                recordLocked(kind: .closedIdle, key: idleKey, idleCount: 0, now: now, reason: "displacedByNewAssociation")
+            }
         }
-        recordLocked(kind: .created, key: key, idleCount: entries.count, now: now)
+        recordLocked(kind: .created, key: key, idleCount: 0, now: now)
         lock.unlock()
         deadEntries.forEach { $0.session.close() }
+        displacedEntries.forEach { $0.session.close(gracefully: true, within: Self.displacedReleaseLimit) }
 
         var openedTransport: DicomAssociationTransport?
         do {
             let transport = try transportFactory()
             openedTransport = transport
+            if let cancellable = transport as? DicomCancellableAssociationTransport { willNegotiate?(cancellable) }
             let association = try DicomAssociationSCU(request: request).open(using: transport)
             return DicomDIMSEPooledAssociationSession(
                 key: key,
@@ -993,6 +1061,9 @@ public struct DicomNetworkAuditEvent: Codable, Equatable, Sendable {
     public var attempt: Int
     public var status: UInt16?
     public var errorDescription: String?
+    /// Seconds between the `started` event of the same attempt and this one, measured on a monotonic clock
+    /// (issue #3414). Nil on `started` and `blocked`, and on an outcome whose start was not recorded.
+    public var duration: TimeInterval?
 
     public init(timestamp: Date = Date(),
                 operation: DicomDIMSEOperation,
@@ -1002,7 +1073,9 @@ public struct DicomNetworkAuditEvent: Codable, Equatable, Sendable {
                 calledAETitle: String,
                 attempt: Int,
                 status: UInt16? = nil,
-                errorDescription: String? = nil) {
+                errorDescription: String? = nil,
+                duration: TimeInterval? = nil) {
+        self.duration = duration
         self.timestamp = timestamp
         self.operation = operation
         self.outcome = outcome
@@ -1012,6 +1085,13 @@ public struct DicomNetworkAuditEvent: Codable, Equatable, Sendable {
         self.attempt = attempt
         self.status = status
         self.errorDescription = errorDescription
+    }
+}
+
+extension DispatchTime {
+    /// Seconds elapsed since this instant.
+    var secondsElapsed: TimeInterval {
+        TimeInterval(DispatchTime.now().uptimeNanoseconds - uptimeNanoseconds) / 1_000_000_000
     }
 }
 
@@ -1147,14 +1227,22 @@ final class DicomDIMSEReplayTrackingTransport: DicomCancellableAssociationTransp
     let underlying: DicomAssociationTransport
     private let lock = NSLock()
     private var sent = false
+    private var answered = false
     var requestWasSent: Bool {
         lock.lock()
         defer { lock.unlock() }
         return sent
     }
+    /// Whether the peer sent any part of a DIMSE message.
+    var answerWasReceived: Bool { lock.withLock { answered } }
     var isOpen: Bool { underlying.isOpen }
 
-    init(_ underlying: DicomAssociationTransport) { self.underlying = underlying }
+    private let didRead: (() -> Void)?
+
+    init(_ underlying: DicomAssociationTransport, didRead: (() -> Void)? = nil) {
+        self.underlying = underlying
+        self.didRead = didRead
+    }
 
     func writePDU(_ data: Data) throws {
         if data.first == DicomPDUType.pData.rawValue {
@@ -1165,6 +1253,11 @@ final class DicomDIMSEReplayTrackingTransport: DicomCancellableAssociationTransp
         try underlying.writePDU(data)
     }
 
-    func readPDU() throws -> Data { try underlying.readPDU() }
+    func readPDU() throws -> Data {
+        let pdu = try underlying.readPDU()
+        if pdu.first == DicomPDUType.pData.rawValue { lock.withLock { answered = true } }
+        didRead?()
+        return pdu
+    }
     func close() { (underlying as? DicomCancellableAssociationTransport)?.close() }
 }

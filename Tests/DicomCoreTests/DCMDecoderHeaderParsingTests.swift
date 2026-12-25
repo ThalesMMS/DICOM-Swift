@@ -35,6 +35,81 @@ final class DCMDecoderHeaderParsingTests: XCTestCase {
         XCTAssertGreaterThan(decoder.offset, 0)
     }
 
+    // MARK: - US elements whose value is not 2 bytes long (issue #4386)
+
+    func test_emptyPlanarConfiguration_doesNotShiftTheElementsAfterIt() async throws {
+        for (label, transferSyntax, data) in try Self.images(replacing: DicomDataElement(
+            tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .empty)) {
+            let decoder = try DCMDecoder(data: data)
+            XCTAssertEqual(decoder.height, 2, label)
+            XCTAssertEqual(decoder.width, 3, label)
+            XCTAssertEqual(decoder.getPixels16(), [1, 2, 300, 4, 5, 6], label)
+            XCTAssertNil(decoder.intValue(for: .planarConfiguration), label)
+            XCTAssertEqual(decoder.dataSet[.planarConfiguration]?.value, .empty, label)
+            XCTAssertEqual(decoder.dataSet.int(for: .bitsStored), 12, label)
+
+            // The 2D viewer decodes the file of one frame, which has the empty element too.
+            let artifact = try decoder.singleFramePart10Data(at: 0)
+            XCTAssertEqual(try DCMDecoder(data: artifact).dataSet[.planarConfiguration]?.value, .empty, label)
+            let session = try await DicomSourceFrameSession.open(source: DicomByteSource(data: data))
+            let frame = try await session.frame(at: 0)
+            await session.close()
+            XCTAssertEqual(frame.storedSampleData(), Data([1, 0, 2, 0, 0x2C, 1, 4, 0, 5, 0, 6, 0]), label)
+
+            let edited = try DicomPart10Rewriter().rewrite(data, replacing: [
+                DicomDataElement(tag: DicomTag.patientID.rawValue, vr: .LO, value: .strings(["AFTER"]))
+            ])
+            XCTAssertEqual(edited.transferSyntax, transferSyntax, label)
+        }
+    }
+
+    func test_usValueOfFourBytes_doesNotShiftTheElementsAfterIt() throws {
+        for tag in [DicomTag.planarConfiguration, .pixelRepresentation] {
+            for (label, _, data) in try Self.images(replacing: DicomDataElement(
+                tag: tag.rawValue, vr: .US, value: .unsignedIntegers([0, 7]))) {
+                let decoder = try DCMDecoder(data: data)
+                XCTAssertEqual(decoder.intValue(for: tag), 0, label)
+                XCTAssertEqual(decoder.dataSet[tag]?.value, .unsignedIntegers([0, 7]), label)
+                XCTAssertEqual(decoder.getPixels16(), [1, 2, 300, 4, 5, 6], label)
+            }
+        }
+    }
+
+    func test_emptyRowsOrColumns_refuseTheImage() throws {
+        for tag in [DicomTag.rows, .columns] {
+            for (label, _, data) in try Self.images(replacing: DicomDataElement(tag: tag.rawValue, vr: .US, value: .empty)) {
+                XCTAssertThrowsError(try DCMDecoder(data: data), label)
+            }
+        }
+    }
+
+    /// A 3 x 2 monochrome image of 12 stored bits, with `element` in place of its own, in each native transfer syntax.
+    private static func images(replacing element: DicomDataElement) throws
+        -> [(label: String, transferSyntax: DicomTransferSyntax, data: Data)] {
+        let samples: [UInt16] = [1, 2, 300, 4, 5, 6]
+        func number(_ tag: DicomTag, _ value: UInt) -> DicomDataElement {
+            DicomDataElement(tag: tag.rawValue, vr: .US, value: .unsignedIntegers([value]))
+        }
+        return try [DicomTransferSyntax.implicitVRLittleEndian, .explicitVRLittleEndian, .explicitVRBigEndian].map { syntax in
+            let pixels = samples.reduce(into: Data()) { data, value in
+                let low = UInt8(value & 0xFF), high = UInt8(value >> 8)
+                data.append(contentsOf: syntax == .explicitVRBigEndian ? [high, low] : [low, high])
+            }
+            var dataSet = DicomDataSet(elements: [
+                DicomDataElement(tag: DicomTag.sopClassUID.rawValue, vr: .UI, value: .strings(["1.2.840.10008.5.1.4.1.1.7"])),
+                DicomDataElement(tag: DicomTag.sopInstanceUID.rawValue, vr: .UI, value: .strings(["2.25.43860001"])),
+                number(.samplesPerPixel, 1), number(.rows, 2), number(.columns, 3), number(.bitsAllocated, 16),
+                number(.bitsStored, 12), number(.highBit, 11), number(.pixelRepresentation, 0),
+                DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings(["MONOCHROME2"])),
+                DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OW, value: .bytes(pixels))
+            ])
+            dataSet.set(element)
+            let options = DicomPart10WriterOptions(transferSyntax: syntax)
+            return ("\(String(element.tag, radix: 16)), \(syntax)", syntax,
+                    try DicomDataSetWriter.part10Data(from: dataSet, options: options))
+        }
+    }
+
     @MainActor
     func test_cancelledTask_completedHeaderParseSucceeds() async throws {
         let image = DicomDataSet(elements: [
@@ -175,6 +250,17 @@ final class DCMDecoderHeaderParsingTests: XCTestCase {
         XCTAssertTrue(decoder.fileReadSucceeded)
         XCTAssertNotNil(decoder.encapsulatedPixelDataDescriptor)
         XCTAssertGreaterThan(decoder.offset, 0)
+
+        // The fragments kept for the loaded file go with it.
+        XCTAssertNotNil(decoder.cachedEncapsulatedPixelDataDescriptor)
+        let reload = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try decoder.loadDicomData(data)
+        }
+        _ = await reload.result
+        XCTAssertFalse(decoder.fileReadSucceeded)
+        XCTAssertNil(decoder.cachedEncapsulatedPixelDataDescriptor)
+        XCTAssertNil(decoder.encapsulatedPixelDataDescriptor)
     }
 
     @MainActor

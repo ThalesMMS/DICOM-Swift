@@ -169,6 +169,16 @@ final class DicomRoutingEvaluatorTests: XCTestCase {
         XCTAssertEqual(evaluator.evaluate(Self.subject(phi: false), now: Self.now).routed.map(\.ruleID), ["b"])
     }
 
+    func test_destinationWithoutPHIAuthorization_refusesOnlyTheRulesThatRequireIt() {
+        let hook = DicomRoutingDestination(id: "pacs", kind: .webhook, displayName: "Hook", acceptsLossy: false,
+                                           phiAuthorized: false)
+        let evaluator = DicomRoutingEvaluator(rules: [Self.rule("a"), Self.rule("b", requiresPHI: false)],
+            destinations: DicomRoutingDestinationCatalog(destinations: [hook]))
+        let plan = evaluator.evaluate(Self.subject(phi: true), now: Self.now)
+        XCTAssertEqual(plan.decisions.first?.reasons, [.phiNotAuthorized])
+        XCTAssertEqual(plan.routed.map(\.ruleID), ["b"])
+    }
+
     func test_duplicateDestination_prefersStatRegardlessOfRuleIDAndInputOrder() throws {
         let other = DicomRoutingDestination(id: "other", kind: .stowRS, displayName: "Other", acceptsLossy: false)
         let catalog = DicomRoutingDestinationCatalog(destinations: [Self.destination(), other])

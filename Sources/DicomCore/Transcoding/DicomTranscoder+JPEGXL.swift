@@ -21,7 +21,7 @@ extension DicomTranscoder {
                 reason: "Irreversible JPEG XL transcoding does not carry a DICOM ICC Profile; the reversible routes embed it."
             )
         }
-        let descriptor = try jpegXLDescriptor(decoder: decoder, destination: destination)
+        let descriptor = try jpegXLDescriptor(decoder: decoder, destination: destination, intent: intent)
         let decision = DicomCodecCapabilities.resolve(
             DicomCodecCapabilityRequest(operation: .encode, descriptor: descriptor, intent: intent),
             environment: environment
@@ -61,6 +61,7 @@ extension DicomTranscoder {
                 decoder: decoder,
                 frameIndex: index,
                 source: source,
+                destination: destination,
                 environment: environment
             )
             let byteCount = uncompressedByteCount.addingReportingOverflow(storedBytes.count)
@@ -99,19 +100,10 @@ extension DicomTranscoder {
         }
 
         let encapsulation = try Self.encapsulate(fragments: fragments)
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
         Self.replaceEncapsulatedPixelData(in: &dataSet, with: encapsulation)
         if descriptor.samplesPerPixel == 3 {
-            dataSet.set(DicomDataElement(
-                tag: DicomTag.photometricInterpretation.rawValue,
-                vr: .CS,
-                value: .strings(["RGB"])
-            ))
-            dataSet.set(DicomDataElement(
-                tag: DicomTag.planarConfiguration.rawValue,
-                vr: .US,
-                value: .unsignedIntegers([0])
-            ))
+            try Self.applyStoredColourMetadata(to: &dataSet, decoder: decoder, destination: destination)
         }
 
         var outputSOPInstanceUID: String?
@@ -145,11 +137,12 @@ extension DicomTranscoder {
         source: DicomTransferSyntax,
         intent: DicomEncodingIntent
     ) throws -> DicomCompressedFrameDescriptor {
-        guard source == .jpegBaseline || source == .jpegExtended else {
+        guard Self.jpegRecompressionProcess(of: source) != nil else {
             throw TranscodeError.routeUnsupported(
                 sourceUID: source.rawValue,
                 destinationUID: DicomTransferSyntax.jpegXLJPEGRecompression.rawValue,
-                diagnostics: ["JPEG XL JPEG Recompression accepts 8-bit JPEG Baseline (.50) or JPEG Extended (.51) input only."]
+                diagnostics: ["JPEG XL JPEG Recompression accepts 8-bit Huffman JPEG input only: JPEG Baseline (.50), "
+                    + "JPEG Extended (.51) or the retired progressive syntaxes (.53, .55)."]
             )
         }
         guard intent == .reversible else {
@@ -180,8 +173,7 @@ extension DicomTranscoder {
             let jpeg: Data
             do {
                 jpeg = try Self.jpegStreamWithoutDICOMPadding(frameReader.frameData(at: index))
-                let expectedProcess: UInt8 = source == .jpegExtended ? 0xC1 : 0xC0
-                guard DicomJXLSwiftBackend.jpegProcess(of: jpeg) == expectedProcess else {
+                guard DicomJXLSwiftBackend.jpegProcess(of: jpeg) == Self.jpegRecompressionProcess(of: source) else {
                     throw DicomJXLSwiftBackendError.jpegRecompressionFailed(
                         reason: "frame \(index) JPEG process does not match source transfer syntax \(source.rawValue)")
                 }
@@ -208,13 +200,24 @@ extension DicomTranscoder {
         }
 
         let encapsulation = try Self.encapsulate(fragments: fragments)
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: .jpegXLJPEGRecompression)
         Self.replaceEncapsulatedPixelData(in: &dataSet, with: encapsulation)
         return try write(
             dataSet,
             decoder: decoder,
             transferSyntax: .jpegXLJPEGRecompression
         )
+    }
+
+    /// The SOF marker of the frames a source syntax carries into `.111`, nil where the route does not exist: the JPEG
+    /// XL reconstruction data covers Huffman-coded SOF0, SOF1 and SOF2 frames, not the arithmetic-coded ones.
+    static func jpegRecompressionProcess(of source: DicomTransferSyntax) -> UInt8? {
+        switch source {
+        case .jpegBaseline: return 0xC0
+        case .jpegExtended: return 0xC1
+        case .jpegSpectralSelection, .jpegFullProgression: return 0xC2
+        default: return nil
+        }
     }
 
     /// `.111` → `.50`/`.51`: every fragment is reconstructed to its JPEG
@@ -275,7 +278,7 @@ extension DicomTranscoder {
             }
         }
         let encapsulation = try Self.encapsulate(fragments: fragments)
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
         Self.replaceEncapsulatedPixelData(in: &dataSet, with: encapsulation)
         return try write(dataSet, decoder: decoder, transferSyntax: destination)
     }
@@ -314,7 +317,8 @@ extension DicomTranscoder {
 
     private func jpegXLDescriptor(
         decoder: DCMDecoder,
-        destination: DicomTransferSyntax
+        destination: DicomTransferSyntax,
+        intent: DicomEncodingIntent = .reversible
     ) throws -> DicomCompressedFrameDescriptor {
         let bitsStored = decoder.intValue(for: .bitsStored) ?? decoder.bitDepth
         let highBit = decoder.intValue(for: .highBit) ?? max(0, bitsStored - 1)
@@ -360,6 +364,8 @@ extension DicomTranscoder {
                     + "JPEG recompression is limited to JPEG Baseline or JPEG Extended 8-bit MONOCHROME2 or RGB/YBR_FULL_422."
             )
         }
+        // YBR_FULL_422 names RGB samples only when the source decoder converts them, as the DCT ones do.
+        if !recompression { try Self.requireRGBSamples(decoder: decoder, destination: destination, intent: intent) }
         return DicomCompressedFrameDescriptor(
             transferSyntaxUID: destination.rawValue,
             rows: decoder.height,

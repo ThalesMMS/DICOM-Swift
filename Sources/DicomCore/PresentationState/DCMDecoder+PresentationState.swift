@@ -126,7 +126,8 @@ private enum DicomGrayscalePresentationStateParser {
               red.count >= redDescriptor.entryCount,
               green.count >= greenDescriptor.entryCount,
               blue.count >= blueDescriptor.entryCount else {
-            return nil
+            // No usable tables: the well-known palette named by Palette Color Lookup Table UID (issue #3403).
+            return DCMDecoder.wellKnownPaletteColorLookupTable(in: decoder.dataSet)
         }
         return DicomPaletteColorLookupTable(
             redDescriptor: redDescriptor,
@@ -195,7 +196,8 @@ private enum DicomGrayscalePresentationStateParser {
             presentationLUTShape: base.presentationLUTShape,
             photometricInterpretation: base.photometricInterpretation,
             suggestedPresets: base.suggestedPresets,
-            presentationLUT: base.presentationLUT
+            presentationLUT: base.presentationLUT,
+            voiLUTFunction: DicomVOILUTFunction(dicomValue: dataSet.string(for: .voiLUTFunction))
         )
     }
 
@@ -236,7 +238,7 @@ private enum DicomGrayscalePresentationStateParser {
         DicomPresentationGraphicObject(
             annotationUnits: item.dataSet.string(for: .graphicAnnotationUnits) ?? "PIXEL",
             graphicType: item.dataSet.string(for: .graphicType) ?? "POLYLINE",
-            graphicData: item.dataSet.floats(for: .graphicData),
+            graphicData: item.dataSet.coordinates(for: DicomTag.graphicData.rawValue),
             graphicFilled: item.dataSet.string(for: .graphicFilled).map { $0.dicomGSPSTrimmedValue.uppercased() == "Y" },
             compoundGraphicInstanceID: uint32(in: item.dataSet, for: .compoundGraphicInstanceID),
             trackingID: item.dataSet.string(for: .trackingID),
@@ -274,7 +276,7 @@ private enum DicomGrayscalePresentationStateParser {
             instanceID: instanceID,
             units: item.dataSet.string(for: .compoundGraphicUnits) ?? "",
             graphicType: item.dataSet.string(for: .compoundGraphicType) ?? "",
-            graphicData: item.dataSet.floats(for: .graphicData),
+            graphicData: item.dataSet.coordinates(for: DicomTag.graphicData.rawValue),
             graphicFilled: yesNo(in: item.dataSet, for: .graphicFilled),
             rotationAngle: item.dataSet.float(for: .rotationAngle),
             rotationPoint: simd2(from: item.dataSet.floats(for: .rotationPoint)),
@@ -413,33 +415,40 @@ private enum DicomGrayscalePresentationStateParser {
     }
 
     fileprivate static func shutters(from decoder: DCMDecoder) -> [DicomPresentationShutter] {
-        let shapes = decoder.dataSet.strings(for: .shutterShape)
+        shutters(in: decoder.dataSet) { decoder.overlayPlanes() }
+    }
+
+    /// The shutters `dataSet` declares: the object itself, or an item of its Frame Display Shutter Sequence.
+    fileprivate static func shutters(
+        in dataSet: DicomDataSet, overlayPlanes: () -> [DicomOverlayPlane]
+    ) -> [DicomPresentationShutter] {
+        let shapes = dataSet.strings(for: .shutterShape)
             .map { $0.dicomGSPSTrimmedValue.uppercased() }
         guard !shapes.isEmpty else { return [] }
 
         var shutters: [DicomPresentationShutter] = []
         if shapes.contains("RECTANGULAR"),
-           let left = decoder.dataSet.int(for: .shutterLeftVerticalEdge),
-           let right = decoder.dataSet.int(for: .shutterRightVerticalEdge),
-           let upper = decoder.dataSet.int(for: .shutterUpperHorizontalEdge),
-           let lower = decoder.dataSet.int(for: .shutterLowerHorizontalEdge) {
+           let left = dataSet.int(for: .shutterLeftVerticalEdge),
+           let right = dataSet.int(for: .shutterRightVerticalEdge),
+           let upper = dataSet.int(for: .shutterUpperHorizontalEdge),
+           let lower = dataSet.int(for: .shutterLowerHorizontalEdge) {
             shutters.append(.rectangular(left: Int32(clamping: left),
                                          right: Int32(clamping: right),
                                          upper: Int32(clamping: upper),
                                          lower: Int32(clamping: lower)))
         }
 
-        let center = decoder.dataSet.ints(for: .centerOfCircularShutter)
+        let center = dataSet.ints(for: .centerOfCircularShutter)
         if shapes.contains("CIRCULAR"),
            center.count >= 2,
-           let radius = decoder.dataSet.int(for: .radiusOfCircularShutter) {
+           let radius = dataSet.int(for: .radiusOfCircularShutter) {
             shutters.append(.circular(center: SIMD2<Int32>(
                 Int32(clamping: center[0]),
                 Int32(clamping: center[1])
             ), radius: Int32(clamping: radius)))
         }
 
-        let vertexValues = decoder.dataSet.ints(for: .verticesOfPolygonalShutter)
+        let vertexValues = dataSet.ints(for: .verticesOfPolygonalShutter)
         if shapes.contains("POLYGONAL"), vertexValues.count >= 6 {
             let vertices = stride(from: 0, to: vertexValues.count - 1, by: 2).map {
                 SIMD2<Int32>(Int32(clamping: vertexValues[$0]), Int32(clamping: vertexValues[$0 + 1]))
@@ -448,17 +457,17 @@ private enum DicomGrayscalePresentationStateParser {
         }
 
         if shapes.contains("BITMAP"),
-           let overlayGroup = decoder.dataSet.int(for: .shutterOverlayGroup),
+           let overlayGroup = dataSet.int(for: .shutterOverlayGroup),
            isShutterOverlayGroup(overlayGroup),
            let group = UInt16(exactly: overlayGroup),
-           let plane = decoder.overlayPlanes().first(where: { $0.group == overlayGroup }) {
+           let plane = overlayPlanes().first(where: { $0.group == overlayGroup }) {
             shutters.append(.bitmap(DicomPresentationBitmapShutter(
                 overlayGroup: group,
                 rows: plane.rows,
                 columns: plane.columns,
                 originRow: plane.originRow,
                 originColumn: plane.originColumn,
-                presentationValue: decoder.dataSet.int(for: .shutterPresentationValue).flatMap {
+                presentationValue: dataSet.int(for: .shutterPresentationValue).flatMap {
                     UInt16(exactly: $0)
                 },
                 mask: plane.mask
@@ -561,6 +570,20 @@ private enum DicomGrayscalePresentationStateParser {
                 message: "The bitmap shutter could not be decoded and was not rendered."
             ))
         }
+        // An activation layer without Overlay Data turns on an overlay of the referenced images, not one of the state.
+        let undrawnOverlays = stride(from: 0x6000, through: 0x601E, by: 2).filter { group in
+            let base = group << 16
+            return decoder.dataSet.contains(base | 0x3000)
+                && decoder.dataSet.strings(for: base | 0x1001).contains { !$0.dicomGSPSTrimmedValue.isEmpty }
+                && !(shutterShapes.contains("BITMAP") && shutterOverlayGroup == group)
+        }
+        if !undrawnOverlays.isEmpty {
+            result.append(DicomPresentationStateDiagnostic(
+                code: "overlay-plane-not-rendered",
+                message: "Marks stored as overlay planes are preserved but not displayed: "
+                    + undrawnOverlays.map { String(format: "group %04X", $0) }.joined(separator: ", ") + "."
+            ))
+        }
         if displayedAreas.contains(where: { $0.pixelOriginInterpretation == "VOLUME" }) {
             result.append(DicomPresentationStateDiagnostic(
                 code: "volume-pixel-origin-not-rendered",
@@ -600,28 +623,9 @@ private enum DicomGrayscalePresentationStateParser {
     }
 
     private static func parseItems(in decoder: DCMDecoder, for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = decoder.tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= decoder.dicomData.count else {
-            return []
-        }
-        let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) ?? .explicitVRLittleEndian
-        let valueLengthLimit: DicomSequenceValueParser.ValueLengthLimit?
-        if tag == .softcopyVOILUTSequence {
-            valueLengthLimit = DCMDecoder.voiLUTValueLengthLimit
-        } else {
-            valueLengthLimit = nil
-        }
-        return (try? DicomSequenceValueParser.parseItems(
-            in: decoder.dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: decoder.littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: decoder.activeCharacterSet,
-            valueLengthLimit: valueLengthLimit
-        )) ?? []
+        let limit: DicomSequenceValueParser.ValueLengthLimit? =
+            if tag == .softcopyVOILUTSequence { DCMDecoder.voiLUTValueLengthLimit } else { nil }
+        return decoder.sequenceItemsUnsafe(for: tag, valueLengthLimit: limit)
     }
 }
 
@@ -631,5 +635,28 @@ extension DCMDecoder {
     /// is `dataSet.int(for: .shutterPresentationValue)`.
     public func displayShutters() -> [DicomPresentationShutter] {
         synchronized { DicomGrayscalePresentationStateParser.shutters(from: self) }
+    }
+
+    /// The Display Shutter of one frame, with its Shutter Presentation Value: the one of its functional groups (Frame
+    /// Display Shutter Sequence (0018,9472), which Enhanced XA and XRF images have), else of the shared ones, else the
+    /// image's own. `dataSet` is ``dataSetWithoutPixelData`` as the caller already read it, for one that asks for many
+    /// frames.
+    public func displayShutter(
+        forFrame frameIndex: Int, in dataSet: DicomDataSet
+    ) -> (shutters: [DicomPresentationShutter], presentationValue: Int?) {
+        guard frameIndex >= 0 else { return ([], nil) }
+        let perFrameItems = dataSet.sequenceItems(for: .perFrameFunctionalGroupsSequence)
+        let groups = [
+            perFrameItems.indices.contains(frameIndex) ? perFrameItems[frameIndex] : nil,
+            dataSet.sequenceItems(for: .sharedFunctionalGroupsSequence).first
+        ]
+        let declared = groups.compactMap { $0?.dataSet.sequenceItems(for: 0x0018_9472).first?.dataSet } + [dataSet]
+        for source in declared {
+            let shutters = DicomGrayscalePresentationStateParser.shutters(in: source) {
+                overlayPlanes(forFrame: frameIndex, in: dataSet)
+            }
+            if !shutters.isEmpty { return (shutters, source.int(for: .shutterPresentationValue)) }
+        }
+        return ([], nil)
     }
 }

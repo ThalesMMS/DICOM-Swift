@@ -611,6 +611,37 @@ final class DicomJPEG2000CodecTests: XCTestCase {
         XCTAssertEqual(decoded.width, width)
     }
 
+    /// Samples wider than the 16 bits a frame holds are refused by the SIZ, before a region is copied out of the
+    /// decoded image (#4066).
+    func test_moreThan16BitsInTheSIZ_areRefusedBeforeDecoding() async throws {
+        let width = 48, height = 40
+        let descriptor = Self.descriptor(width: width, height: height, bitsStored: 16)
+        var codestream = try await Self.ownCodestream(Self.samples(width: width, height: height, precision: 16, components: 1),
+                                                      descriptor: descriptor)
+        let requests = [nil, DicomPartialDecodeRequest(region: .init(x: 9, y: 5, width: 20, height: 30)), DicomPartialDecodeRequest(resolutionLevel: 0)]
+        let ssiz = codestream.startIndex + 42
+        XCTAssertEqual(codestream[ssiz], 15)
+        for bits in [17, 24, 38] {
+            codestream[ssiz] = UInt8(bits - 1)
+            for partialRequest in requests {
+                do {
+                    _ = try await DicomJ2KSwiftBackend().decode(DicomFrameDecodeRequest(
+                        frameData: codestream, descriptor: descriptor, frameIndex: 0, partialRequest: partialRequest))
+                    XCTFail("\(bits) bits were accepted")
+                } catch DicomJ2KSwiftBackendError.metadataMismatch(_, let reason) {
+                    XCTAssertEqual(reason, "component 0 is \(bits)-bit, incompatible with 16 stored bits")
+                }
+            }
+            let inspection = try DicomJ2KCodestreamInspector.inspect(codestream)
+            XCTAssertThrowsError(try DicomJ2KSwiftBackend.checkSIZ(inspection, descriptor: descriptor, partial: true))
+            // A CBD marker segment (T.801 Annex J) gives the depth of the reconstructed samples, here 16 bits.
+            let reconstructed = codestream.prefix(45) + Data([0xFF, 0x78, 0, 5, 0x80, 1, 15]) + codestream.dropFirst(45)
+            let part2 = try DicomJ2KCodestreamInspector.inspect(reconstructed)
+            XCTAssertEqual(part2.components[0].precision, bits)
+            XCTAssertNoThrow(try DicomJ2KSwiftBackend.checkSIZ(part2, descriptor: descriptor, partial: true))
+        }
+    }
+
     // MARK: - Deterministic parallel decode
 
     func test_parallelCodeBlockDecodeIsDeterministicAndHonoursCancellation() async throws {
@@ -740,6 +771,27 @@ final class DicomJPEG2000CodecTests: XCTestCase {
             lowpass: [3], highpass: [2], boundaryExtension: .symmetric, uOrigin: 1), [4, 2])
         XCTAssertEqual(try transform.inverseTransform53Optimized(
             lowpass: [3], highpass: [2, 4], boundaryExtension: .symmetric, uOrigin: 1), [3, 1, 5])
+    }
+
+    /// Issue #4531: the encoder has no variable DC offset, and does not write a codestream that announces one.
+    func test_encodingWithADCOffset_isRefusedTyped() async throws {
+        let samples = Data((0..<(32 * 32)).map { UInt8(truncatingIfNeeded: 100 + $0 % 50) })
+        let image = J2KImage(width: 32, height: 32, components: [
+            J2KComponent(index: 0, bitDepth: 8, signed: false, width: 32, height: 32, data: samples)
+        ], colorSpace: .grayscale)
+        for tileSize in [(width: 0, height: 0), (width: 16, height: 16)] {
+            var configuration = J2KEncodingConfiguration(quality: 1, lossless: true, decompositionLevels: 1, tileSize: tileSize)
+            configuration.dcOffsetConfiguration = J2KDCOffsetConfiguration(enabled: true)
+            do {
+                _ = try await J2KEncoder(encodingConfiguration: configuration).encode(image)
+                XCTFail("a codestream was written that announces an offset it does not have")
+            } catch J2KError.notImplemented(let reason) {
+                XCTAssertTrue(reason.contains("DC offset"), reason)
+            }
+            configuration.dcOffsetConfiguration = .disabled
+            let codestream = try await J2KEncoder(encodingConfiguration: configuration).encode(image)
+            XCTAssertFalse(codestream.isEmpty)
+        }
     }
 
     func test_encodingConfiguration_codestreamChangesCompareUnequal() {

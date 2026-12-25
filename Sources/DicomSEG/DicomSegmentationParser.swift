@@ -49,7 +49,7 @@ package enum DicomSegmentationParser {
         let bitsAllocated = source.bitsAllocated
         let maximumFractionalValue = source.integer(DicomTag.maximumFractionalValue.rawValue) ?? 255
 
-        guard rows > 0, columns > 0 else { return nil }
+        guard rows > 0, columns > 0, !rows.multipliedReportingOverflow(by: columns).overflow else { return nil }
         let segmentationType = DicomSegmentationType(
             rawValue: source.text(DicomTag.segmentationType.rawValue).dicomSegTrimmedValue) ?? .unknown
         var diagnostics: [DicomSegmentationDiagnostic] = []
@@ -62,21 +62,27 @@ package enum DicomSegmentationParser {
         let perFrameItems = source.sequenceItems(.perFrameFunctionalGroupsSequence)
         let hasFunctionalGroups = !sharedItems.isEmpty || !perFrameItems.isEmpty
         let sharedGeometry = sharedItems.first.map { DicomFrameGeometryGroups(dataSet: $0.dataSet) }
-        // Undecoded frames are bounded by the items that describe them, not by the declared count alone.
-        let frameCount = decodingFrames ? declaredFrameCount
-            : min(declaredFrameCount, max(1, perFrameItems.count))
-
-        // A refused compressed object retains metadata and diagnostics, but no partial masks.
+        // The frames to read never come from the declared count alone: it can say anything, and memory is taken for
+        // each one (issue #3935).
+        let frameCount: Int
         var encapsulated: DicomSegmentationEncapsulatedFrames?
-        var refused = false
-        if decodingFrames, case .encapsulated(let makeFrames) = source.pixelData {
+        if !decodingFrames {
+            // Undecoded frames are bounded by the items that describe them.
+            frameCount = min(declaredFrameCount, max(1, perFrameItems.count))
+        } else if case .encapsulated(let makeFrames) = source.pixelData {
             do {
-                encapsulated = try makeFrames()
+                let mapped = try makeFrames()
+                encapsulated = mapped
+                frameCount = mapped.frameCount
             } catch {
-                refused = true
+                // A refused compressed object retains metadata and diagnostics, but no partial masks.
+                frameCount = 0
                 diagnostics.append(error as? DicomSegmentationDiagnostic
                     ?? .init(code: .compressedFrameDecodeFailed, transferSyntaxUID: source.transferSyntaxUID))
             }
+        } else {
+            guard nativePixelData(of: source, holds: declaredFrameCount) else { return nil }
+            frameCount = declaredFrameCount
         }
         var frames: [DicomSegmentationFrame] = []
         frames.reserveCapacity(frameCount)
@@ -85,7 +91,6 @@ package enum DicomSegmentationParser {
             && DicomSegmentsOverlap(rawValue: source.text(0x00620013).dicomSegTrimmedValue) == .no
         let steps = checksOverlap ? 2 * frameCount : frameCount
         for frameIndex in 0..<frameCount {
-            if refused { break }
             var pixelData = DicomSegmentationPixelData.uninterpreted(Data())
             if decodingFrames {
                 try progress?.step(frameIndex, of: steps)
@@ -182,8 +187,9 @@ package enum DicomSegmentationParser {
                     diagnostics.append(.init(code: .labelmapValueWithoutSegment, frameIndex: frame.index))
                 }
             }
+            // The segmentation a frame derives from is not one of the images the series items list.
             if !seriesItems.isEmpty, frame.sourceImageReferences.contains(where: { reference in
-                !knownInstances.contains(DicomSourceImageReferenceIdentity(reference, includesFrames: false,
+                !DicomSegmentationBuilder.isSegmentation(sopClassUID: reference.referencedSOPClassUID) && !knownInstances.contains(DicomSourceImageReferenceIdentity(reference, includesFrames: false,
                                                                            includesContentSelectors: false))
             }) {
                 diagnostics.append(.init(code: .referencedInstanceNotInReferencedSeries, frameIndex: frame.index))
@@ -348,6 +354,19 @@ package enum DicomSegmentationParser {
                 .compactMap { DicomCodedConcept(dataSet: $0.dataSet) },
             recommendedDisplayGrayscaleValue: dataSet[0x0062000C]?.intValue.flatMap(UInt16.init(exactly:))
         )
+    }
+
+    /// Whether native Pixel Data holds `frameCount` frames, counted in bits because packed frames run on across
+    /// bytes; false when it is missing.
+    private static func nativePixelData(of source: DicomSegmentationSource, holds frameCount: Int) -> Bool {
+        guard case .native(_, let range?, _) = source.pixelData else { return false }
+        var bits = max(1, source.bitsAllocated)
+        for factor in [source.rows, source.columns, frameCount] {
+            let product = bits.multipliedReportingOverflow(by: factor)
+            guard !product.overflow else { return false }
+            bits = product.partialValue
+        }
+        return bits <= range.count * 8
     }
 
     private static func framePixelData(

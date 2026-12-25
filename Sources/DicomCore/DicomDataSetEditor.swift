@@ -142,7 +142,7 @@ public enum DicomDataSetEditor {
     /// transfer syntax, pixel bytes and every UID round-trip are checked on the reopened output.
     public static func apply(_ edit: DicomDataSetEdit, toPart10 data: Data,
                              makeUID: () -> String = DicomDataSetWriter.makeUID) throws -> (result: DicomPart10RewriteResult, edit: DicomDataSetEditResult) {
-        let decoder = try DCMDecoder(data: data)
+        let decoder = try DCMDecoder(data: data, requiresImage: false)
         let source = try DicomPart10PixelDataPreserver.dataSet(from: decoder)
         let edited = try apply(edit, to: source, makeUID: makeUID)
         // Top-level elements whose subtree changed are replaced whole; UID replacements are applied recursively by

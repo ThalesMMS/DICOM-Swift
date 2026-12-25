@@ -23,6 +23,7 @@ import Foundation
 ///
 /// Between attempts the client waits the server's `Retry-After`, given in seconds or as an HTTP date. A `Retry-After`
 /// longer than `maximumRetryAfter` ends the attempts, and the error keeps it so the caller can schedule its own retry.
+/// One of more than seven days counts as none given.
 /// Without `Retry-After` the wait doubles from `initialBackoff` up to `maximumBackoff`, with random jitter.
 /// Cancelling the task ends a wait at once.
 public struct DicomWebRetryPolicy: Equatable, Sendable {

@@ -20,8 +20,10 @@ struct ProfilesCommand: ParsableCommand {
         abstract: "List the SOP Classes qualified by composed validation",
         discussion: """
             Each row is a SOP Class whose IOD modules are composed on native transfer syntaxes,
-            with a profile corpus and an independent comparison. Other SOP Classes keep the
-            moduleRuleUnavailable limitation. The list is not a general conformance statement.
+            with a profile corpus and an independent comparison. The other storage SOP Classes
+            are checked against the generated PS3.3 tables (generatedModuleRule limitation);
+            a SOP Class outside both keeps the moduleRuleUnavailable limitation. The list is
+            not a general conformance statement.
             """
     )
 

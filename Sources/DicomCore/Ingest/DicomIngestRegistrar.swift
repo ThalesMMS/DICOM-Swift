@@ -60,6 +60,8 @@ public actor DicomIngestGate {
 public protocol DicomIngestRegistrar: Sendable {
     var gate: DicomIngestGate { get }
     var supportsPromotion: Bool { get }
+    /// The host keeps every conflict until its owner removes it, so `DicomConflictRetention` never trims them.
+    var retainsConflicts: Bool { get }
     /// Memory registrars return fileSynced; retentionConfirmed requires a host retention contract.
     var durability: DicomDurabilityLevel { get }
     func classify(sopInstanceUID: String, contentSHA256: String) async throws -> DicomIngestClassification
@@ -75,6 +77,7 @@ public protocol DicomIngestRegistrar: Sendable {
 
 public extension DicomIngestRegistrar {
     var supportsPromotion: Bool { false }
+    var retainsConflicts: Bool { false }
     // issue #2532: registrars without replacement semantics must refuse rather than register a second original.
     func promote(canonical: DicomIngestRecord, conflict: DicomIngestRecord) async throws {
         throw DicomIngestError.invalidJournal

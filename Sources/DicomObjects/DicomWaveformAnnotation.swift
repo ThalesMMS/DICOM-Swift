@@ -64,8 +64,8 @@ public struct DicomWaveformAnnotation: Equatable, Sendable {
                   conceptNameModifiers: modifiers(0x0040A043), conceptCodeModifiers: modifiers(0x0040A168),
                   numericValues: ds.floats(for: 0x0040A30A), measurementUnits: code(0x004008EA),
                   temporalRangeType: ds.string(for: 0x0040A130).flatMap(TemporalRangeType.init(rawValue:)),
-                  referencedSamplePositions: ds.ints(for: 0x0040A132),
-                  referencedTimeOffsets: ds.floats(for: 0x0040A138), referencedDateTimes: ds.strings(for: 0x0040A13A))
+                  referencedSamplePositions: ds.integerCoordinates(for: 0x0040A132),
+                  referencedTimeOffsets: ds.coordinates(for: 0x0040A138), referencedDateTimes: ds.strings(for: 0x0040A13A))
     }
 
     package var dataSet: DicomDataSet {
@@ -112,10 +112,7 @@ package func waveformSequence(_ tag: Int, _ items: [DicomDataSet]) -> DicomDataE
 }
 
 package func waveformCode(_ code: DicomCodedConcept, modifiers: [DicomCodedConcept] = []) -> DicomDataSet {
-    var e: [DicomDataElement] = [
-        .init(tag: 0x00080100, vr: .SH, value: .strings([code.codeValue])),
-        .init(tag: 0x00080102, vr: .SH, value: .strings([code.codingSchemeDesignator]))
-    ]
+    var e = code.codeElements
     if let meaning = code.codeMeaning { e.append(.init(tag: 0x00080104, vr: .LO, value: .strings([meaning]))) }
     if let version = code.codingSchemeVersion { e.append(.init(tag: 0x00080103, vr: .SH, value: .strings([version]))) }
     if !modifiers.isEmpty { e.append(waveformSequence(0x0040A195, modifiers.map { waveformCode($0) })) }

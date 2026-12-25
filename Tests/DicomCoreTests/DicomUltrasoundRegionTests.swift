@@ -141,6 +141,31 @@ final class DicomUltrasoundRegionTests: XCTestCase {
         XCTAssertEqual(region.referencePixelPhysicalValueY, -20)
     }
 
+    /// The four attributes are Type 3: one the file does not have is not a zero, and a zero it states is one (#4431).
+    func test_ultrasoundRegions_tellAnAbsentReferenceFromAZero() throws {
+        func region(_ elements: [DicomDataElement]) throws -> DicomUltrasoundRegion {
+            var doppler = regionDataSet(
+                bounds: (0, 0, 100, 100), spatialFormat: 3, dataType: 5, unitX: 4, unitY: 7, deltaX: 0.01, deltaY: -2
+            )
+            for element in elements { doppler.set(element) }
+            var dataSet = imageDataSet()
+            dataSet.set(sequence(0x00186011, [doppler]))
+            return try XCTUnwrap(open(dataSet).ultrasoundRegions().first)
+        }
+        let absent = try region([])
+        XCTAssertNil(absent.referencePixelX0)
+        XCTAssertNil(absent.referencePixelY0)
+        XCTAssertNil(absent.referencePixelPhysicalValueX)
+        XCTAssertNil(absent.referencePixelPhysicalValueY)
+
+        let zero = try region([
+            signedLong(0x00186022, 0), DicomDataElement(tag: 0x0018602A, vr: .FD, value: .floats([0]))
+        ])
+        XCTAssertNil(zero.referencePixelX0)
+        XCTAssertEqual(zero.referencePixelY0, 0)
+        XCTAssertEqual(zero.referencePixelPhysicalValueY, 0)
+    }
+
     func testUltrasoundRegionsForFramePrefersFrameThenSharedThenLegacy() throws {
         let legacy = regionDataSet(bounds: (0, 0, 10, 10), spatialFormat: 1, dataType: 1,
                                    unitX: 3, unitY: 3, deltaX: 0.1, deltaY: 0.1)

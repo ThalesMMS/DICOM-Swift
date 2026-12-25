@@ -200,6 +200,46 @@ final class DicomWebLegacyMultipartTests: XCTestCase {
         }
     }
 
+    /// Issue #4751: the count of this framing had a limit of its own, below the one of the data set parser, and items and
+    /// delimiters took from it.
+    func test_structuralBudget_isTheOneOfTheDataSetParser() throws {
+        let tile = item(0xfffee000, element(0x0040a160, "UT", Data("text".utf8)), undefined: true) + item(0xfffee00d)
+        let tiles = element(0x0040a730, "SQ", tile + tile + tile + item(0xfffee0dd), undefined: true)
+        // SOP Instance UID, the sequence, one element in each of its three items, and Pixel Data.
+        let source = file("2.25.112", pixel: Data([1, 2])), pixels = element(0x7fe00010, "OB", Data([1, 2]))
+        let object = source.dropLast(pixels.count) + tiles + pixels
+        let dataSet = try XCTUnwrap(object.range(of: number(0x0008, width: 2) + number(0x0018, width: 2) + Data("UI".utf8))).lowerBound
+        for (elements, items) in [(6, 3), (5, 3), (6, 2)] {
+            let limits = DicomDataSetParseLimits(maximumSequenceDepth: 64, maximumElementCount: elements, maximumItemCount: items)
+            let isAccepted = (try? DicomDataSetParser.dataSet(from: Data(object[dataSet...]), limits: limits)) != nil
+            XCTAssertEqual(isAccepted, elements == 6 && items == 3)
+            var decoder = DicomWebLegacyMultipartDecoder(boundary: "sample", limits: .init(), dataSetLimits: limits)
+            var events: [DicomWebMultipartEvent] = []
+            func decode() throws {
+                try decoder.feed(wire([Data(object)]), into: &events)
+                events += try decoder.finish()
+            }
+            if isAccepted {
+                try decode()
+                XCTAssertEqual(events.last, .partEnd)
+            } else {
+                XCTAssertThrowsError(try decode()) {
+                    XCTAssertEqual($0 as? DicomWebMultipartStreamError, elements < 6
+                        ? .limitExceeded("maximumDICOMElements", limit: elements) : .limitExceeded("maximumDICOMItems", limit: items))
+                }
+            }
+        }
+    }
+
+    /// The default budget admits what the former limit of 1,000,000 headers refused.
+    func test_dataSetOfMoreThanAMillionHeaders_isAccepted() throws {
+        let emptyItem = item(0xfffee000)
+        var items = Data(capacity: 1_000_001 * emptyItem.count)
+        for _ in 0..<1_000_001 { items.append(emptyItem) }
+        let source = file("2.25.113") + element(0x7fe11001, "SQ", items + item(0xfffee0dd), undefined: true)
+        XCTAssertEqual(try parse(wire([source]), chunk: 1 << 20), [source])
+    }
+
     func test_largeValues_emitDeterministicBoundedPayloadBlocks() throws {
         var pixels = Data(repeating: 7, count: 65536)
         let marker = Data("\r\n--sample--\r\n".utf8)

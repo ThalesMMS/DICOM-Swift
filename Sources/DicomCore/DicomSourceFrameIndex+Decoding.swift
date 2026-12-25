@@ -13,6 +13,42 @@ extension DicomSourceFrameIndex {
     /// Writes one selected frame through the existing writer, retaining stored sample
     /// representation and selected functional groups. The source frame count lives in this index.
     func part10Data(frame: Int, rawFrame: Data) throws -> Data {
+        try part10Data(frame: frame, rawFrame: rawFrame, dataSet: metadata.dataSet, forDecodingOnly: false)
+    }
+
+    /// The Part 10 object a frame is decoded from, which has nothing that no frame is decoded or described with. Its
+    /// pixels and metadata are those of `part10Data(frame:rawFrame:)`.
+    func codecPart10Data(frame: Int, rawFrame: Data, input: CodecInput) throws -> Data {
+        _ = try ranges(forFrame: frame)
+        switch input {
+        case .encapsulated(let header):
+            return try header.part10Data(frames: frame..<(frame + 1), rawFrame: rawFrame)
+        case .native(let dataSet):
+            return try part10Data(frame: frame, rawFrame: rawFrame, dataSet: dataSet, forDecodingOnly: true)
+        }
+    }
+
+    /// What the codec inputs of all the frames have in common (issue #4420): private data or raw data of the equipment
+    /// of many megabytes would otherwise be copied, encoded and parsed again for each frame.
+    enum CodecInput: Sendable {
+        case encapsulated(DicomSingleFrameCodecHeader)
+        /// The writer encodes a native frame together with its header, so only the elements are shared.
+        case native(DicomDataSet)
+    }
+
+    func makeCodecInput() throws -> CodecInput {
+        guard nativeLayout == nil else { return .native(metadata.dataSet.reducedForDecoding()) }
+        return .encapsulated(try DicomSingleFrameCodecHeader(
+            dataSet: metadata.dataSet, transferSyntax: metadata.transferSyntax, frameCount: frameCount, forDecodingOnly: true))
+    }
+
+    /// About the metadata bytes in the codec input of one frame.
+    func codecMetadataBytes(_ input: CodecInput) -> Int {
+        guard case .encapsulated(let header) = input else { return frameMetadataBytes }
+        return header.byteCount + metadata.perFrameFunctionalGroupsBytes / max(1, frameCount)
+    }
+
+    private func part10Data(frame: Int, rawFrame: Data, dataSet: DicomDataSet, forDecodingOnly: Bool) throws -> Data {
         _ = try ranges(forFrame: frame)
         var rawFrame = rawFrame
         var packedBitOffset = try packedBitOffset(forFrame: frame)
@@ -23,11 +59,20 @@ extension DicomSourceFrameIndex {
             packedBitOffset = 0
         }
         return try DicomSingleFramePart10Writer.data(
-            dataSet: metadata.dataSet, transferSyntax: metadata.transferSyntax,
+            dataSet: dataSet, transferSyntax: metadata.transferSyntax,
             frameCount: frameCount, frame: frame, rawFrame: rawFrame,
             nativeLayout: nativeLayout, packedBitOffset: packedBitOffset,
-            pixelDataTag: metadata.pixelDataTag, wordSwapLeadingBytes: try wordSwapLeadingBytes(forFrame: frame)
+            pixelDataTag: metadata.pixelDataTag, wordSwapLeadingBytes: try wordSwapLeadingBytes(forFrame: frame),
+            forDecodingOnly: forDecodingOnly
         )
+    }
+
+    /// About the metadata bytes in the header written for one frame: all but the functional groups of the other frames.
+    /// A component collection is written with the groups of its frames, so it counts them all.
+    var frameMetadataBytes: Int {
+        guard !holdsComponentCollections else { return metadata.metadataCopiedBytes }
+        let perFrame = metadata.perFrameFunctionalGroupsBytes
+        return metadata.metadataCopiedBytes - perFrame + perFrame / max(1, frameCount)
     }
 
     /// JPEG 2000 Part 2 Multi-component objects (`.92/.93`): every fragment is one component collection whose
@@ -54,7 +99,7 @@ extension DicomSourceFrameIndex {
         try DicomSingleFramePart10Writer.data(
             dataSet: metadata.dataSet, transferSyntax: metadata.transferSyntax,
             frameCount: frameCount, frame: frames.lowerBound, rawFrame: rawCollection,
-            nativeLayout: nil, packedBitOffset: 0, pixelDataTag: metadata.pixelDataTag, frames: frames
+            nativeLayout: nil, packedBitOffset: 0, pixelDataTag: metadata.pixelDataTag, frames: frames, forDecodingOnly: true
         )
     }
 
@@ -89,7 +134,8 @@ extension DicomSourceFrameIndex {
             metadata: reader.makeMetadata(width: decoded.metadata.width, height: decoded.metadata.height,
                                           frameCount: frameCount, frameIndex: 0,
                                           codestreamPrecision: decoded.metadata.bitsStored,
-                                          decodedSampleBits: decoded.metadata.bitsAllocated))
+                                          decodedSampleBits: decoded.metadata.bitsAllocated,
+                                          rightAlignsStoredBits: decoded.metadata.highBit == decoded.metadata.bitsStored - 1))
     }
 
     func decodeArray(frame: Int, part10: Data) async throws -> DicomDecodedFrame {
@@ -100,7 +146,8 @@ extension DicomSourceFrameIndex {
             metadata: reader.makeMetadata(width: decoded.metadata.width, height: decoded.metadata.height,
                                           frameCount: frameCount, frameIndex: 0,
                                           codestreamPrecision: decoded.metadata.bitsStored,
-                                          decodedSampleBits: decoded.metadata.bitsAllocated))
+                                          decodedSampleBits: decoded.metadata.bitsAllocated,
+                                          rightAlignsStoredBits: decoded.metadata.highBit == decoded.metadata.bitsStored - 1))
     }
 
     func decodePartial(frame: Int, part10: Data, request: DicomPartialFrameDecodeRequest) async throws -> DicomPartialFrameDecodeResult {

@@ -166,7 +166,11 @@ public struct DicomImagePreprocessor {
         decoder: DCMDecoder,
         options: DicomImagePreprocessOptions = DicomImagePreprocessOptions()
     ) throws -> DicomRenderedBitmap {
-        guard let descriptor = decoder.pixelDataDescriptor else {
+        // Compressed Pixel Data has no native layout: its frame is decoded, and shown from the stored samples (issue #4253).
+        let decodedFrame: DicomDecodedFrame? = try decoder.compressedImage
+            ? DicomDecodedFrameReader(decoder: decoder).frame(at: options.frameIndex)
+            : nil
+        guard let descriptor = decodedFrame.flatMap(Self.descriptor(of:)) ?? decoder.pixelDataDescriptor else {
             throw DicomImagePreprocessingError.missingPixelData
         }
         guard options.frameIndex >= 0, options.frameIndex < descriptor.numberOfFrames else {
@@ -176,7 +180,9 @@ public struct DicomImagePreprocessor {
             )
         }
 
-        let source = try makeSourceBitmap(decoder: decoder, descriptor: descriptor, options: options)
+        let source = try makeSourceBitmap(
+            decoder: decoder, descriptor: descriptor, decodedFrame: decodedFrame, options: options
+        )
         let resized: DicomRenderedBitmap
         if let outputSize = options.outputSize {
             resized = try DicomBitmapResizer.resized(source, to: outputSize)
@@ -190,8 +196,16 @@ public struct DicomImagePreprocessor {
     private func makeSourceBitmap(
         decoder: DCMDecoder,
         descriptor: DicomPixelDataDescriptor,
+        decodedFrame: DicomDecodedFrame?,
         options: DicomImagePreprocessOptions
     ) throws -> DicomRenderedBitmap {
+        if descriptor.samplesPerPixel != 1, let decodedFrame {
+            return try DicomRenderedBitmap(
+                width: descriptor.columns,
+                height: descriptor.rows,
+                rgbData: Self.displayColors(of: decodedFrame, decoder: decoder)
+            )
+        }
         if descriptor.samplesPerPixel != 1 {
             let displayBuffer = try decoder.displayRGBPixelBuffer(frame: options.frameIndex)
             return try DicomRenderedBitmap(
@@ -201,11 +215,22 @@ public struct DicomImagePreprocessor {
             )
         }
 
+        if let colors = try paletteRGB(
+            decoder: decoder, descriptor: descriptor, decodedFrame: decodedFrame, options: options
+        ) {
+            return try DicomRenderedBitmap(width: descriptor.columns, height: descriptor.rows, rgbData: colors)
+        }
+
         let pixelsPerFrame = descriptor.rows * descriptor.columns
-        let profile = options.displayTransformProfile ?? decoder.displayTransformProfile
+        guard let storedValues = decodedFrame?.storedGrayValues() ?? decoder.storedPixelValues(frame: options.frameIndex, sample: 0),
+              storedValues.count == pixelsPerFrame else {
+            throw DicomImagePreprocessingError.displayTransformFailed(pixelIndex: 0)
+        }
+        let profile = options.displayTransformProfile ?? decoder.displayTransformProfile(forFrame: options.frameIndex)
+        // Without a window, the one of this frame's own values, in the units of the profile that shows them.
         let selection = options.displaySelection
             ?? profile.defaultSelection
-            ?? decoder.calculatePercentileWindow(lower: 0.01, upper: 0.99).map { .customWindow($0) }
+            ?? DCMDecoder.percentileWindow(ofStoredValues: storedValues, profile: profile).map { .customWindow($0) }
 
         // Issue #1906: at most 2^BitsStored distinct stored values exist, so
         // the whole presentation chain — Modality LUT/rescale, VOI,
@@ -224,9 +249,6 @@ public struct DicomImagePreprocessor {
         var rgb = Data()
         rgb.reserveCapacity(pixelsPerFrame * 3)
 
-        guard let storedValues = decoder.storedPixelValues(frame: options.frameIndex, sample: 0), storedValues.count == pixelsPerFrame else {
-            throw DicomImagePreprocessingError.displayTransformFailed(pixelIndex: 0)
-        }
         for pixelIndex in 0..<pixelsPerFrame {
             let storedValue = storedValues[pixelIndex]
             let displayValue: UInt8?
@@ -245,6 +267,56 @@ public struct DicomImagePreprocessor {
         }
 
         return try DicomRenderedBitmap(width: descriptor.columns, height: descriptor.rows, rgbData: rgb)
+    }
+
+    /// The colors of a one-sample frame that takes them from a palette, with the conversion of the viewer; nil for a
+    /// frame shown in gray (issue #4257). A selected window acts on the gray part of a supplemental palette.
+    private func paletteRGB(
+        decoder: DCMDecoder,
+        descriptor: DicomPixelDataDescriptor,
+        decodedFrame: DicomDecodedFrame?,
+        options: DicomImagePreprocessOptions
+    ) throws -> Data? {
+        let isPalette = DicomPhotometricInterpretation(descriptor.photometricInterpretation) == .paletteColor
+        let supplemental = isPalette || !DicomSupplementalPaletteColor.isDeclared(in: decoder.dataSet, frameIndex: options.frameIndex)
+            ? nil : decoder.supplementalPaletteColorLookupTable
+        guard isPalette || supplemental != nil else { return nil }
+        let frame = try decodedFrame ?? DicomDecodedFrameReader(decoder: decoder).frame(at: options.frameIndex)
+        guard let supplemental, let selection = options.displaySelection else {
+            return try decoder.displayRGB8(decodedFrame: frame)
+        }
+        return decoder.supplementalPaletteDisplayRGB8(
+            decodedFrame: frame, palette: supplemental,
+            gray: (options.displayTransformProfile ?? decoder.displayTransformProfile(forFrame: options.frameIndex), selection)
+        )
+    }
+
+    /// The size and the sample format of a decoded frame, whose samples are not at an offset of the file.
+    private static func descriptor(of frame: DicomDecodedFrame) -> DicomPixelDataDescriptor? {
+        let metadata = frame.metadata
+        return DicomPixelDataDescriptor(
+            rows: metadata.height, columns: metadata.width, numberOfFrames: metadata.frameCount,
+            bitsAllocated: metadata.bitsAllocated, bitsStored: metadata.bitsStored, highBit: metadata.highBit,
+            pixelRepresentation: metadata.pixelRepresentation, samplesPerPixel: metadata.samplesPerPixel,
+            planarConfiguration: metadata.planarConfiguration,
+            photometricInterpretation: metadata.photometricInterpretation, pixelDataOffset: 0
+        )
+    }
+
+    /// A color frame as RGB8. Some decoders undo the YBR of the declared Photometric Interpretation and others do not.
+    private static func displayColors(of frame: DicomDecodedFrame, decoder: DCMDecoder) throws -> Data {
+        guard try decoder.decodedColourPhotometricInterpretation() == "RGB" else {
+            return try decoder.displayRGB8(decodedFrame: frame)
+        }
+        switch frame.pixels {
+        case .rgb8(let interleaved):
+            return Data(interleaved)
+        case .rgb16(let interleaved):
+            let maximum = (1 << min(max(frame.metadata.bitsStored, 1), 16)) - 1
+            return Data(interleaved.map { UInt8((Double(min(Int($0), maximum)) * 255 / Double(maximum)).rounded()) })
+        case .gray8, .gray16:
+            throw DicomImagePreprocessingError.invalidBitmapData("The decoded frame has no color samples.")
+        }
     }
 }
 

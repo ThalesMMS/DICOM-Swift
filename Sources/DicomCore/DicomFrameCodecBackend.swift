@@ -43,7 +43,11 @@ enum DicomCodecFamily: String, CaseIterable, Codable, Hashable, Sendable {
             return .deflatedFrames
         case .encapsulatedUncompressedExplicitVRLittleEndian:
             return .encapsulatedUncompressed
-        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder:
+        case .jpegBaseline, .jpegExtended, .jpegSpectralSelection, .jpegFullProgression,
+             .jpegLossless, .jpegLosslessFirstOrder,
+             .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic,
+             .jpegLosslessArithmetic, .jpegExtendedHierarchical, .jpegExtendedHierarchicalArithmetic, .jpegSpectralSelectionHierarchical, .jpegSpectralSelectionHierarchicalArithmetic,
+             .jpegFullProgressionHierarchical, .jpegFullProgressionHierarchicalArithmetic, .jpegLosslessHierarchical, .jpegLosslessHierarchicalArithmetic:
             return .jpeg
         case .jpegLSLossless, .jpegLSNearLossless:
             return .jpegLS

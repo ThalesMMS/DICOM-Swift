@@ -16,6 +16,8 @@ public struct DicomRTDoseDiagnostic: Equatable, Sendable {
         case dvhDataCountMismatch
         case dvhReferencedROIInvalid
         case absoluteZNonTransverseOrientation
+        /// The grid went through lossy compression, so its values are not the ones that were calculated.
+        case lossyPixelData
     }
 
     public let code: Code

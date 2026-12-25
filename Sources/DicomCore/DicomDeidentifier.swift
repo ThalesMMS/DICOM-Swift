@@ -10,6 +10,7 @@
 //  Thales Matheus Mendonça Santos — September 2026
 //
 
+import CryptoKit
 import Foundation
 
 /// The Basic Application Level Confidentiality Profile plus the options a caller enables, with the
@@ -31,7 +32,31 @@ public struct DicomDeidentificationProfile: Equatable, Sendable {
     public enum Override: Equatable, Sendable {
         case keep
         case remove
+        /// A value. `{hash}` in it stands for a pseudonym of the original value: 16 hexadecimal digits of
+        /// HMAC-SHA-256 under the session's pseudonym key, or `{hash:N}` for N digits (4 to 64). The same
+        /// original under the same key gives the same pseudonym in every export.
         case replace(String)
+        /// DA and DT values moved by the session's date shift, whatever the options say; other VRs are kept.
+        case shiftDate
+        /// UI values replaced through the session's UID map even under Retain UIDs; a sequence is emptied and
+        /// any other VR receives a dummy.
+        case replaceUID
+    }
+
+    /// A private attribute named by its Private Creator: the block a file reserves for a creator varies, so the
+    /// tag alone does not say which attribute it is (PS3.5 7.8.1).
+    public struct PrivateAttribute: Hashable, Sendable {
+        public let group: Int
+        /// Private Creator, compared without surrounding spaces and without case.
+        public let creator: String
+        /// The low byte of the element number, the part the creator defines: 0x99 for (gggg,xx99).
+        public let element: Int
+
+        public init(group: Int, creator: String, element: Int) {
+            self.group = group
+            self.creator = creator.trimmingCharacters(in: .whitespaces).uppercased()
+            self.element = element & 0xFF
+        }
     }
 
     public var options: Set<Option>
@@ -46,6 +71,10 @@ public struct DicomDeidentificationProfile: Equatable, Sendable {
     /// with the full-dates option, so an attribute added to the Standard after the table cannot leak a date.
     public var removesUnlistedTemporalAttributes: Bool
     public var overrides: [Int: Override]
+    /// Caller overrides for private attributes addressed by creator, in whichever block the file reserves for
+    /// it. An override in `overrides` for the same tag wins. `DicomDeidentifier.plannedAction(forTag:vr:)` has no
+    /// data set to read the creator from and does not report them.
+    public var privateOverrides: [PrivateAttribute: Override]
     /// Free text recorded in De-identification Method (0012,0063) besides the profile and option names.
     public var methodDescription: String?
     /// Clean Pixel Data Option: regions the caller knows to carry burned-in information, blanked in every frame.
@@ -55,7 +84,7 @@ public struct DicomDeidentificationProfile: Equatable, Sendable {
 
     public init(options: Set<Option> = [], burnedInAnnotationPolicy: BurnedInPolicy = .reject, unknownBurnedInPolicy: BurnedInPolicy = .flag,
                 keepsUnlistedPrivateElements: Bool = false, removesUnlistedTemporalAttributes: Bool = true,
-                overrides: [Int: Override] = [:], methodDescription: String? = nil, pixelRedactionRegions: [DicomPixelEdit.Region] = [],
+                overrides: [Int: Override] = [:], privateOverrides: [PrivateAttribute: Override] = [:], methodDescription: String? = nil, pixelRedactionRegions: [DicomPixelEdit.Region] = [],
                 pixelRedactionTemplates: [DicomPixelRedactionTemplate] = DicomPixelRedactionTemplate.verified) {
         self.options = options
         self.burnedInAnnotationPolicy = burnedInAnnotationPolicy
@@ -63,6 +92,7 @@ public struct DicomDeidentificationProfile: Equatable, Sendable {
         self.keepsUnlistedPrivateElements = keepsUnlistedPrivateElements
         self.removesUnlistedTemporalAttributes = removesUnlistedTemporalAttributes
         self.overrides = overrides
+        self.privateOverrides = privateOverrides
         self.methodDescription = methodDescription
         self.pixelRedactionRegions = pixelRedactionRegions
         self.pixelRedactionTemplates = pixelRedactionTemplates
@@ -117,25 +147,48 @@ public final class DicomDeidentificationSession: @unchecked Sendable {
         public var uidMap: [String: String]
         public var dateShiftDays: Int
         public var uidRoot: String
+        public var pseudonymKey: Data
     }
 
     private let lock = NSLock()
     private var uidMap: [String: String]
     public let dateShiftDays: Int
     public let uidRoot: String
+    /// The HMAC key of `{hash}` pseudonyms. Reusing it in a later session gives each original value the same pseudonym.
+    public let pseudonymKey: Data
 
-    /// A fresh session; the date shift is random in [-3650, -1] days unless given.
-    public init(uidRoot: String = "2.25", dateShiftDays: Int? = nil) {
+    /// A fresh session; the date shift is random in [-3650, -1] days and the pseudonym key is 256 random bits unless given.
+    public init(uidRoot: String = "2.25", dateShiftDays: Int? = nil, pseudonymKey: Data? = nil) {
         self.uidRoot = uidRoot
         self.dateShiftDays = dateShiftDays ?? -Int.random(in: 1...3650)
+        self.pseudonymKey = pseudonymKey ?? SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         uidMap = [:]
     }
 
-    /// Resumes a session from reversal material (same mappings, same shift).
+    /// Resumes a session from reversal material (same mappings, same shift, same pseudonym key).
     public init(reversalKey: ReversalKey) {
         uidRoot = reversalKey.uidRoot
         dateShiftDays = reversalKey.dateShiftDays
+        pseudonymKey = reversalKey.pseudonymKey
         uidMap = reversalKey.uidMap
+    }
+
+    /// The pseudonym of a value: the first `digits` (4 to 64) uppercase hexadecimal digits of its HMAC-SHA-256
+    /// under `pseudonymKey`. Padding spaces and NULs around the value do not change it.
+    public func pseudonym(for value: String, digits: Int = 16) -> String {
+        let trimmed = value.trimmingCharacters(in: CharacterSet(charactersIn: " \0"))
+        let code = HMAC<SHA256>.authenticationCode(for: Data(("value:" + trimmed).utf8), using: SymmetricKey(data: pseudonymKey))
+        return String(code.map { String(format: "%02X", $0) }.joined().prefix(min(64, max(4, digits))))
+    }
+
+    /// `template` with every `{hash}` and `{hash:N}` replaced by the pseudonym of `original`.
+    public func pseudonymized(_ template: String, original: String) -> String {
+        var result = template
+        while let range = result.range(of: #"\{hash(:[0-9]+)?\}"#, options: .regularExpression) {
+            let digits = Int(result[range].dropFirst(6).dropLast()) ?? 16
+            result.replaceSubrange(range, with: pseudonym(for: original, digits: digits))
+        }
+        return result
     }
 
     /// Seeds mappings decided by the caller (for example catalog identities chosen before the rewrite).
@@ -153,7 +206,7 @@ public final class DicomDeidentificationSession: @unchecked Sendable {
 
     public func reversalKey() -> ReversalKey {
         lock.lock(); defer { lock.unlock() }
-        return ReversalKey(uidMap: uidMap, dateShiftDays: dateShiftDays, uidRoot: uidRoot)
+        return ReversalKey(uidMap: uidMap, dateShiftDays: dateShiftDays, uidRoot: uidRoot, pseudonymKey: pseudonymKey)
     }
 
     func withUIDMap<Result>(_ body: (inout [String: String]) throws -> Result) rethrows -> Result {
@@ -262,6 +315,70 @@ public struct DicomDeidentifier: Sendable {
         try apply(try Data(contentsOf: url, options: .mappedIfSafe))
     }
 
+    // MARK: - Planned action
+
+    /// The action an attribute receives under this profile, and what decides it.
+    public struct PlannedAction: Equatable, Sendable {
+        public enum Origin: Equatable, Sendable {
+            /// A caller override; `action` is what the profile would have done without it.
+            case override
+            /// An attribute the rewrite depends on (pixel description, SOP Class, character set): always kept.
+            case structural
+            /// The column of an enabled option of Table E.1-1.
+            case option(DicomDeidentificationTable.Option)
+            /// The Basic Profile column of Table E.1-1.
+            case basicProfile
+            /// A private attribute: removed, or kept by `keepsUnlistedPrivateElements`. A Retain Safe Private
+            /// listing depends on the Private Creator and is decided per data set.
+            case privatePolicy
+            /// A DA/DT/TM attribute outside Table E.1-1, decided by `removesUnlistedTemporalAttributes` and the date options.
+            case unlistedTemporalPolicy
+            /// Not in Table E.1-1: kept.
+            case notListed
+        }
+
+        /// The profile's action; compound codes are resolved as the rewrite resolves them.
+        public let action: ActionCode
+        public let override: DicomDeidentificationProfile.Override?
+        public let origin: Origin
+
+        public init(action: ActionCode, override: DicomDeidentificationProfile.Override?, origin: Origin) {
+            self.action = action
+            self.override = override
+            self.origin = origin
+        }
+    }
+
+    /// The action planned for a tag without a data set, in the order the rewrite decides it. `vr` matters only
+    /// for attributes outside Table E.1-1, whose date and time VRs follow the unlisted temporal policy.
+    public func plannedAction(forTag tag: Int, vr: DicomVR? = nil) -> PlannedAction {
+        let planned = plannedProfileAction(forTag: tag, vr: vr)
+        guard let override = profile.overrides[tag] else { return planned }
+        return PlannedAction(action: planned.action, override: override, origin: .override)
+    }
+
+    private func plannedProfileAction(forTag tag: Int, vr: DicomVR?) -> PlannedAction {
+        if Self.structuralTags.contains(tag) { return PlannedAction(action: .keep, override: nil, origin: .structural) }
+        if (tag >> 16).isMultiple(of: 2) == false {
+            return PlannedAction(action: profile.keepsUnlistedPrivateElements ? .keep : .remove, override: nil, origin: .privatePolicy)
+        }
+        guard let entry = table.entry(forTag: tag) else {
+            if let vr, Self.temporalVRs.contains(vr), profile.removesUnlistedTemporalAttributes {
+                return PlannedAction(action: unlistedAction(for: DicomDataElement(tag: tag, vr: vr, value: .empty)), override: nil,
+                                     origin: .unlistedTemporalPolicy)
+            }
+            return PlannedAction(action: .keep, override: nil, origin: .notListed)
+        }
+        // Same precedence as `Entry.action(with:)`: an enabled option that keeps, then one that cleans, then the basic column.
+        let enabled = profile.options.sorted { $0.rawValue < $1.rawValue }
+        for winning in [ActionCode.keep, .clean] {
+            if let option = enabled.first(where: { entry.options[$0] == winning }) {
+                return PlannedAction(action: winning, override: nil, origin: .option(option))
+            }
+        }
+        return PlannedAction(action: entry.basic, override: nil, origin: .basicProfile)
+    }
+
     // MARK: - Processing
 
     private struct State {
@@ -270,6 +387,7 @@ public struct DicomDeidentifier: Sendable {
         var pendingUIDs: [String: String] = [:]
         var usedUIDs: [String: String] = [:]
         var known: [String: String]
+        var textCleaner = DicomDeidentificationTextCleaner(identifiers: [])
     }
 
     private func process(_ data: Data, commit: Bool) throws -> (fileData: Data?, report: DicomDeidentificationReport) {
@@ -290,6 +408,7 @@ public struct DicomDeidentifier: Sendable {
         } catch { throw DicomDeidentificationError.unreadable((error as? LocalizedError)?.errorDescription ?? "\(error)") }
         let sopClassUID = decoder.info(for: .sopClassUID)
         var state = State(known: known)
+        state.textCleaner = DicomDeidentificationTextCleaner(dataSet: source)
         var findings: [DicomDeidentificationReport.Finding] = []
         var rejection: DicomDeidentificationReport.Rejection?
         var redaction: (pixels: DicomDataElement, sources: [DicomPixelRedactionPlan.Source])?
@@ -322,6 +441,11 @@ public struct DicomDeidentifier: Sendable {
         }
         try Task.checkCancellation()
         var output = try rewrite(source, path: "", state: &state, topLevel: true)
+        // The profile could not reach what it holds, and `source` has it empty (issue #4341).
+        if let unreadable = decoder.unreadableSequences.first(where: { output.contains($0.tag) }) {
+            throw DicomDeidentificationError.unreadable(
+                String(format: "the sequence (%04X,%04X) could not be read whole", unreadable.tag >> 16, unreadable.tag & 0xFFFF))
+        }
         if let redaction {
             output.set(redaction.pixels)
             output.set(DicomDataElement(tag: 0x0028_0301, vr: .CS, value: .strings(["NO"])))
@@ -342,6 +466,8 @@ public struct DicomDeidentifier: Sendable {
         }
         var recorded = profile.options
         if redaction == nil { recorded.remove(.cleanPixelData) }
+        // Clean Descriptors is claimed only when no descriptor was kept uncleaned.
+        if state.findings.contains(where: { $0.kind == .descriptorRetained }) { recorded.remove(.cleanDescriptors) }
         record(in: &output, options: recorded, retainedByOverride: state.findings.contains { $0.kind == .profileActionOverridden })
         let transferSyntax = DicomTransferSyntax(uid: decoder.info(for: .transferSyntaxUID)) ?? .explicitVRLittleEndian
         let fileData: Data
@@ -359,7 +485,8 @@ public struct DicomDeidentifier: Sendable {
             classification: allFindings.isEmpty ? .deidentifiedPerProfile : .incomplete,
             rejection: nil, actions: state.actions, findings: allFindings,
             uidReplacements: state.usedUIDs,
-            dateShiftDays: profile.options.contains(.retainLongitudinalModifiedDates) ? session.dateShiftDays : nil)
+            dateShiftDays: profile.options.contains(.retainLongitudinalModifiedDates) || profile.overrides.values.contains(.shiftDate)
+                ? session.dateShiftDays : nil)
         return (fileData, report)
     }
 
@@ -373,7 +500,12 @@ public struct DicomDeidentifier: Sendable {
         } catch is CancellationError {
             throw CancellationError()
         } catch { throw DicomDeidentificationError.writeFailed("reopen failed: \(error)") }
-        let outputUIDs = DicomDataSetEditor.uidValues(in: reread)
+        // Under Retain UIDs a UID replaced by a caller override may be kept, by the option, in another attribute:
+        // only the overridden attributes must be free of it (issue #3430).
+        let replaced = Set(profile.overrides.filter { $0.value == .replaceUID }.keys)
+        let outputUIDs = profile.options.contains(.retainUIDs)
+            ? Self.uidValues(in: reread, tags: replaced)
+            : DicomDataSetEditor.uidValues(in: reread)
         for original in replacements.keys where outputUIDs.contains(original) {
             throw DicomDeidentificationError.writeFailed("replaced UID still present")
         }
@@ -382,6 +514,17 @@ public struct DicomDeidentifier: Sendable {
         for element in reread.elements where element.group != 0x0002 && element.element != 0 && !Self.structuralTags.contains(element.tag) {
             guard let intended = output[element.tag], intended.vr == element.vr else { throw DicomDeidentificationError.writeFailed("element set differs after reopen") }
         }
+    }
+
+    private static func uidValues(in dataSet: DicomDataSet, tags: Set<Int>) -> Set<String> {
+        var values: Set<String> = []
+        for element in dataSet.elements {
+            if element.vr == .UI, tags.contains(element.tag) {
+                values.formUnion(element.stringValues.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\0 ")) })
+            }
+            if case .sequence(let items) = element.value { items.forEach { values.formUnion(uidValues(in: $0.dataSet, tags: tags)) } }
+        }
+        return values
     }
 
     private struct UnresolvedRedaction: Error, CustomStringConvertible {
@@ -417,8 +560,8 @@ public struct DicomDeidentifier: Sendable {
                 privateCreators[element.tag] = element
                 continue
             }
-            if let override = profile.overrides[element.tag] {
-                apply(override: override, element, path: elementPath, into: &output, state: &state)
+            if let override = profile.overrides[element.tag] ?? privateOverride(for: element, in: dataSet) {
+                try apply(override: override, element, path: elementPath, into: &output, state: &state)
                 continue
             }
             if Self.structuralTags.contains(element.tag) {
@@ -453,6 +596,12 @@ public struct DicomDeidentifier: Sendable {
             }
         }
         return output
+    }
+
+    private func privateOverride(for element: DicomDataElement, in dataSet: DicomDataSet) -> DicomDeidentificationProfile.Override? {
+        guard !profile.privateOverrides.isEmpty, !element.group.isMultiple(of: 2),
+              let creator = dataSet[element.tag & 0xFFFF_0000 | (element.element >> 8)]?.stringValue else { return nil }
+        return profile.privateOverrides[.init(group: element.group, creator: creator, element: element.element)]
     }
 
     private func unlistedAction(for element: DicomDataElement) -> ActionCode {
@@ -502,12 +651,18 @@ public struct DicomDeidentifier: Sendable {
         state.actions.append(.init(path: path, tag: element.tag, disposition: .removed, note: "private element"))
     }
 
-    private func apply(override: DicomDeidentificationProfile.Override, _ element: DicomDataElement, path: String, into output: inout DicomDataSet, state: inout State) {
+    private func apply(override: DicomDeidentificationProfile.Override, _ element: DicomDataElement, path: String, into output: inout DicomDataSet, state: inout State) throws {
         let retainsOriginal: Bool
+        var replacement = ""
         switch override {
         case .keep: retainsOriginal = true
-        case .remove: retainsOriginal = false
-        case .replace(let value): retainsOriginal = !value.isEmpty && element.stringValues.contains(value)
+        case .remove, .replaceUID: retainsOriginal = false
+        case .replace(let template):
+            replacement = session.pseudonymized(template, original: element.stringValues.joined(separator: "\\"))
+            retainsOriginal = !replacement.isEmpty && element.stringValues.contains(replacement)
+        // A shifted date is still a date: without the Modified Dates option it departs from the profile.
+        case .shiftDate:
+            retainsOriginal = !(Self.temporalVRs.contains(element.vr) && profile.options.contains(.retainLongitudinalModifiedDates))
         }
         let entry = element.group.isMultiple(of: 2) ? table.entry(forTag: element.tag) : table.privateEntry
         let required = entry?.action(with: profile.options) ?? unlistedAction(for: element)
@@ -521,12 +676,34 @@ public struct DicomDeidentifier: Sendable {
             state.actions.append(.init(path: path, tag: element.tag, disposition: .kept, note: "caller override"))
         case .remove:
             state.actions.append(.init(path: path, tag: element.tag, disposition: .removed, note: "caller override"))
-        case .replace(let value):
+        case .replace:
             if case .sequence = element.value {
                 state.actions.append(.init(path: path, tag: element.tag, disposition: .removed, note: "caller override (sequence cannot take a text value)"))
             } else {
-                output.set(DicomDataElement(tag: element.tag, vr: element.vr, value: value.isEmpty ? .empty : .strings([value]), name: element.name))
+                output.set(DicomDataElement(tag: element.tag, vr: element.vr, value: replacement.isEmpty ? .empty : .strings([replacement]), name: element.name))
                 state.actions.append(.init(path: path, tag: element.tag, disposition: .changed, note: "caller override"))
+            }
+        case .shiftDate:
+            let shifted = element.stringValues.compactMap { Self.shift($0, vr: element.vr, days: session.dateShiftDays) }
+            if [.DA, .DT].contains(element.vr), shifted.count == element.stringValues.count {
+                output.set(DicomDataElement(tag: element.tag, vr: element.vr, value: shifted.allSatisfy(\.isEmpty) ? .empty : .strings(shifted), name: element.name))
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .changed, note: "caller override: date shifted"))
+            } else if [.DA, .DT].contains(element.vr) {
+                output.set(DicomDataElement(tag: element.tag, vr: element.vr, value: Self.dummyValue(for: element.vr), name: element.name))
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .changed, note: "caller override: invalid date replaced"))
+            } else {
+                output.set(element)
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .kept, note: "caller override: no date to shift"))
+            }
+        case .replaceUID:
+            if element.vr == .UI {
+                try remap(element, path: path, into: &output, state: &state, note: "caller override")
+            } else if case .sequence = element.value {
+                output.set(DicomDataElement(tag: element.tag, vr: element.vr, value: .empty, name: element.name))
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .changed, note: "caller override: items removed"))
+            } else {
+                output.set(DicomDataElement(tag: element.tag, vr: element.vr, value: Self.dummyValue(for: element.vr), name: element.name))
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .changed, note: "caller override: dummy"))
             }
         }
     }
@@ -535,8 +712,18 @@ public struct DicomDeidentifier: Sendable {
                        into output: inout DicomDataSet, state: inout State) throws {
         switch code {
         case .keep:
-            output.set(element)
-            state.actions.append(.init(path: path, tag: element.tag, disposition: .kept, note: entry == nil ? "not listed" : "K"))
+            let note = entry == nil ? "not listed" : "K"
+            // K keeps a sequence, not what its items hold: PS3.15 E.1.1 has them cleaned. So does a sequence without a row
+            // in the table, such as the Functional Groups (issue #3732).
+            if case .sequence(let items) = element.value {
+                var rewritten: [DicomSequenceItem] = []
+                for (index, item) in items.enumerated() { rewritten.append(DicomSequenceItem(dataSet: try rewrite(item.dataSet, path: path + "[\(index)]/", state: &state, topLevel: false))) }
+                output.set(DicomDataElement(tag: element.tag, vr: element.vr, value: .sequence(rewritten), name: element.name))
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .kept, note: "\(note): items cleaned"))
+            } else {
+                output.set(element)
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .kept, note: note))
+            }
         case .remove:
             state.actions.append(.init(path: path, tag: element.tag, disposition: .removed, note: entry == nil ? "unlisted temporal attribute" : "X"))
             if entry == nil { state.findings.append(.init(kind: .unlistedTemporalRemoved, path: path, detail: "date/time attribute outside Table E.1-1 removed")) }
@@ -637,11 +824,23 @@ public struct DicomDeidentifier: Sendable {
             state.findings.append(.init(kind: .graphicsRemoved, path: path, detail: "overlay data removed because bitmaps are not inspected"))
             return
         }
-        if Self.textVRs.contains(element.vr) || element.vr == .UN {
-            // Free text is kept for review: the toolkit does not detect identifiers inside descriptions.
+        if Self.textVRs.contains(element.vr) {
+            // The identifiers the data set itself carries are replaced inside the text; nothing else is detected.
+            let cleaned = element.stringValues.map { state.textCleaner.cleaned($0, vr: element.vr) }
+            if cleaned == element.stringValues {
+                output.set(element)
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .kept, note: "C: no known identifier in the text"))
+            } else {
+                output.set(DicomDataElement(tag: element.tag, vr: element.vr, value: .strings(cleaned), name: element.name))
+                state.actions.append(.init(path: path, tag: element.tag, disposition: .changed, note: "C: known identifiers replaced"))
+            }
+            return
+        }
+        if element.vr == .UN {
+            // A value of unknown representation cannot be read as text, so it is kept for review and never claimed clean.
             output.set(element)
             state.actions.append(.init(path: path, tag: element.tag, disposition: .kept, note: "C: retained for review"))
-            state.findings.append(.init(kind: .descriptorRetained, path: path, detail: "descriptor retained; automated text cleaning is not performed"))
+            state.findings.append(.init(kind: .descriptorRetained, path: path, detail: "descriptor of unknown representation retained; it was not cleaned"))
             return
         }
         output.set(element)

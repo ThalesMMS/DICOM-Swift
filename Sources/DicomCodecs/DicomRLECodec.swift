@@ -72,6 +72,11 @@ public enum DicomRLECodec {
                 let start = offsets[segment], end = offsets[segment + 1]
                 guard start >= 64, end <= data.count, start < end else { throw Failure.invalidHeader }
                 oddSegment = oddSegment || !(end - start).isMultiple(of: 2)
+                // Two bytes give 128 samples at most: a segment that cannot fill the plane is refused before memory is
+                // taken for the declared rows and columns.
+                guard pixels.partialValue - (allowShortSegments ? width - 1 : 0) <= (end - start) * 64 else {
+                    throw Failure.decodedLengthMismatch
+                }
                 var cursor = start, produced = 0
                 // Runs are copied or filled in bulk into the whole plane, which also keeps unoptimised builds fast.
                 var plane = materialize ? [UInt8](repeating: 0, count: pixels.partialValue) : []

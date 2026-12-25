@@ -244,6 +244,35 @@ final class DicomWaveformTests: XCTestCase {
         XCTAssertNil(try open(data: malformedData).waveform)
     }
 
+    func test_waveform_explicitVRBigEndian_readsTheSamplesInTheirByteOrder() throws {
+        let cases: [(DicomWaveformSampleInterpretation, [Int], Int)] = [
+            (.signed16, [1, -2, 300, -32_000], -32_768), (.unsigned16, [1, 2, 300, 65_000], 65_535),
+            (.signed32, [1, -2, 70_000, -2_000_000_000], -2_147_483_648), (.unsigned8, [1, 2, 3, 250], 255)
+        ]
+        for (interpretation, samples, padding) in cases {
+            let dataSet = try DicomWaveformBuilder.dataSet(
+                multiplexGroups: [DicomWaveformMultiplexGroup(
+                    samplingFrequency: 500, sampleInterpretation: interpretation,
+                    paddingValue: DicomWaveformSampleValue(rawValue: padding, interpretation: interpretation),
+                    channels: [DicomWaveformChannel(label: "I", samples: samples),
+                               DicomWaveformChannel(label: "II", samples: samples.reversed())]
+                )],
+                options: DicomWaveformBuildOptions(kind: .general32BitECG)
+            )
+            let data = try DicomDataSetWriter.part10Data(
+                from: dataSet.swappingWordValueByteOrder(),
+                options: DicomPart10WriterOptions(transferSyntax: .explicitVRBigEndian)
+            )
+
+            let decoder = try open(data: data)
+            let group = try XCTUnwrap(decoder.waveform?.multiplexGroups.first)
+
+            XCTAssertEqual(group.channels.map(\.samples), [samples, samples.reversed()], "\(interpretation)")
+            XCTAssertEqual(group.paddingValue?.rawValue, padding, "\(interpretation)")
+            XCTAssertEqual(decoder.waveformSampleCount, 8)
+        }
+    }
+
     func testBuilderRejectsInconsistentChannelSampleCounts() throws {
         let group = DicomWaveformMultiplexGroup(
             samplingFrequency: 250,
@@ -419,6 +448,42 @@ final class DicomWaveformTests: XCTestCase {
             XCTAssertEqual(waveform.modality, "AU")
             XCTAssertEqual(waveform.multiplexGroups.first?.sampleInterpretation, interpretation)
             XCTAssertEqual(waveform.multiplexGroups.first?.channels.first?.samples, samples)
+        }
+    }
+
+    func test_waveform_countsWrittenAsTextBeyondTheirVR_areRejected() throws {
+        let source = try DicomWaveformBuilder.dataSet(
+            multiplexGroups: [
+                DicomWaveformMultiplexGroup(
+                    samplingFrequency: 100,
+                    channels: [DicomWaveformChannel(label: "Airflow", samples: [1, 2])]
+                )
+            ],
+            options: DicomWaveformBuildOptions(kind: .respiratory)
+        )
+        for (channels, samples) in [("1", "9223372036854775807"), ("9223372036854775807", "2")] {
+            var dataSet = source
+            var group = try XCTUnwrap(dataSet.sequenceItems(for: .waveformSequence).first?.dataSet)
+            group.set(DicomDataElement(
+                tag: DicomTag.numberOfWaveformChannels.rawValue, vr: .LO, value: .strings([channels])
+            ))
+            group.set(DicomDataElement(
+                tag: DicomTag.numberOfWaveformSamples.rawValue, vr: .LO, value: .strings([samples])
+            ))
+            dataSet.set(DicomDataElement(
+                tag: DicomTag.waveformSequence.rawValue,
+                vr: .SQ,
+                value: .sequence([DicomSequenceItem(dataSet: group)])
+            ))
+            let data = try DicomDataSetWriter.part10Data(
+                from: dataSet,
+                options: DicomPart10WriterOptions(
+                    mediaStorageSOPClassUID: DicomWaveform.respiratoryWaveformStorageSOPClassUID,
+                    mediaStorageSOPInstanceUID: dataSet.string(for: .sopInstanceUID)
+                )
+            )
+
+            XCTAssertNil(try open(data: data).waveform, "\(channels) channels, \(samples) samples")
         }
     }
 

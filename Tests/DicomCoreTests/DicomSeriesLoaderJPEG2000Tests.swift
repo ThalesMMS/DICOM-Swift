@@ -60,6 +60,37 @@ final class DicomSeriesLoaderJPEG2000Tests: XCTestCase {
         try await assertFullBuild(syntax: .htj2kLossless, precision: 16, signed: false, intent: .reversible, lossless: true)
     }
 
+    /// A codestream of 8 bits or fewer under Bits Allocated 16 is delivered as bytes, signed ones offset by 128.
+    func test_eightBitOrNarrowerCodestreamUnderSixteenBits_keepsTheValuesTheFrameHas() async throws {
+        for syntax in [DicomTransferSyntax.jpeg2000Lossless, .htj2kLossless] {
+            for bitsStored in [8, 12, 16] {
+                // The last series has one narrow slice between two of the declared precision.
+                for precisions in [[8, 8, 8], [6, 6, 6], [bitsStored, 8, bitsStored]] {
+                    for signed in [true, false] {
+                        let name = "\(syntax.rawValue) stored=\(bitsStored) precisions=\(precisions) signed=\(signed)"
+                        let (directory, written) = try await Self.makeSeries(
+                            syntax: syntax, precision: bitsStored, signed: signed, intent: .reversible,
+                            slicePrecisions: precisions
+                        )
+                        defer { try? FileManager.default.removeItem(at: directory) }
+
+                        let volume = try Self.fullBuild(directory)
+
+                        let voxels = volume.voxels.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+                        XCTAssertEqual(voxels, written.map { Int16(truncatingIfNeeded: $0) }, name)
+                        var shown = [Int16]()
+                        for slice in 0..<Self.depth {
+                            let url = directory.appendingPathComponent(Self.fileName(slice))
+                            let frame = try await DicomDecodedFrameReader(contentsOf: url).frame(at: 0)
+                            shown += try XCTUnwrap(frame.storedGrayValues()).map { Int16(truncatingIfNeeded: $0) }
+                        }
+                        XCTAssertEqual(voxels, shown, "\(name): the 2D reads the same values")
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Assertion
 
     private func assertFullBuild(syntax: DicomTransferSyntax, precision: Int, signed: Bool, intent: DicomEncodingIntent,
@@ -106,21 +137,25 @@ final class DicomSeriesLoaderJPEG2000Tests: XCTestCase {
 
     private static func fileName(_ slice: Int) -> String { String(format: "slice%03d.dcm", slice) }
 
-    /// Writes a three-slice series and returns the stored samples in slice order.
-    private static func makeSeries(syntax: DicomTransferSyntax, precision: Int, signed: Bool,
-                                   intent: DicomEncodingIntent) async throws -> (URL, [Int]) {
+    /// Writes a three-slice series and returns the stored samples in slice order. `precision` is the Bits Stored
+    /// declared, and that of the codestreams unless `slicePrecisions` gives each slice its own.
+    private static func makeSeries(syntax: DicomTransferSyntax, precision declared: Int, signed: Bool,
+                                   intent: DicomEncodingIntent,
+                                   slicePrecisions: [Int]? = nil) async throws -> (URL, [Int]) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("series-3050-\(syntax.rawValue)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let descriptor = DicomCompressedFrameDescriptor(
-            transferSyntaxUID: syntax.rawValue, rows: height, columns: width, bitsAllocated: 16, bitsStored: precision,
-            highBit: precision - 1, pixelRepresentation: signed ? 1 : 0, samplesPerPixel: 1,
-            photometricInterpretation: "MONOCHROME2", planarConfiguration: nil
-        )
-        let minimum = signed ? -(1 << (precision - 1)) : 0
-        let maximum = signed ? (1 << (precision - 1)) - 1 : (1 << precision) - 1
         var written = [Int]()
         for slice in 0..<depth {
+            let precision = slicePrecisions?[slice] ?? declared
+            let isByte = precision <= 8
+            let descriptor = DicomCompressedFrameDescriptor(
+                transferSyntaxUID: syntax.rawValue, rows: height, columns: width, bitsAllocated: isByte ? 8 : 16,
+                bitsStored: precision, highBit: precision - 1, pixelRepresentation: signed ? 1 : 0, samplesPerPixel: 1,
+                photometricInterpretation: "MONOCHROME2", planarConfiguration: nil
+            )
+            let minimum = signed ? -(1 << (precision - 1)) : 0
+            let maximum = signed ? (1 << (precision - 1)) - 1 : (1 << precision) - 1
             let samples = (0..<(width * height)).map { index -> Int in
                 let x = index % width, y = index / width
                 let value = minimum + (x * 977 + y * 4093 + slice * 7919) % (maximum - minimum + 1)
@@ -131,7 +166,7 @@ final class DicomSeriesLoaderJPEG2000Tests: XCTestCase {
             for value in samples {
                 let word = UInt16(truncatingIfNeeded: value)
                 stored.append(UInt8(word & 0xFF))
-                stored.append(UInt8(word >> 8))
+                if !isByte { stored.append(UInt8(word >> 8)) }
             }
             let frame = DicomCodecDecodedFrame(buffer: .owned(stored), width: width, height: height,
                                                bitsPerSample: precision, componentCount: 1)
@@ -140,7 +175,7 @@ final class DicomSeriesLoaderJPEG2000Tests: XCTestCase {
             ))
             var dataSet = EncapsulatedFixtureFactory.makeDataSet(
                 transferSyntax: syntax, fragments: [codestream], declaredFrames: 1, rows: height, columns: width,
-                bitsAllocated: 16, bitsStored: precision, highBit: precision - 1, pixelRepresentation: signed ? 1 : 0
+                bitsAllocated: 16, bitsStored: declared, highBit: declared - 1, pixelRepresentation: signed ? 1 : 0
             )
             let uid = "2.25.3050\(slice + 1)"
             dataSet.set(DicomDataElement(tag: DicomTag.sopInstanceUID.rawValue, vr: .UI, value: .strings([uid])))

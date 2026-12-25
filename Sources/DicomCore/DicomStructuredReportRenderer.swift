@@ -46,24 +46,57 @@ public enum DicomStructuredReportRenderer {
     }
 
     public static func node(_ item: DicomSRContentItem) -> Node {
-        Node(relationship: item.relationshipType, valueType: item.valueType, concept: item.conceptName?.codeMeaning,
+        var remainingTexts = maximumTableTextCountPerDocument
+        return node(item, remainingTexts: &remainingTexts)
+    }
+
+    private static func node(_ item: DicomSRContentItem, remainingTexts: inout Int) -> Node {
+        let table = item.table.map { tableRows($0, remainingTexts: &remainingTexts) }
+        let children = item.children.map { node($0, remainingTexts: &remainingTexts) }
+        return Node(relationship: item.relationshipType, valueType: item.valueType, concept: item.conceptName?.codeMeaning,
              conceptCode: item.conceptName?.codeValue, conceptScheme: item.conceptName?.codingSchemeDesignator,
              text: item.textValue, code: item.codeValue?.codeValue, codeMeaning: item.codeValue?.codeMeaning,
              numeric: item.numericValue, units: item.measurementUnits?.codeValue,
              dateTime: item.dateTimeValue?.rawValue ?? item.dateValue?.rawValue ?? item.timeValue?.rawValue,
              uid: item.uidValue, personName: item.personNameValue?.rawValue,
              referencedSOPInstanceUIDs: item.referencedSOPs.compactMap(\.referencedSOPInstanceUID),
-             graphicType: item.graphicType, children: item.children.map(node), table: item.table.map(tableRows))
+             graphicType: item.graphicType, children: children, table: table)
     }
+
+    /// The most cells `tableRows` renders of one table: the counts of the file reach 4,294,967,295 rows and columns,
+    /// whatever it holds (issue #3992).
+    static let maximumTableCellCount = 100_000
+
+    /// The most texts, titles included, rendered of the tables of one document: a file may hold thousands of sparse
+    /// tables, each within `maximumTableCellCount`.
+    public static let maximumTableTextCountPerDocument = 500_000
 
     /// A TABLE value as rows of text (PS3.3 C.18.10): a header of column concepts, then for each row its concept
     /// and its cells, empty where the sparse table has none.
-    public static func tableRows(_ table: DicomSRTable) -> [[String]] {
+    ///
+    /// A table of more than `maximumTableCellCount` cells is reduced to the rows and columns that have a cell or a
+    /// definition, and to that limit. `reductionNotice` then titles a row after the header, without cell texts; it
+    /// takes the number of rows and of columns rendered.
+    public static func tableRows(
+        _ table: DicomSRTable,
+        reductionNotice: ((_ rows: Int, _ columns: Int) -> String)? = nil
+    ) -> [[String]] {
+        var remainingTexts = maximumTableTextCountPerDocument
+        return tableRows(table, remainingTexts: &remainingTexts, reductionNotice: reductionNotice)
+    }
+
+    /// `tableRows` for a table of a document whose tables share `remainingTexts`, which starts at
+    /// `maximumTableTextCountPerDocument`. A table with more cells than remain is reduced to them, as one above
+    /// `maximumTableCellCount` is; once none remain, a table is its notice.
+    public static func tableRows(
+        _ table: DicomSRTable,
+        remainingTexts: inout Int,
+        reductionNotice: ((_ rows: Int, _ columns: Int) -> String)? = nil
+    ) -> [[String]] {
         func label(_ definition: DicomSRTable.AxisDefinition?, _ number: Int) -> String {
             definition?.conceptName.map { $0.codeMeaning ?? $0.codeValue } ?? String(number)
         }
-        func cellText(row: Int, column: Int) -> String {
-            guard let cell = table.cell(row: row, column: column) else { return "" }
+        func cellText(_ cell: DicomSRTable.Cell, units: DicomCodedConcept?) -> String {
             switch cell.value {
             case .text(let text): return text
             case .dateTime(let value): return value
@@ -72,13 +105,53 @@ public enum DicomStructuredReportRenderer {
             case .unavailable(let qualifier): return "— (" + (qualifier.codeMeaning ?? qualifier.codeValue) + ")"
             case .numeric(let value):
                 let formatted = Int(exactly: value).map(String.init) ?? String(value)
-                return formatted + (table.units(row: row, column: column).map { " " + $0.codeValue } ?? "")
+                return formatted + (units.map { " " + $0.codeValue } ?? "")
             }
         }
-        let header = [""] + (1...table.columnCount).map { label(table.columnDefinition($0), $0) }
-        return [header] + (1...table.rowCount).map { row in
-            [label(table.rowDefinition(row), row)] + (1...table.columnCount).map { cellText(row: row, column: $0) }
+        let shown = shownAxes(of: table, cellLimit: min(maximumTableCellCount, remainingTexts))
+        remainingTexts = max(0, remainingTexts - (shown.rows.count + 1) * (shown.columns.count + 1))
+        let columns = zip(shown.columns, DicomSRTable.definitions(table.columnDefinitions, of: shown.columns))
+        let rows = zip(shown.rows, DicomSRTable.definitions(table.rowDefinitions, of: shown.rows))
+        let cellsByRow = Dictionary(grouping: table.cells, by: \.row)
+        var grid = [[""] + columns.map { label($1, $0) }]
+        if shown.isReduced {
+            let notice = reductionNotice?(shown.rows.count, shown.columns.count)
+                ?? "Table reduced: \(shown.rows.count) of \(table.rowCount) rows and "
+                + "\(shown.columns.count) of \(table.columnCount) columns"
+            grid.append([notice] + shown.columns.map { _ in "" })
         }
+        return grid + rows.map { row, rowDefinition in
+            // The first of repeated cells, as `cell(row:column:)`.
+            let cells = Dictionary((cellsByRow[row] ?? []).map { ($0.column, $0) }, uniquingKeysWith: { first, _ in first })
+            return [label(rowDefinition, row)] + columns.map { column, columnDefinition in
+                cells[column].map { cell in
+                    cellText(cell, units: cell.measurementUnits ?? columnDefinition?.measurementUnits
+                        ?? rowDefinition?.measurementUnits)
+                } ?? ""
+            }
+        }
+    }
+
+    /// The rows and columns `tableRows` renders: all of them within `cellLimit`, else those with a cell, then those
+    /// with a definition, as many as fit in it.
+    private static func shownAxes(of table: DicomSRTable,
+                                  cellLimit: Int) -> (rows: [Int], columns: [Int], isReduced: Bool) {
+        let (cellCount, overflow) = table.rowCount.multipliedReportingOverflow(by: table.columnCount)
+        guard overflow || cellCount > cellLimit else {
+            return (Array(1...table.rowCount), Array(1...table.columnCount), false)
+        }
+        func used(_ cells: [Int], _ definitions: [DicomSRTable.AxisDefinition], count: Int) -> [Int] {
+            let withCell = Set(cells)
+            let defined = Set(definitions.compactMap(\.number)).subtracting(withCell)
+            return (withCell.sorted() + defined.sorted()).filter { (1...count).contains($0) }
+        }
+        let usedRows = used(table.cells.map(\.row), table.rowDefinitions, count: table.rowCount)
+        let usedColumns = used(table.cells.map(\.column), table.columnDefinitions, count: table.columnCount)
+        // Neither axis takes the place of the other: the columns get at least the side of a square table.
+        let side = Int(Double(cellLimit).squareRoot())
+        let columns = usedColumns.prefix(max(side, cellLimit / max(usedRows.count, 1)))
+        let rows = usedRows.prefix(cellLimit / max(columns.count, 1))
+        return (rows.sorted(), columns.sorted(), true)
     }
 
     public static func document(_ document: DicomSRDocument) -> Document {
@@ -160,6 +233,8 @@ public enum DicomStructuredReportRenderer {
     public static func jsonData(_ document: DicomSRDocument, pretty: Bool = true) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        // The value of a NUM may be NaN or infinite, which JSON has no number for: it goes as the text renderings give it.
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
         return try encoder.encode(Self.document(document))
     }
 }

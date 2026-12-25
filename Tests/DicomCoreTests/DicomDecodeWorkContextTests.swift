@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import Synchronization
 import XCTest
 @testable import DicomCore
 
@@ -92,6 +93,42 @@ final class DicomDecodeWorkContextTests: XCTestCase {
         await context.waitForWorkers()
         XCTAssertEqual(context.activeWorkerCount, 0)
         await observer.value
+    }
+
+    /// The reader reaches an image a prefetch is decoding: the synchronous codec and the queue in front of it follow
+    /// the priority of the request, which waits for them in a continuation.
+    func test_raisedCaller_raisesItsWorkerAndItsPlaceInTheQueue() async throws {
+        guard #available(macOS 26.0, iOS 26.0, visionOS 26.0, *) else {
+            throw XCTSkip("Tasks do not report a priority escalation here.")
+        }
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let executor = DicomFallbackWorkExecutor(maximumRunning: 1, maximumQueued: 2)
+        let running = Task.detached(priority: .utility) {
+            try await DicomCancellableDetachedOperation.run(executor: executor) { () -> TaskPriority in
+                release.wait()
+                return Task.currentPriority
+            }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await executor.snapshot.running == 0, ContinuousClock.now < deadline { await Task.yield() }
+        let order = Mutex<[String]>([])
+        let queued = [("other", TaskPriority.medium), ("raised", .utility)].map { name, priority in
+            Task.detached(priority: priority) {
+                try await DicomCancellableDetachedOperation.run(executor: executor) { order.withLock { $0.append(name) } }
+            }
+        }
+        while await executor.snapshot.queued < 2, ContinuousClock.now < deadline { await Task.yield() }
+
+        running.escalatePriority(to: .userInitiated)
+        queued[1].escalatePriority(to: .userInitiated)
+        try await Task.sleep(for: .milliseconds(100))
+        release.signal()
+
+        let priority = try await running.value
+        XCTAssertGreaterThanOrEqual(priority.rawValue, TaskPriority.userInitiated.rawValue)
+        for task in queued { try await task.value }
+        XCTAssertEqual(order.withLock { $0 }, ["raised", "other"])
     }
 
     func test_failedFallback_releasesPhysicalWorker() async {

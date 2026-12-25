@@ -74,6 +74,17 @@ final class DicomJ2KCodestreamInspectorTests: XCTestCase {
         XCTAssertNotEqual((try? DicomJ2KCodestreamInspector.inspect(stream.dropLast(2) + Data([0xFF])))?.hasEndOfCodestream, true, "a pad byte is no EOC")
     }
 
+    /// A JP2 box whose extended length reaches the end of the address space ends the wrapper, not the process.
+    func test_unwrap_rejectsAnExtendedBoxLengthPastTheEndOfTheData() {
+        let signature = Data([0, 0, 0, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A])
+        for top: UInt8 in [0x7F, 0xFF, 0x00] {
+            let box = Data([0, 0, 0, 1]) + Data("jp2c".utf8) + Data([top] + [UInt8](repeating: 0xFF, count: 7))
+            XCTAssertThrowsError(try DicomJ2KCodestreamInspector.unwrap(signature + box + codestream())) {
+                XCTAssertEqual($0 as? DicomJ2KCodestreamInspector.Failure, .invalidStream)
+            }
+        }
+    }
+
     private func cod(_ reversible: Bool) -> Data { Data([0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 0, 4, 4, 0, reversible ? 1 : 0]) }
     private func coc(_ reversible: Bool) -> Data { Data([0xFF, 0x53, 0, 9, 0, 0, 0, 4, 4, 0, reversible ? 1 : 0]) }
     private func qcd(_ style: UInt8) -> Data { Data([0xFF, 0x5C, 0, style == 0 ? 4 : 5, style, 0x40]) + (style == 0 ? Data() : Data([0])) }

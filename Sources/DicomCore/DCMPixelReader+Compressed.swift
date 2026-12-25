@@ -7,6 +7,7 @@
 //  Thales Matheus Mendonça Santos — June 2026
 //
 
+import DicomJPEG
 import Foundation
 import CoreGraphics
 import ImageIO
@@ -206,6 +207,12 @@ extension DCMPixelReader {
             }
 
         case .nativeJPEGLossless:
+            // Issue #3394: the entropy coding belongs to the syntax; SOF11 travels only under .58, SOF3 never does.
+            if let transferSyntax,
+               JLILosslessArithmeticDecoder.isLosslessArithmetic(compressedData) != (transferSyntax == .jpegLosslessArithmetic) {
+                logger?.warning("JPEG Lossless frame under \(transferSyntax.rawValue) uses the entropy coding of another transfer syntax")
+                return nil
+            }
             return decodeJPEGLosslessFrame(
                 compressedData,
                 bitsStored: bitsStored,
@@ -330,7 +337,7 @@ extension DCMPixelReader {
         logger: LoggerProtocol?
     ) -> DCMPixelReadResult? {
         guard isJPEGLosslessFrame(compressedData) else {
-            logger?.warning("JPEG Lossless transfer syntax requires a JPEG Lossless SOF3 frame")
+            logger?.warning("JPEG Lossless transfer syntax requires a JPEG Lossless SOF3 or SOF11 frame")
             return nil
         }
 
@@ -757,10 +764,10 @@ extension DCMPixelReader {
         )
     }
 
-    /// Detects whether JPEG data uses the Lossless (SOF3) encoding.
+    /// Detects whether JPEG data uses a lossless encoding (SOF3, or SOF11 with arithmetic coding).
     /// 
-    /// Scans JPEG markers starting at byte index 2 and returns `true` if a Start Of Frame 3 (marker `0xC3`) is encountered before the Start Of Scan marker (`0xDA`); returns `false` if the scan ends or `0xDA` is reached first.
-    /// - Returns: `true` if the JPEG stream contains a lossless SOF3 (`0xC3`) marker before SOS (`0xDA`), `false` otherwise.
+    /// Scans JPEG markers starting at byte index 2 and returns `true` if a Start Of Frame 3 or 11 (marker `0xC3` or `0xCB`) is encountered before the Start Of Scan marker (`0xDA`); returns `false` if the scan ends or `0xDA` is reached first.
+    /// - Returns: `true` if the JPEG stream contains a lossless SOF3 (`0xC3`) or SOF11 (`0xCB`) marker before SOS (`0xDA`), `false` otherwise.
     private static func isJPEGLossless(data: Data) -> Bool {
         var index = 2
 
@@ -771,7 +778,7 @@ extension DCMPixelReader {
             }
 
             let markerCode = data[index + 1]
-            if markerCode == 0xC3 {
+            if markerCode == 0xC3 || markerCode == 0xCB {
                 return true
             }
             if markerCode == 0xDA {

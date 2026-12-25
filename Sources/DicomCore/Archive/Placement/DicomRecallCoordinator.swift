@@ -29,6 +29,8 @@ public actor DicomRecallCoordinator {
     private struct Request {
         var manifest: DicomTransferManifest
         var remaining: Set<Int>
+        /// When the manifest was last saved with a started item; nil until then.
+        var savedAt: ContinuousClock.Instant?
         let continuation: CheckedContinuation<DicomTransferManifest, any Error>
     }
     private struct Flight {
@@ -37,6 +39,8 @@ public actor DicomRecallCoordinator {
         let source: String
         let destination: String
         let order: Int
+        /// An interrupted run may have started this item, whatever its manifest says.
+        let isResumed: Bool
         var priority: Priority
         var waiters: Set<Waiter>
         var task: Task<Void, Never>?
@@ -49,10 +53,15 @@ public actor DicomRecallCoordinator {
     private var requests: [String: Request] = [:]
     private var flights: [UUID: Flight] = [:]
     private var byKey: [String: UUID] = [:]
+    /// The flights not started when the last request came, the next one at the end. An aborted one stays until reached.
+    private var queue: [UUID] = []
     private var sequence = 0
     private var activeCount = 0
     private var activeBytes: Int64 = 0
     private var placements: [DicomTransferManifest.Item: DicomObjectPlacement] = [:]
+    /// The manifest names every item, so it is not saved for each one. What an interruption leaves out is checked at
+    /// the destination by the resumed transfer, which copies nothing that is already there.
+    private static let journalInterval: Duration = .seconds(1)
 
     public init(providers: [String: any DicomStorageProvider], journal: DicomTransferJournal,
                 quotas: Quotas = .init(), fileSystem: any DicomIngestFileSystem = DicomLocalIngestFileSystem(),
@@ -114,95 +123,120 @@ public actor DicomRecallCoordinator {
             && a.byteCount == b.byteCount && a.sha256 == b.sha256
     }
 
-    private func submit(_ manifest: DicomTransferManifest, priority: Priority) async throws -> DicomTransferManifest {
+    private func submit(_ submitted: DicomTransferManifest, priority: Priority,
+                        isResumed: Bool = false) async throws -> DicomTransferManifest {
+        var manifest = submitted
         try StoragePath.checkCancellation { false }
         guard requests[manifest.transferID] == nil else { throw DicomPlacementError.journal("Transfer already active") }
         try validate(manifest)
+        let pending = Set(manifest.items.indices.filter {
+            manifest.items[$0].state == .pending || manifest.items[$0].state == .inFlight
+        })
+        for index in pending {
+            if let id = byKey[manifest.items[index].objectKey], flights[id]?.task != nil {
+                manifest.items[index].state = .inFlight
+            }
+        }
         try journal.save(manifest)
         for item in manifest.items where item.state == .verified {
             placements[item] = .init(objectKey: item.objectKey, tier: .online,
                 providerID: manifest.destinationProviderID, locator: item.destinationLocator,
                 byteCount: item.byteCount, sha256: item.sha256, recordedAt: manifest.createdAt)
         }
-        let pending = Set(manifest.items.indices.filter {
-            manifest.items[$0].state == .pending || manifest.items[$0].state == .inFlight
-        })
         if pending.isEmpty { return manifest }
+        let transfer = manifest
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 if Task.isCancelled { continuation.resume(throwing: DicomStorageProviderError.cancelled); return }
-                requests[manifest.transferID] = Request(manifest: manifest, remaining: pending, continuation: continuation)
+                requests[transfer.transferID] = Request(manifest: transfer, remaining: pending, continuation: continuation)
                 for index in pending.sorted() {
-                    let item = manifest.items[index]
-                    let waiter = Waiter(transferID: manifest.transferID, index: index)
+                    let item = transfer.items[index]
+                    let waiter = Waiter(transferID: transfer.transferID, index: index)
                     if let id = byKey[item.objectKey], var flight = flights[id] {
                         flight.waiters.insert(waiter)
                         if priority.rawValue < flight.priority.rawValue { flight.priority = priority }
                         flights[id] = flight
-                        if flight.task != nil {
-                            do { try setState(waiter, .inFlight) }
-                            catch { abort(manifest.transferID, error: error); break }
-                        }
                     } else {
                         let id = UUID()
                         sequence += 1
-                        flights[id] = Flight(id: id, item: item, source: manifest.sourceProviderID,
-                            destination: manifest.destinationProviderID, order: sequence, priority: priority,
-                            waiters: [waiter], task: nil)
+                        flights[id] = Flight(id: id, item: item, source: transfer.sourceProviderID,
+                            destination: transfer.destinationProviderID, order: sequence, isResumed: isResumed,
+                            priority: priority, waiters: [waiter], task: nil)
                         byKey[item.objectKey] = id
                     }
                 }
+                queue = flights.values.filter { $0.task == nil }
+                    .sorted { ($0.priority.rawValue, $0.order) > ($1.priority.rawValue, $1.order) }.map(\.id)
                 pump()
             }
-        } onCancel: { Task { await self.cancel(transferID: manifest.transferID) } }
+        } onCancel: { Task { await self.cancel(transferID: transfer.transferID) } }
     }
 
-    private func setState(_ waiter: Waiter, _ state: DicomTransferManifest.RecallState) throws {
-        guard var request = requests[waiter.transferID] else { return }
-        request.manifest.items[waiter.index].state = state
+    /// Saves the manifest of a transfer, unless it was saved less than an interval ago.
+    private func checkpoint(_ transferID: String, isLast: Bool = false) throws {
+        guard let request = requests[transferID] else { return }
+        if !isLast, let savedAt = request.savedAt, savedAt.duration(to: .now) < Self.journalInterval { return }
         try journal.save(request.manifest)
-        requests[waiter.transferID] = request
+        requests[transferID]?.savedAt = .now
     }
 
     private func pump() {
-        while activeCount < quotas.maxConcurrentTransfers {
-            let queue = flights.values.filter { $0.task == nil && !$0.waiters.isEmpty }
-                .sorted { ($0.priority.rawValue, $0.order) < ($1.priority.rawValue, $1.order) }
-            guard let next = queue.first, next.item.byteCount <= quotas.maxInFlightBytes - activeBytes else { return }
-            do { for waiter in next.waiters { try setState(waiter, .inFlight) } }
-            catch {
-                for waiter in next.waiters { abort(waiter.transferID, error: error) }
-                continue
+        var starting: [Flight] = []
+        var transferIDs: Set<String> = []
+        while activeCount < quotas.maxConcurrentTransfers, let id = queue.last {
+            if let flight = flights[id], flight.task == nil, !flight.waiters.isEmpty {
+                guard flight.item.byteCount <= quotas.maxInFlightBytes - activeBytes else { break }
+                activeCount += 1
+                activeBytes += flight.item.byteCount
+                starting.append(flight)
+                for waiter in flight.waiters {
+                    requests[waiter.transferID]?.manifest.items[waiter.index].state = .inFlight
+                    transferIDs.insert(waiter.transferID)
+                }
             }
-            guard var flight = flights[next.id], !flight.waiters.isEmpty else { continue }
-            let source = providers[flight.source]!
-            let destination = providers[flight.destination]!
-            let stage = journal.directory.appendingPathComponent("staging").appendingPathComponent(flight.id.uuidString)
-            let fileSystem = self.fileSystem
-            let item = flight.item
-            let id = flight.id
-            activeCount += 1
-            activeBytes += item.byteCount
-            flight.task = Task.detached {
-                let result: Result<Void, any Error>
-                do {
-                    try await Self.transfer(item, source: source, destination: destination, stage: stage, fileSystem: fileSystem)
-                    result = .success(())
-                } catch { result = .failure(error) }
-                await self.finish(id, result: result)
+            queue.removeLast()
+        }
+        // Saved before the first item of a transfer starts.
+        for transferID in transferIDs {
+            do { try checkpoint(transferID) } catch { abort(transferID, error: error) }
+        }
+        var hasRoom = false
+        for flight in starting {
+            if flights[flight.id] == nil {
+                activeCount -= 1
+                activeBytes -= flight.item.byteCount
+                hasRoom = true
+            } else {
+                start(flight)
             }
-            flights[id] = flight
+        }
+        if hasRoom { pump() }
+    }
+
+    private func start(_ flight: Flight) {
+        let source = providers[flight.source]!
+        let destination = providers[flight.destination]!
+        let stage = journal.directory.appendingPathComponent("staging").appendingPathComponent(flight.id.uuidString)
+        let fileSystem = self.fileSystem
+        flights[flight.id]?.task = Task.detached {
+            let result: Result<Void, any Error>
+            do {
+                try await Self.transfer(flight.item, isResumed: flight.isResumed, source: source, destination: destination,
+                                        stage: stage, fileSystem: fileSystem)
+                result = .success(())
+            } catch { result = .failure(error) }
+            await self.finish(flight.id, result: result)
         }
     }
 
-    private static func transfer(_ item: DicomTransferManifest.Item, source: any DicomStorageProvider,
-                                 destination: any DicomStorageProvider, stage: URL,
+    private static func transfer(_ item: DicomTransferManifest.Item, isResumed: Bool,
+                                 source: any DicomStorageProvider, destination: any DicomStorageProvider, stage: URL,
                                  fileSystem: any DicomIngestFileSystem) async throws {
         try StoragePath.checkCancellation { false }
         try fileSystem.createDirectory(stage)
         defer { try? fileSystem.remove(stage) }
         let download = stage.appendingPathComponent("object")
-        if item.state == .inFlight, let cleaner = destination as? any StoragePartialCleaning {
+        if isResumed, let cleaner = destination as? any StoragePartialCleaning {
             try await cleaner.discardPartial(item.destinationLocator)
         }
         if try await destination.head(item.destinationLocator) == nil {
@@ -246,23 +280,20 @@ public actor DicomRecallCoordinator {
             case .success: state = .verified
             case .failure(let error): state = .failed(String(describing: error))
             }
+            // In place, without a copy of the items for each one that finishes.
+            requests[waiter.transferID]?.manifest.items[waiter.index].state = state
+            requests[waiter.transferID]?.remaining.remove(waiter.index)
+            let isLast = requests[waiter.transferID]?.remaining.isEmpty == true
             do {
-                try setState(waiter, state)
-                guard var request = requests[waiter.transferID] else { continue }
-                request.remaining.remove(waiter.index)
-                if state == .verified {
-                    let item = request.manifest.items[waiter.index]
+                try checkpoint(waiter.transferID, isLast: isLast)
+                if state == .verified, let item = requests[waiter.transferID]?.manifest.items[waiter.index] {
                     events.append(try DicomLifecycleEvent(kind: .available, subject: .init(objectCount: 1),
                         sourceKind: "recall", sourceRef: waiter.transferID + ":" + item.objectKey,
                         durability: .fileSynced))
                     placements[item] = .init(objectKey: item.objectKey, tier: .online, providerID: flight.destination,
                         locator: item.destinationLocator, byteCount: item.byteCount, sha256: item.sha256)
                 }
-                requests[waiter.transferID] = request
-                if request.remaining.isEmpty {
-                    requests.removeValue(forKey: waiter.transferID)
-                    completed.append(request)
-                }
+                if isLast, let request = requests.removeValue(forKey: waiter.transferID) { completed.append(request) }
             } catch { abort(waiter.transferID, error: error) }
         }
         for event in events { await lifecycle?.emit(event) }
@@ -291,11 +322,16 @@ public actor DicomRecallCoordinator {
                 }
             }
         }
-        // Leave pending/inFlight states durable for resume; cancellation is not object failure.
+        // Leave pending/inFlight states durable for resume; cancellation is not object failure. Without this save, a
+        // resume verifies again what finished since the last one.
+        try? journal.save(request.manifest)
         request.continuation.resume(throwing: error)
     }
 
-    public func resume() async throws -> [DicomTransferManifest] {
+    /// Runs the manifests of the journal that have unfinished items. With `isInterrupted`, a run that ended may have
+    /// left partial files at the destination, and they are removed. Without it nothing of these manifests has started:
+    /// a partial file is of another transfer, which may still be writing it.
+    public func resume(isInterrupted: Bool = true) async throws -> [DicomTransferManifest] {
         guard requests.isEmpty, activeCount == 0 else { throw DicomPlacementError.journal("Coordinator is active") }
         // A new owner restarts incomplete downloads, never trusts leftover partial bytes.
         let stage = journal.directory.appendingPathComponent("staging")
@@ -306,7 +342,7 @@ public actor DicomRecallCoordinator {
                 group.addTask {
                     do {
                         let result = try await self.submit(manifest,
-                            priority: manifest.kind == .prefetch ? .prefetch : .interactive)
+                            priority: manifest.kind == .prefetch ? .prefetch : .interactive, isResumed: isInterrupted)
                         return (index, .success(result))
                     } catch { return (index, .failure(error)) }
                 }

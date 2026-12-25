@@ -47,14 +47,16 @@ final class DicomRoutingSubjectTests: XCTestCase {
         XCTAssertEqual(subject.contentReferences, ["CONTENT_AE", "https://untrusted.example/retrieve"])
     }
 
-    func test_lossyHistoryOrDerivedImageType_marksDerived() {
-        var derived = RepresentationFixture.dataSet()
-        derived.set(.init(tag: DicomTag.imageType.rawValue, vr: .CS, value: .strings(["DERIVED", "PRIMARY"])))
-        for set in [derived, RepresentationFixture.dataSet(history: true)] {
-            XCTAssertTrue(DicomRoutingSubject.subject(from: set, transferSyntaxUID: "syntax").isDerived)
+    func test_imageType_aloneMarksDerived() {
+        for lossy in ["00", "01"] {
+            for (type, isDerived) in [("ORIGINAL", false), ("DERIVED", true)] {
+                var set = RepresentationFixture.dataSet()
+                set.set(.init(tag: DicomTag.imageType.rawValue, vr: .CS, value: .strings([type, "PRIMARY"])))
+                set.set(.init(tag: DicomTag.lossyImageCompression.rawValue, vr: .CS, value: .strings([lossy])))
+                XCTAssertEqual(DicomRoutingSubject.subject(from: set, transferSyntaxUID: "syntax").isDerived, isDerived,
+                               "\(type), lossy \(lossy)")
+            }
         }
-        XCTAssertFalse(DicomRoutingSubject.subject(from: RepresentationFixture.dataSet(),
-                                                   transferSyntaxUID: "syntax").isDerived)
     }
 
     func test_missingMetadata_doesNotInventAssociationOrAuthorization() {

@@ -113,8 +113,7 @@ enum DicomRegistrationCoding {
         reference(value.reference).setting(text(0x0070031A, .UI, value.fiducialUID))
     }
     static func code(_ value: DicomCodedConcept) -> DicomDataSet {
-        var data = DicomDataSet(elements: [text(0x00080100, .SH, value.codeValue),
-            text(0x00080102, .SH, value.codingSchemeDesignator), text(0x00080104, .LO, value.codeMeaning ?? "")])
+        var data = DicomDataSet(elements: value.codeElements + [text(0x00080104, .LO, value.codeMeaning ?? "")])
         if let version = value.codingSchemeVersion { data = data.setting(text(0x00080103, .SH, version)) }
         return data
     }

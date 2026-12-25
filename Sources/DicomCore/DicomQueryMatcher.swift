@@ -17,6 +17,8 @@ public struct DicomQueryMatcher: Sendable {
     public var emptyValueMatching: Bool
     public var multipleValueMatching: Bool
     public var dateTimeMatching: Bool
+    /// Value representations whose key may carry several values under Multiple Value Matching (PS3.4 C.2.2.2.8).
+    public static let multipleValueVRs: Set<DicomVR> = [.AE, .AS, .AT, .CS, .LO, .PN, .SH, .UC]
 
     public init(requiredKeys: Set<Int> = [], emptyValueMatching: Bool = false,
                 multipleValueMatching: Bool = false, dateTimeMatching: Bool = false) {
@@ -75,7 +77,7 @@ public struct DicomQueryMatcher: Sendable {
         if requiredKeys.contains(key.tag) && (values.isEmpty || values.allSatisfy(\.isEmpty)) { return true }
         if key.vr == .UI { return queries.contains { values.contains($0) } }
         if queries.count > 1 {
-            guard multipleValueMatching, [.AE, .AS, .AT, .CS, .LO, .PN, .SH, .UC].contains(key.vr),
+            guard multipleValueMatching, Self.multipleValueVRs.contains(key.vr),
                   queries.allSatisfy({ !$0.contains("*") && !$0.contains("?") }) else { throw invalidKey() }
             return queries.allSatisfy { values.contains($0) }
         }

@@ -9,11 +9,12 @@
 
 /// Structural resource limits applied while parsing one encoded DICOM dataset tree.
 public struct DicomDataSetParseLimits: Equatable, Sendable {
-    /// Limits used by parser entry points that do not receive an explicit policy.
+    /// Limits used by parser entry points that do not receive an explicit policy. A sparse whole-slide level has some
+    /// 10 elements and 4 items for each tile, and one level may have hundreds of thousands of tiles.
     public static let `default` = DicomDataSetParseLimits(
         maximumSequenceDepth: 64,
-        maximumElementCount: 1_000_000,
-        maximumItemCount: 500_000
+        maximumElementCount: 4_000_000,
+        maximumItemCount: 2_000_000
     )
 
     /// Maximum nested SQ/undefined-length UN depth. The root dataset has depth zero.

@@ -5,7 +5,7 @@
 //  Composable validation evidence. A passed layer says nothing about unevaluated layers.
 //  Diagnostics contain schema identifiers and locations, never values read from an instance; the
 //  only exception is `detail`, which carries technical codestream facts such as a video profile or
-//  level, never patient data.
+//  level, or the generated PS3.3 table a requirement was read from, never patient data.
 //
 //  Thales Matheus Mendonça Santos — September 2026
 //
@@ -14,7 +14,8 @@ import Foundation
 
 /// Composable validation evidence. A passed layer says nothing about unevaluated layers.
 /// Diagnostics contain schema identifiers and locations, never values read from an instance; the only exception is
-/// `detail`, which carries technical codestream facts such as a video profile or level, never patient data.
+/// `detail`, which carries technical codestream facts such as a video profile or level, or the generated PS3.3 table
+/// a requirement was read from, never patient data.
 public struct DicomValidationReport: Equatable, Sendable, Codable {
     public enum Layer: String, CaseIterable, Sendable, Codable {
         case structure, vrAndVM, attributes, references, pixelsAndGeometry, codestream, operation
@@ -33,6 +34,9 @@ public struct DicomValidationReport: Equatable, Sendable, Codable {
         case conditionUndetermined, sequenceExpected, valueUnavailable, evaluationLimitReached, emptyRuleSet
         case attributeValueNotAllowed, sequenceItemCountInvalid, attributeValueContradiction
         case moduleRuleUnavailable
+        /// The module requirements applied are the generated PS3.3 tables (`DicomGeneratedIODRules`), not hand-written
+        /// rules: only unconditional Types 1 and 2 of mandatory modules were evaluated.
+        case generatedModuleRule
         case exclusiveAttributeChoiceInvalid
         case invalidTextEncoding, invalidTextValue, unsupportedCharacterSet
         case invalidBinaryLength, invalidValueLength, invalidMultiplicity
@@ -57,7 +61,7 @@ public struct DicomValidationReport: Equatable, Sendable, Codable {
         case videoBitstreamConstraintViolation
     }
 
-    public enum PathComponent: Equatable, Sendable, Codable {
+    public enum PathComponent: Hashable, Sendable, Codable {
         case tag(Int)
         /// Zero-based sequence item index. For encapsulated Pixel Data, item zero
         /// is the Basic Offset Table; fragment items do not identify frame numbers.
@@ -72,7 +76,8 @@ public struct DicomValidationReport: Equatable, Sendable, Codable {
         public let layer: Layer
         public let path: [PathComponent]
         public let requirement: DicomAttributeRule.Requirement?
-        /// The found and expected codestream facts behind the diagnostic, when the code alone does not say them.
+        /// The found and expected codestream facts behind the diagnostic, when the code alone does not say them; for a
+        /// requirement of the generated PS3.3 tables, the edition and the table it was read from.
         public let detail: String?
 
         public init(code: Code, severity: Severity, layer: Layer, path: [PathComponent] = [],

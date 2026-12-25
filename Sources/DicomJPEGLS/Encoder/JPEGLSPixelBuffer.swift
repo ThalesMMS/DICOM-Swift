@@ -79,7 +79,8 @@ public struct MultiComponentImageData: Sendable {
         let vMax = max(1, frameHeader.components.map { Int($0.verticalSamplingFactor) }.max() ?? 1)
 
         // Build a lookup from component ID to its frame spec for dimension computation.
-        let frameCompByID = Dictionary(uniqueKeysWithValues: frameHeader.components.map { ($0.id, $0) })
+        // A file may repeat an ID; the first component that carries it stands for all.
+        let frameCompByID = Dictionary(frameHeader.components.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         // Validate all component IDs exist in frame header
         for component in components {

@@ -16,15 +16,19 @@ public enum DicomEncodedDataSetValidator {
     /// Metadata may contain instance values; diagnostics never do. Cancellation and
     /// unexpected implementation errors propagate instead of becoming invalid-file reports.
     /// At most `maximumDiagnostics` ordinary diagnostics plus two terminal diagnostics are returned.
+    /// `inheritedUIDs` are UIDs of the objects this data set was made from: a leading zero in one of them is a warning,
+    /// recorded once for each tag, because the value has to repeat the source's (issue #4191).
     public static func validate(_ data: Data, transferSyntax: DicomTransferSyntax = .explicitVRLittleEndian,
                                 limits: DicomDataSetParseLimits = .default,
                                 privateDictionary: DicomPrivateDictionary = .standard,
                                 dictionary: DCMDictionary = DCMDictionary(), maximumDiagnostics: Int = 128,
-                                purpose: DicomDataSetPurpose = .instance) throws -> DicomDataSetValidationResult {
+                                purpose: DicomDataSetPurpose = .instance,
+                                inheritedUIDs: Set<String> = []) throws -> DicomDataSetValidationResult {
         let maximum = max(1, maximumDiagnostics)
         var state = DicomDataSetParseState(limits: limits, privateDictionary: privateDictionary,
             mode: .recover, maximumDiagnostics: maximum, resolvesContext: true, dictionary: dictionary, purpose: purpose)
         state.recordsValidationPaths = true
+        state.inheritedUIDs = inheritedUIDs
         let dataSet: DicomDataSet
         do {
             dataSet = try DicomDataSetParser.readDataSet(from: data, transferSyntax: transferSyntax, state: &state)
@@ -48,7 +52,9 @@ public enum DicomEncodedDataSetValidator {
                 severity: limited ? .limitation : .error, layer: .structure),
                 .init(code: .validationInterrupted, severity: .limitation, layer: .vrAndVM)])
         }
-        var diagnostics = state.diagnostics.map(map)
+        var diagnostics = state.inheritedUIDPaths.map {
+            DicomValidationReport.Diagnostic(code: .invalidTextValue, severity: .warning, layer: .vrAndVM, path: $0)
+        } + state.diagnostics.map(map)
         var truncated = state.omittedPixelDataPathsTruncated
         func unavailable(_ path: [DicomValidationReport.PathComponent]) {
             if diagnostics.count < maximum {
@@ -92,7 +98,7 @@ public enum DicomEncodedDataSetValidator {
         var severity = DicomValidationReport.Severity.error
         var layer = DicomValidationReport.Layer.vrAndVM
         switch diagnostic.reason {
-        case .invalidTextEncoding: code = .invalidTextEncoding
+        case .invalidTextEncoding, .textNotReturnedToInitialRepertoire: code = .invalidTextEncoding
         case .invalidTextValue: code = .invalidTextValue
         case .unsupportedCharacterSet:
             code = .unsupportedCharacterSet
@@ -110,8 +116,8 @@ public enum DicomEncodedDataSetValidator {
         case .ambiguousVR:
             code = .ambiguousVR
             severity = .limitation
-        case .incompatibleVR, .unknownVR: code = .incompatibleVR
-        case .trailingBytesAfterPixelData:
+        case .incompatibleVR, .unknownVR, .implicitVRInExplicitTransferSyntax: code = .incompatibleVR
+        case .trailingBytesAfterPixelData, .unreadableElement:
             code = .invalidDataSetStructure
             layer = .structure
         }

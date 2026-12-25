@@ -261,6 +261,18 @@ import Foundation
         }
     }
 
+    /// The Patient's Sex (0010,0040) to write in an object derived from one that holds `value`.
+    ///
+    /// The attribute is Type 2 and takes only M, F and O (PS3.3 C.7.1.1). A source may hold anything else, such as
+    /// `U` or an anonymizer's `0000`, and the new object leaves the attribute empty instead of being refused for it.
+    ///
+    /// - Parameter value: The value of the source, in any letter case and with padding.
+    /// - Returns: `M`, `F`, `O` or an empty string.
+    public static func writableValue(from value: String?) -> String {
+        let sex = from(string: value?.trimmingCharacters(in: .whitespacesAndNewlines))
+        return sex == .unknown ? "" : sex.rawStringValue
+    }
+
     // MARK: - Display Properties
 
     /// Human-readable sex name for UI display.

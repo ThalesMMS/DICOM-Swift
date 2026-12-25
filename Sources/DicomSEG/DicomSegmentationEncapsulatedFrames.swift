@@ -56,6 +56,9 @@ package struct DicomSegmentationEncapsulatedFrames {
         self.bitsAllocated = bitsAllocated
     }
 
+    /// The frames mapped from the offset tables and fragments of the Pixel Data.
+    package var frameCount: Int { reader.frameCount }
+
     package func frame(at index: Int) throws -> Data {
         do {
             return try decode(reader.frameData(at: index))

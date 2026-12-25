@@ -137,15 +137,19 @@ public enum DicomUltrasoundModules {
         ]
         let encoding = transferSyntax.registryEntry
         if dataSet.int(for: 0x00280002) == 3 {
-            let allowed: Set<String>
+            let allowed: Set<String>?
             switch encoding.codec {
             case .rle: allowed = ["RGB", "YBR_FULL"]
             case .jpegBaseline, .jpegExtended: allowed = ["YBR_FULL_422"]
             case .jpeg2000, .jpeg2000Part2, .htj2k: allowed = [encoding.compression.isLossy ? "YBR_ICT" : "YBR_RCT"]
             case .mpeg2, .h264, .hevc: allowed = ["YBR_PARTIAL_420"]
-            default: allowed = ["RGB"]
+            // The retired JPEG processes have no row in PS3.3 C.8.5.6.1.2: no value is imposed on them.
+            case .jpegProgressive, .jpegArithmetic, .jpegLosslessArithmetic, .jpegHierarchical: allowed = nil
+            case .native, .deflate, .deflatedFrames, .jpip, .jpegLossless, .jpegLS, .jpegXL: allowed = ["RGB"]
             }
-            rules.append(.init(tag: 0x00280004, requirement: .type1, constraints: [.strings(allowed)]))
+            if let allowed {
+                rules.append(.init(tag: 0x00280004, requirement: .type1, constraints: [.strings(allowed)]))
+            }
             rules.append(.init(tag: 0x00280006, requirement: .type1,
                 constraints: [.integers(photo == "RGB" ? [0, 1] : photo == "YBR_FULL" && encoding.codec == .rle ? [1] : [0])]))
         }

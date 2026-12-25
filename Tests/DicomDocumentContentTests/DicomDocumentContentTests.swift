@@ -116,6 +116,41 @@ final class DicomDocumentContentTests: XCTestCase {
         XCTAssertNil(DicomCDANarrativeExtractor.parse(Data(repeating: 0, count: DicomCDANarrativeExtractor.maximumDocumentBytes + 1)).value)
     }
 
+    func test_cdaScripts_becomeUnicodeInTitleAndText() throws {
+        let section = try cdaSection(
+            title: "Platelets x 10<sup>9</sup>/L",
+            text: "12 x 10<sup>9</sup>/L, H<sub>2</sub>O, 10<sup>-3</sup>, x<sup>n+1</sup>, V<sub>max</sub>, 1<sup> 2 </sup>3"
+        )
+        XCTAssertEqual(section.title, "Platelets x 10\u{2079}/L")
+        XCTAssertEqual(section.text, "12 x 10\u{2079}/L, H\u{2082}O, 10\u{207B}\u{00B3}, x^(n+1), V_(max), 1 \u{00B2} 3")
+    }
+
+    func test_cdaRevisedContent_isMarkedAndTheNextTextIsNot() throws {
+        let section = try cdaSection(
+            title: "Findings",
+            text: "<content revised=\"delete\">No <content>liver</content> <content revised=\"delete\">or bone</content> metastasis.<br/>10<sup>9</sup></content> "
+                + "<content revised=\"insert\">Two metastases.</content> <content styleCode=\"Bold\">Stable.</content>"
+        )
+        XCTAssertEqual(
+            section.text,
+            "[Deleted: No liver or bone metastasis.]\n[Deleted: 10\u{2079}] [Inserted: Two metastases.] Stable."
+        )
+    }
+
+    func test_cdaRevisionLabels_replaceTheDefaultWords() throws {
+        let xml = "<ClinicalDocument><section><text><content revised=\"delete\">Old</content> new</text></section></ClinicalDocument>"
+        let result = DicomCDANarrativeExtractor.parse(
+            Data(xml.utf8), revisionLabels: .init(deleted: "Excluído", inserted: "Incluído")
+        )
+        XCTAssertEqual(try XCTUnwrap(result.value).sections.first?.text, "[Excluído: Old] new")
+    }
+
+    private func cdaSection(title: String, text: String) throws -> DicomCDASection {
+        let xml = "<ClinicalDocument xmlns=\"urn:hl7-org:v3\"><component><section><title>\(title)</title>"
+            + "<text>\(text)</text></section></component></ClinicalDocument>"
+        return try XCTUnwrap(DicomCDANarrativeExtractor.parse(Data(xml.utf8)).value?.sections.first)
+    }
+
     func test_pdfInspector_reportsHeaderObjectsAndGarbage() throws {
         let bytes = Data("%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 >> endobj\n2 0 obj << /Type /Page /Parent 1 0 R >> endobj\nxref\n0 1\n0000000000 65535 f\ntrailer << /Root 1 0 R >>\nstartxref\n0\n%%EOF".utf8)
         let result = DicomPDFEnvelopeInspector.inspect(bytes)

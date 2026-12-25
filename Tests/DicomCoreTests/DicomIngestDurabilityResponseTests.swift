@@ -161,7 +161,7 @@ final class DicomIngestDurabilityResponseTests: XCTestCase {
                         calledAETitle: "INGEST", callingAETitle: "SCU", timeout: 5)).store(request: request)
                 }.value
                 XCTFail("Unexpected success status: \(response.status)")
-            } catch DicomNetworkError.dimseStatusFailure(let status) {
+            } catch DicomNetworkError.dimseStatusFailure(let status, _) {
                 XCTAssertEqual(status, diskFull ? 0xA700 : 0xC000)
             } catch { await server.stop(); throw error }
             await server.stop()

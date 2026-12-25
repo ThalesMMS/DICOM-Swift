@@ -228,6 +228,20 @@ final class DicomJ2KQualityLayerRefinementTests: XCTestCase {
         XCTAssertEqual(finalCombo.codecBytesAvoided, 0)
     }
 
+    /// The layer index allocates for the code-blocks the header declares, so it refuses the headers a decode refuses.
+    func test_layerIndex_ofAHeaderOverTheSampleBudget_isRefused() async throws {
+        var codestream = try Self.fixture("ct512_L4.j2k")
+        // Xsiz, Ysiz, XTsiz and YTsiz: one tile of 2^20 x 2^20 samples.
+        for offset in [8, 12, 24, 28] { codestream.replaceSubrange(offset..<(offset + 4), with: [0, 0x10, 0, 0]) }
+        let file = try EncapsulatedFixtureFactory.makeFile(transferSyntax: .jpeg2000Lossless, fragments: [codestream], declaredFrames: 1,
+                                                          rows: 512, columns: 512, bitsAllocated: 16, bitsStored: 16, highBit: 15)
+        let reader = try DicomDecodedFrameReader(decoder: DCMDecoder(data: file))
+        do {
+            _ = try await reader.partialDecodeCapabilitiesWithQualityIndex(at: 0)
+            XCTFail("the header was accepted")
+        } catch DicomJ2KSwiftBackendError.unsupportedShape(_, let reason) { XCTAssertTrue(reason.contains("samples"), reason) }
+    }
+
     func test_fullDecodeThroughputIsUnaffectedByAccounting() async throws {
         // Guard against regression in the single-layer fast path: a plain decode never attaches accounting.
         let codestream = try Self.fixture("ct512_L2.j2k")

@@ -63,6 +63,30 @@ final class DicomDIMSEListenerBindingTests: XCTestCase {
         XCTAssertEqual(accept.presentationContexts.first { $0.id == 1 }?.result, .acceptance)
     }
 
+    /// Issue #4168: "local limit exceeded" belongs to the presentation source; under ACSE it means another thing.
+    func test_connectionAboveTheLimit_isRejectedAsBusyByThePresentationSource() async throws {
+        var configuration = DicomDIMSEServerConfiguration(aeTitle: "ISIS", port: 0)
+        configuration.bindAddress = "127.0.0.1"
+        configuration.storage.maximumConcurrentAssociations = 1
+        let server = DicomDIMSEServer(configuration: configuration, exposure: .defaults(for: .localOnly))
+        addTeardownBlock { await server.stop() }
+        try server.start()
+        let port = try XCTUnwrap(server.listeningPort)
+        let held = DicomTCPAssociationTransport(host: "127.0.0.1", port: port, timeout: 5)
+        try held.open()
+        defer { held.close() }
+
+        let refused = DicomTCPAssociationTransport(host: "127.0.0.1", port: port, timeout: 5)
+        try refused.open()
+        defer { refused.close() }
+        guard case .associationReject(let reject) = try DicomPDUCodec.decode(refused.readPDU()) else {
+            return XCTFail("Expected A-ASSOCIATE-RJ")
+        }
+        XCTAssertEqual(reject, .init(result: .rejectedTransient, source: .serviceProviderPresentation,
+                                     reason: .providerLocalLimitExceeded))
+        XCTAssertTrue(reject.isBusy)
+    }
+
     private func connectError(to host: String, port: UInt16) throws -> Int32 {
         var hints = addrinfo()
         hints.ai_flags = AI_NUMERICHOST

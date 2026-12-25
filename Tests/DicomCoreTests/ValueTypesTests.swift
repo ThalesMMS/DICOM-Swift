@@ -109,6 +109,15 @@ final class ValueTypesTests: XCTestCase {
         XCTAssertTrue(settings.isValid, "Very small positive width should be valid")
     }
 
+    /// Issue #3651.
+    func test_isValid_nonFiniteCenterOrWidth_isInvalid() {
+        for value in [Double.infinity, -.infinity, .nan] {
+            XCTAssertFalse(WindowSettings(center: 50, width: value).isValid, "width \(value)")
+            XCTAssertFalse(WindowSettings(center: value, width: 400).isValid, "center \(value)")
+        }
+        XCTAssertTrue(WindowSettings(center: 1e308, width: 1e308).isValid)
+    }
+
     // MARK: - PixelSpacing Tests
 
     func testPixelSpacingBasicInitialization() {

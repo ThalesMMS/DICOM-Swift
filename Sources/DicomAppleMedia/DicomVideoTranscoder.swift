@@ -24,6 +24,7 @@ public enum DicomVideoTranscoder {
                                  options: DicomVideoBuildOptions = .init(),
                                  maximumOutputBytes: Int = 256 * 1024 * 1024) async throws -> Data {
         try Task.checkCancellation()
+        let video = try DicomVideoRemuxer.unwrappingTransportStream(video)
         var options = options
         options.anatomicRegion = options.anatomicRegion ?? video.anatomicRegion
         guard options.anatomicRegion != nil else { throw DicomVideoAppleError.unsupportedProfile("missing-anatomic-region") }

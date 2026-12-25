@@ -54,7 +54,7 @@ public struct JPEGLSMappingTable: Sendable {
 
     /// Table entries in index order.  `entries[i]` gives the output sample
     /// value for a raw pixel whose value equals `i`.
-    public let entries: [Int]
+    public private(set) var entries: [Int]
 
     // MARK: - Initialisation
 
@@ -95,6 +95,12 @@ public struct JPEGLSMappingTable: Sendable {
         self.id = id
         self.entryWidth = entryWidth
         self.entries = entries
+    }
+
+    /// Adds the entries of a continuation segment (LSE type 3) after the present ones, without copying or checking
+    /// those again. The parser reads each entry in `entryWidth` bytes, so it is in range by construction.
+    mutating func appendContinuation(_ additionalEntries: [Int]) {
+        entries.append(contentsOf: additionalEntries)
     }
 
     // MARK: - Lookup

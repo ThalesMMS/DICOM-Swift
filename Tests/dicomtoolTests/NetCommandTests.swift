@@ -247,6 +247,17 @@ final class NetCommandTests: XCTestCase {
         await server.stop()
     }
 
+    /// Issue #3421: workitem attributes read from DICOM JSON go out in a DIMSE data set, so text outside the default
+    /// repertoire is declared ISO_IR 192 when the file declares no character set.
+    func test_upsAttributes_jsonFileWithUndeclaredNonASCIIText_isWritable() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ups-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data(#"{"00741204":{"vr":"LO","Value":["Revisão"]}}"#.utf8).write(to: file)
+        let attributes = try NetCommand.UPS.attributes(file: file.path)
+        XCTAssertEqual(attributes.string(for: .specificCharacterSet), "ISO_IR 192")
+        XCTAssertNotNil(try DicomDataSetWriter.dataSetData(from: attributes).range(of: Data("Revisão".utf8)))
+    }
+
     func test_invalidKeysAndPolicy_rejectedBeforeNetwork() throws {
         XCTAssertThrowsError(try NetCommand.identifier(["not-a-tag=x"]))
         XCTAssertEqual(try NetCommand.identifier(["00100020="]).string(for: 0x00100020), "")

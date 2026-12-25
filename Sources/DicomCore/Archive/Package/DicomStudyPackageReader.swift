@@ -27,35 +27,28 @@ public final class DicomStudyPackageReader: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     internal static let bufferSize = 64 * 1024
 
-    public init(url: URL, limits: DicomArchiveLimits = .default) throws {
+    /// An archive whose first entry is not the manifest is refused before the others are read.
+    public init(url: URL, limits: DicomArchiveLimits = .default, isCancelled: () -> Bool = { false }) throws {
         typealias E = DicomStudyPackageError
         self.limits = limits
+        try Self.requireManifestFirst(at: url)
         do { archive = try Archive(url: url, accessMode: .read) }
         catch { throw E.corruptArchive("Cannot open ZIP") }
         var zipEntries: [String: ZIPFoundation.Entry] = [:]
-        var seen: Set<String> = []
-        var first: String?
+        var seen = StudyPackagePath.Index()
         for entry in archive {
-            if first == nil { first = entry.path }
+            if isCancelled() { throw E.cancelled }
+            // The central directory has an order of its own.
+            guard !zipEntries.isEmpty || entry.path == DicomStudyPackageManifest.manifestEntryName else {
+                throw E.manifestNotFirst
+            }
             guard zipEntries.count < limits.maxEntries else { throw E.limitExceeded(.entries) }
             if entry.type == .symlink { throw E.symlinkEntry(entry.path) }
             guard entry.type == .file else { throw E.unexpectedEntry(entry.path) }
-            try StudyPackagePath.insert(entry.path, into: &seen, limits: limits)
+            try seen.insert(entry.path, limits: limits)
             zipEntries[entry.path] = entry
         }
         guard let manifestEntry = zipEntries[DicomStudyPackageManifest.manifestEntryName] else { throw E.manifestMissing }
-        guard first == DicomStudyPackageManifest.manifestEntryName else { throw E.manifestNotFirst }
-        // The local header must also start with the manifest (central-directory ordering alone is insufficient).
-        do {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            let header = try handle.read(upToCount: 30) ?? Data()
-            guard header.count == 30, Array(header.prefix(4)) == [0x50, 0x4b, 3, 4] else { throw E.corruptArchive("Invalid first local header") }
-            let length = Int(header[26]) | Int(header[27]) << 8
-            let name = try handle.read(upToCount: length)
-            guard name == Data(DicomStudyPackageManifest.manifestEntryName.utf8) else { throw E.manifestNotFirst }
-        } catch let error as E { throw error }
-        catch { throw E.corruptArchive("Cannot read first local header") }
         guard limits.maxManifestBytes >= 0, manifestEntry.uncompressedSize <= UInt64(limits.maxManifestBytes) else {
             throw E.limitExceeded(.manifestBytes)
         }
@@ -76,15 +69,16 @@ public final class DicomStudyPackageReader: @unchecked Sendable {
         dateParser.formatOptions.insert(.withFractionalSeconds)
         guard UUID(uuidString: manifest.packageID) != nil,
               date != nil || dateParser.date(from: manifest.createdAt) != nil else { throw E.manifestInvalid("Invalid package identity or date") }
-        seen = ["manifest.json"]
+        seen = .init(reserved: ["manifest.json"])
         var entriesByPath: [String: DicomStudyPackageManifest.Entry] = [:]
         var total: Int64 = 0
         for entry in manifest.entries {
+            if isCancelled() { throw E.cancelled }
             if StudyPackagePath.key(entry.relativePath) == "manifest.json" { throw E.reservedName(entry.relativePath) }
             if StudyPackagePath.key(entry.relativePath) == "dicomdir" {
                 guard entry.relativePath == "DICOMDIR", entry.role == .dicomdir else { throw E.reservedName(entry.relativePath) }
             } else if entry.role == .dicomdir { throw E.reservedName(entry.relativePath) }
-            try StudyPackagePath.insert(entry.relativePath, into: &seen, limits: limits)
+            try seen.insert(entry.relativePath, limits: limits)
             entriesByPath[entry.relativePath] = entry
             guard entry.byteCount >= 0 else { throw E.manifestInvalid("Negative byte count") }
             guard entry.byteCount <= limits.maxMemberBytes else { throw E.limitExceeded(.memberBytes) }
@@ -102,6 +96,21 @@ public final class DicomStudyPackageReader: @unchecked Sendable {
         guard manifest.totals.entryCount == manifest.entries.count, manifest.totals.byteCount == total else { throw E.manifestInvalid("Totals mismatch") }
         self.entriesByPath = entriesByPath
         self.zipEntriesByPath = zipEntries
+    }
+
+    /// The first local header names the manifest: the central directory can list another order.
+    private static func requireManifestFirst(at url: URL) throws {
+        typealias E = DicomStudyPackageError
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let header = try handle.read(upToCount: 30) ?? Data()
+            guard header.count == 30, Array(header.prefix(4)) == [0x50, 0x4b, 3, 4] else { throw E.corruptArchive("Invalid first local header") }
+            let length = Int(header[26]) | Int(header[27]) << 8
+            let name = try handle.read(upToCount: length)
+            guard name == Data(DicomStudyPackageManifest.manifestEntryName.utf8) else { throw E.manifestNotFirst }
+        } catch let error as E { throw error }
+        catch { throw E.corruptArchive("Cannot read first local header") }
     }
 
     public func members() -> [DicomStudyPackageManifest.Entry] { manifest.entries }
@@ -161,9 +170,9 @@ public final class DicomStudyPackageReader: @unchecked Sendable {
         let fs = DicomLocalIngestFileSystem()
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
         var selected: [(String, URL)] = []
-        var seen: Set<String> = []
+        var seen = StudyPackagePath.Index()
         for path in members ?? manifest.entries.map(\.relativePath) {
-            try StudyPackagePath.insert(path, into: &seen, limits: limits)
+            try seen.insert(path, limits: limits)
             guard entriesByPath[path] != nil else { throw DicomStudyPackageError.entryMissing(path) }
             let target = root.appendingPathComponent(path).standardizedFileURL
             guard target.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(target.lastPathComponent).standardizedFileURL.path.hasPrefix(root.path == "/" ? "/" : root.path + "/") else {

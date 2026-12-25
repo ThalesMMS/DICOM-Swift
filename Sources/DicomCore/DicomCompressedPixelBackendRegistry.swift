@@ -69,7 +69,7 @@ internal enum DicomCompressedPixelBackendRegistry {
                 )
             }
             return selected(.nativeJPEGLS)
-        case .jpegLossless, .jpegLosslessFirstOrder:
+        case .jpegLossless, .jpegLosslessFirstOrder, .jpegLosslessArithmetic:
             if let samplesPerPixel, samplesPerPixel > 1 {
                 let storedBits = bitsStored ?? requestedBitDepth
                 let photometric = photometricInterpretation?
@@ -109,6 +109,28 @@ internal enum DicomCompressedPixelBackendRegistry {
             }
             return legacyJPEGDecision(transferSyntax, requestedBitDepth: requestedBitDepth, samplesPerPixel: samplesPerPixel,
                                       bitsStored: bitsStored, componentContext: componentContext)
+        case .jpegExtendedHierarchical, .jpegExtendedHierarchicalArithmetic, .jpegSpectralSelectionHierarchical,
+             .jpegSpectralSelectionHierarchicalArithmetic, .jpegFullProgressionHierarchical, .jpegFullProgressionHierarchicalArithmetic,
+             .jpegLosslessHierarchical, .jpegLosslessHierarchicalArithmetic:
+            // Issue #3394: registered without a decoder; the registry row says which process and why.
+            return unsupported(
+                "\(transferSyntax.registryEntry.name) (transfer syntax \(transferSyntax.rawValue)) is not decoded: "
+                    + (DicomTransferSyntaxRegistry.standard.compressedPixelSupport(for: transferSyntax)?.diagnostic ?? "")
+            )
+        case .jpegSpectralSelection, .jpegFullProgression,
+             .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic:
+            // Issues #3393 and #3394: the retired progressive and arithmetic syntaxes have no ImageIO or native 12-bit
+            // route; the own backend decodes their SOF2, SOF9 and SOF10 frames or the shape is refused.
+            if DicomJPEGSwiftRolloutMode(environment: environment) != .disabled,
+               Self.ownJPEGHandles(bitsStored: bitsStored ?? requestedBitDepth, requestedBitDepth: requestedBitDepth,
+                                   samplesPerPixel: samplesPerPixel, photometricInterpretation: photometricInterpretation,
+                                   syntax: transferSyntax) {
+                return selected(.nativeJPEG)
+            }
+            return unsupported(
+                "\(transferSyntax.registryEntry.name) (transfer syntax \(transferSyntax.rawValue)) is decoded by the own JPEG "
+                    + "backend only, for 8- and 12-bit grayscale and RGB/YBR_FULL/YBR_FULL_422 (\(componentContext))."
+            )
         case .jpeg2000Lossless, .jpeg2000:
             if let requestedBitDepth, requestedBitDepth > 16 {
                 return unsupported(
@@ -240,7 +262,7 @@ internal enum DicomCompressedPixelBackendRegistry {
             capability(
                 id: "native-jpeg-lossless",
                 families: [.jpeg],
-                syntaxes: [.jpegLossless, .jpegLosslessFirstOrder],
+                syntaxes: [.jpegLossless, .jpegLosslessFirstOrder, .jpegLosslessArithmetic],
                 grayscale: 1...16,
                 color: 1...16,
                 source: .packageLinked
@@ -347,8 +369,9 @@ internal enum DicomCompressedPixelBackendRegistry {
         )
     }
 
-    /// Shapes the own JPEG backend decodes for the legacy pixel reader: 8-bit grayscale and YBR colour for
-    /// Baseline, 8/12-bit grayscale and 8-bit YBR colour for Extended.
+    /// Shapes the own JPEG backend decodes for the legacy pixel reader: 8-bit grayscale and colour for Baseline,
+    /// 8/12-bit grayscale and colour for the other DCT syntaxes (12-bit colour as 16-bit RGB, issue #3397), and
+    /// grayscale of 9 to 11 bits stored in a 12-bit codestream (issue #3442).
     static func ownJPEGHandles(bitsStored: Int?, requestedBitDepth: Int?, samplesPerPixel: Int?,
                                photometricInterpretation: String?, syntax: DicomTransferSyntax) -> Bool {
         let stored = bitsStored ?? 8
@@ -356,11 +379,15 @@ internal enum DicomCompressedPixelBackendRegistry {
         let photometric = photometricInterpretation?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? "MONOCHROME2"
         if samples == 3 {
             // Issue #3043: RGB too, decoded as its codestream markers say instead of through ImageIO's guess.
-            return stored == 8 && (requestedBitDepth ?? 8) == 8 && ["YBR_FULL", "YBR_FULL_422", "RGB"].contains(photometric)
+            guard ["YBR_FULL", "YBR_FULL_422", "RGB"].contains(photometric) else { return false }
+            if stored == 12 { return syntax != .jpegBaseline && (requestedBitDepth ?? 16) == 16 }
+            return stored == 8 && (requestedBitDepth ?? 8) == 8
         }
         guard samples == 1, ["MONOCHROME1", "MONOCHROME2", "PALETTE COLOR"].contains(photometric) else { return false }
         if syntax == .jpegBaseline { return stored == 8 && (requestedBitDepth ?? 8) == 8 }
-        return stored == 8 ? (requestedBitDepth ?? 8) == 8 : stored == 12 && (requestedBitDepth ?? 16) == 16
+        // Issue #3442: Bits Stored 9 to 11 travels in a 12-bit codestream.
+        return stored == 8 ? (requestedBitDepth ?? 8) == 8
+            : (stored == 12 || DicomJPEGSwiftBackend.narrowerTwelveBitStored.contains(stored)) && (requestedBitDepth ?? 16) == 16
     }
 
     /// The pre-#2326 Baseline/Extended decision (native 12-bit decoder, ImageIO otherwise).

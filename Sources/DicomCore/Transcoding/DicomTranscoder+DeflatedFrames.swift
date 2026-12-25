@@ -51,6 +51,7 @@ extension DicomTranscoder {
                         + "the source has \(descriptor.bitsAllocated) bits allocated and \(descriptor.samplesPerPixel) samples per pixel."
                 )
             }
+            try Self.requireDefinedNativeColour(decoder: decoder)
         }
         return descriptor
     }
@@ -177,7 +178,7 @@ extension DicomTranscoder {
             let bytes: Data
             if raw {
                 bytes = try Self.nativeFrameBytes(decoder: decoder, frameIndex: index)
-            } else if !decoder.compressedImage, decoder.samplesPerPixel == 3 {
+            } else if !decoder.compressedImage, decoder.samplesPerPixel == 3, !Self.keepsNativeYBR(decoder: decoder, destination: nil) {
                 bytes = try decoder.displayRGBPixelBuffer(frame: index).rgbData
             } else {
                 bytes = try storedFrameBytes(frameReader: frameReader, decoder: decoder, frameIndex: index)
@@ -190,15 +191,15 @@ extension DicomTranscoder {
     private func writeDeflatedFrames(decoder: DCMDecoder, descriptor: DicomCompressedFrameDescriptor, fragments: [Data],
                                      rawNativeFrames: Bool) throws -> Data {
         let encapsulation = try Self.encapsulate(fragments: fragments)
-        var dataSet = decoder.dataSet
+        let destination = DicomTransferSyntax(uid: descriptor.transferSyntaxUID) ?? .deflatedImageFrameCompression
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
         Self.replaceEncapsulatedPixelData(in: &dataSet, with: encapsulation)
         if !rawNativeFrames, descriptor.samplesPerPixel == 3 {
-            // Decoded colour frames are interleaved RGB; verbatim native frames keep their own attributes.
-            dataSet.set(DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings(["RGB"])))
-            dataSet.set(DicomDataElement(tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .unsignedIntegers([0])))
+            // Decoded colour frames are interleaved; verbatim native frames keep their own attributes.
+            try Self.applyStoredColourMetadata(to: &dataSet, decoder: decoder)
         }
-        return try write(dataSet, decoder: decoder,
-                         transferSyntax: DicomTransferSyntax(uid: descriptor.transferSyntaxUID) ?? .deflatedImageFrameCompression)
+        if !rawNativeFrames { Self.applyStoredSampleAlignment(to: &dataSet, decoder: decoder) }
+        return try write(dataSet, decoder: decoder, transferSyntax: destination)
     }
 
     /// `.8.1` → native: every fragment inflates to the exact native frame length and the frames are concatenated
@@ -240,7 +241,7 @@ extension DicomTranscoder {
             }
         }
         if !pixelBytes.count.isMultiple(of: 2) { pixelBytes.append(0) }
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
         dataSet.remove(.extendedOffsetTable)
         dataSet.remove(.extendedOffsetTableLengths)
         dataSet.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: decoder.bitDepth > 8 ? .OW : .OB, value: .bytes(pixelBytes)))

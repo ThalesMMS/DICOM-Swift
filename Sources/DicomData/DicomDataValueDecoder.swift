@@ -17,9 +17,13 @@ package enum DicomDataValueDecoder {
     ) -> DicomDataValue? {
         switch vr {
         case .FD, .OD:
-            return .floats(data.dicomFloat64Values(littleEndian: littleEndian))
+            return .floats(data.dicomValues(as: UInt64.self, littleEndian: littleEndian, Double.init(bitPattern:)))
         case .FL, .OF:
-            return .floats(data.dicomFloat32Values(littleEndian: littleEndian).map(Double.init))
+            return .floats(data.dicomValues(as: UInt32.self, littleEndian: littleEndian) {
+                Double(Float(bitPattern: $0))
+            })
+        // SL, SS, SV, UV, US and AT still go through an array of their stored type: their values are short (Value
+        // Lengths of a few bytes to a few kilobytes), so the second array is not worth a change (Isis #3431).
         case .SL:
             return .signedIntegers(
                 data.dicomIntegerValues(as: UInt32.self, littleEndian: littleEndian)
@@ -35,9 +39,7 @@ package enum DicomDataValueDecoder {
                     .map { Int(Int16(bitPattern: $0)) }
             )
         case .OL, .UL:
-            return .unsignedIntegers(
-                data.dicomIntegerValues(as: UInt32.self, littleEndian: littleEndian).map(UInt.init)
-            )
+            return .unsignedIntegers(data.dicomValues(as: UInt32.self, littleEndian: littleEndian, UInt.init))
         case .US:
             return .unsignedIntegers(
                 data.dicomIntegerValues(as: UInt16.self, littleEndian: littleEndian).map(UInt.init)

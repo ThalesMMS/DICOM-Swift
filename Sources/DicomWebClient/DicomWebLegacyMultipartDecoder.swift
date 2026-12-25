@@ -23,6 +23,8 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
     private var cursor = 0
     private let marker: [UInt8]
     private let limits: DicomWebMultipartLimits
+    /// The structural budget of a data set, the one its parser has: what an import reads is not refused here.
+    private let dataSetLimits: DicomDataSetParseLimits
     private var total = 0
     private var count = 0
     private var partBytes = 0
@@ -33,29 +35,29 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
     private var stack: [Container] = []
     private var remaining = 0
     private var elements = 0
+    private var items = 0
     private var headers: [String: String] = [:]
     private var headerSearchOffset = 0
     private var metaTags: Set<UInt32> = []
     private static let shortVRs: Set<String> = ["AE", "AS", "AT", "CS", "DA", "DS", "DT", "FD", "FL", "IS", "LO", "LT", "PN", "SH", "SL", "SS", "ST", "TM", "UI", "UL", "US"]
 
-    init(boundary: String, limits: DicomWebMultipartLimits) {
+    init(boundary: String, limits: DicomWebMultipartLimits, dataSetLimits: DicomDataSetParseLimits = .default) {
         marker = Array("--\(boundary)".utf8)
         self.limits = limits
+        self.dataSetLimits = dataSetLimits
     }
 
-    mutating func feed(_ chunk: Data) throws -> [DicomWebMultipartEvent] {
+    mutating func feed(_ chunk: Data, into events: inout [DicomWebMultipartEvent]) throws {
         try Task.checkCancellation()
         guard state != .finished else { throw DicomWebMultipartStreamError.invalidState }
         try budget(total, adding: chunk.count, limit: limits.maximumTotalBytes, name: "maximumTotalBytes")
         total += chunk.count
-        var events: [DicomWebMultipartEvent] = []
         for offset in stride(from: 0, to: chunk.count, by: 16 * 1024) {
             try Task.checkCancellation()
             if cursor > 0 { buffer.removeFirst(cursor); cursor = 0 }
             buffer.append(contentsOf: chunk.dropFirst(offset).prefix(16 * 1024))
             try drain(finishing: false, into: &events)
         }
-        return events
     }
 
     mutating func finish() throws -> [DicomWebMultipartEvent] {
@@ -146,6 +148,7 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
                 count += 1
                 partBytes = 0
                 elements = 0
+                items = 0
                 metaOffset = 132
                 cursor = end + 4
                 state = .fileMeta
@@ -204,6 +207,8 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
                     switch tag {
                     case 0xfffee000:
                         guard stack.last == .sequence || stack.last == .fragments else { throw unsafe() }
+                        try budget(items, adding: 1, limit: dataSetLimits.maximumItemCount, name: "maximumDICOMItems")
+                        items += 1
                         if length == .max {
                             guard stack.last != .fragments else { throw unsafe() }
                             stack.append(.item)
@@ -218,6 +223,7 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
                     }
                 } else {
                     guard group != 2, stack.last != .sequence, stack.last != .fragments else { throw unsafe() }
+                    try budget(elements, adding: 1, limit: dataSetLimits.maximumElementCount, name: "maximumDICOMElements")
                     code = vr(4)
                     if DicomVR.explicitHeaderUses32BitLength(code: code) {
                         guard available >= 12 else { return }
@@ -235,8 +241,7 @@ struct DicomWebLegacyMultipartDecoder: Sendable {
                     }
                 }
                 guard stack.count <= 64 else { throw DicomWebMultipartStreamError.limitExceeded("maximumDICOMDepth", limit: 64) }
-                elements += 1
-                guard elements <= 1_000_000 else { throw DicomWebMultipartStreamError.limitExceeded("maximumDICOMElements", limit: 1_000_000) }
+                if group != 0xfffe { elements += 1 }
                 guard length == .max || length % 2 == 0 else { throw unsafe() }
                 try payload(headerSize, into: &events)
                 remaining = length == .max ? 0 : Int(length)

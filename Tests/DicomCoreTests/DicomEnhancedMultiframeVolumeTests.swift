@@ -206,6 +206,179 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
         XCTAssertEqual(second.dataSet.string(for: .voiLUTFunction), "SIGMOID")
     }
 
+    // MARK: - Acquisition functional groups (issue #3871)
+
+    func test_mrAcquisitionGroups_reachEachClassicInstance_theFramesOwnOverTheSharedOnes() throws {
+        let url = try Self.writeEnhancedObject(
+            zPositions: [2.5, 0.0], frameIntercepts: ["0", "0"], framePixelValues: [[1, 2, 3, 4], [5, 6, 7, 8]],
+            sopClassUID: Self.enhancedMRSOPClassUID, modality: "MR"
+        )
+        defer { try? FileManager.default.removeItem(at: url) }
+        func frameGroups(echoTime: Double, bValue: Double, acquired: String) -> [DicomDataElement] {
+            [
+                Self.rawSequence(0x0018_9114, [DicomDataSet(elements: [Self.fd(0x0018_9082, echoTime)])]),
+                Self.rawSequence(0x0018_9117, [DicomDataSet(elements: [Self.fd(0x0018_9087, bValue)])]),
+                Self.rawSequence(0x0020_9111, [DicomDataSet(elements: [
+                    DicomDataElement(tag: 0x0018_9074, vr: .DT, value: .strings([acquired]))
+                ])])
+            ]
+        }
+        let rwvm = Self.rawSequence(0x0040_9096, [DicomDataSet(elements: [
+            Self.fd(0x0040_9224, -5), Self.fd(0x0040_9225, 0.25)
+        ])])
+        try Self.addGroups(to: url, shared: [
+            Self.rawSequence(0x0018_9112, [DicomDataSet(elements: [
+                Self.rawDS(0x0018_0080, "500"), Self.rawDS(0x0018_1314, "70")
+            ])]),
+            Self.rawSequence(0x0018_9114, [DicomDataSet(elements: [Self.fd(0x0018_9082, 99)])]),
+            Self.rawSequence(0x0018_9125, [DicomDataSet(elements: [Self.cs(0x0018_1312, "COLUMN")])]),
+            Self.rawSequence(0x0020_9071, [DicomDataSet(elements: [Self.cs(0x0020_9072, "L")])]),
+            rwvm
+        ], perFrame: [
+            frameGroups(echoTime: 12.5, bValue: 0, acquired: "20260101120000.5"),
+            frameGroups(echoTime: 25, bValue: 1_000, acquired: "20260101120001.5")
+        ])
+
+        let result = try DicomEnhancedMultiframeConverter().convert(contentsOf: url)
+
+        XCTAssertEqual(result.unmappedFunctionalGroupTags, [])
+        XCTAssertEqual(result.instances.map(\.sourceFrameNumber), [2, 1])
+        for instance in result.instances {
+            let classic = try DCMDecoder(data: instance.part10Data).dataSet
+            let isFirstFrame = instance.sourceFrameNumber == 1
+            XCTAssertEqual(classic[0x0018_0081]?.floatValue, isFirstFrame ? 12.5 : 25, "Echo Time")
+            XCTAssertEqual(classic[0x0018_0080]?.floatValue, 500, "Repetition Time")
+            XCTAssertEqual(classic[0x0018_1314]?.floatValue, 70, "Flip Angle")
+            XCTAssertEqual(classic[0x0018_9087]?.floatValue, isFirstFrame ? 0 : 1_000, "Diffusion b-value")
+            XCTAssertEqual(classic[0x0018_1312]?.stringValue, "COL")
+            XCTAssertEqual(classic[0x0020_0062]?.stringValue, "L")
+            XCTAssertEqual(classic[0x0008_0022]?.stringValue, "20260101")
+            XCTAssertEqual(classic[0x0008_0032]?.stringValue, isFirstFrame ? "120000.5" : "120001.5")
+            let scale = try XCTUnwrap(classic[0x0040_9096]?.sequenceItems.first)
+            XCTAssertEqual(scale[0x0040_9224]?.floatValue, -5)
+            XCTAssertEqual(scale[0x0040_9225]?.floatValue, 0.25)
+        }
+    }
+
+    func test_ctExposureAndVOILUT_reachTheClassicInstance() throws {
+        let url = try Self.writeEnhancedObject(
+            zPositions: [0.0, 2.5], frameIntercepts: ["0", "0"], framePixelValues: [[1, 2, 3, 4], [5, 6, 7, 8]]
+        )
+        defer { try? FileManager.default.removeItem(at: url) }
+        let lut = Self.rawSequence(0x0028_3010, [DicomDataSet(elements: [
+            DicomDataElement(tag: 0x0028_3002, vr: .US, value: .unsignedIntegers([4, 0, 16])),
+            DicomDataElement(tag: 0x0028_3006, vr: .US, value: .unsignedIntegers([0, 100, 200, 65_535]))
+        ])])
+        try Self.addGroups(to: url, shared: [
+            Self.rawSequence(0x0018_9321, [DicomDataSet(elements: [
+                Self.fd(0x0018_9328, 750.4), Self.fd(0x0018_9330, 200), Self.fd(0x0018_9332, 150)
+            ])]),
+            Self.rawSequence(0x0018_9325, [DicomDataSet(elements: [Self.rawDS(0x0018_0060, "120")])]),
+            Self.rawSequence(0x0028_9132, [DicomDataSet(elements: [lut])])
+        ])
+
+        let result = try DicomEnhancedMultiframeConverter().convert(contentsOf: url)
+
+        XCTAssertEqual(result.unmappedFunctionalGroupTags, [])
+        for instance in result.instances {
+            let classic = try DCMDecoder(data: instance.part10Data).dataSet
+            XCTAssertEqual(classic[0x0018_1150]?.intValue, 750)
+            XCTAssertEqual(classic[0x0018_1151]?.intValue, 200)
+            XCTAssertEqual(classic[0x0018_1152]?.intValue, 150)
+            XCTAssertEqual(classic[0x0018_9328]?.floatValue, 750.4, "the exact value stays too")
+            XCTAssertEqual(classic[0x0018_0060]?.floatValue, 120)
+            XCTAssertEqual(classic[0x0028_3010]?.sequenceItems.count, 1)
+        }
+    }
+
+    /// Issue #3736: reading them again at each frame made a conversion grow with the square of its frame count.
+    func test_functionalGroups_areReadOnceForEachLoadedFile() throws {
+        let url = try Self.writeEnhancedObject(
+            zPositions: [0.0, 2.5], frameIntercepts: ["1", "2"], framePixelValues: [[1, 2, 3, 4], [5, 6, 7, 8]]
+        )
+        let other = try Self.writeEnhancedObject(
+            zPositions: [0.0, 2.5, 5.0], frameIntercepts: ["7", "8", "9"],
+            framePixelValues: [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
+        )
+        defer { [url, other].forEach { try? FileManager.default.removeItem(at: $0) } }
+        let decoder = DCMDecoder()
+        XCTAssertNil(decoder.enhancedMultiframeFunctionalGroups)
+
+        try decoder.loadDicomFile(at: url.path)
+        XCTAssertNil(decoder.cachedFunctionalGroups, "nothing read before the first access")
+        let groups = try XCTUnwrap(decoder.enhancedMultiframeFunctionalGroups)
+        XCTAssertEqual(try XCTUnwrap(decoder.cachedFunctionalGroups), groups)
+        XCTAssertEqual(decoder.enhancedMultiframeFunctionalGroups, groups)
+
+        // A second file is refused; the bytes of another object replace the loaded one.
+        try decoder.loadDicomData(Data(contentsOf: other))
+        let otherGroups = try XCTUnwrap(decoder.enhancedMultiframeFunctionalGroups)
+        XCTAssertEqual(otherGroups.perFrame.compactMap { $0.pixelValueTransformation?.rescaleIntercept }, [7, 8, 9])
+    }
+
+    func test_groupsWithoutAPlaceInTheClassicInstance_areNamed() throws {
+        let url = try Self.writeEnhancedObject(
+            zPositions: [0.0, 2.5], frameIntercepts: ["0", "0"], framePixelValues: [[1, 2, 3, 4], [5, 6, 7, 8]]
+        )
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sources = [80, 140].map { DicomDataSet(elements: [Self.rawDS(0x0018_0060, String($0))]) }
+        try Self.addGroups(to: url, shared: [
+            // One item for each X-ray source: a classic CT holds one.
+            Self.rawSequence(0x0018_9325, sources),
+            // Contrast/Bolus Usage.
+            Self.rawSequence(0x0018_9341, [DicomDataSet(elements: [Self.cs(0x0018_9342, "YES")])])
+        ])
+
+        let result = try DicomEnhancedMultiframeConverter().convert(contentsOf: url)
+
+        XCTAssertEqual(result.unmappedFunctionalGroupTags, [0x0018_9325, 0x0018_9341])
+        let classic = try DCMDecoder(data: result.instances[0].part10Data).dataSet
+        XCTAssertTrue(classic.contains(0x0018_0060))
+        XCTAssertNil(classic[0x0018_0060]?.floatValue, "no single KVP")
+    }
+
+    private static func addGroups(
+        to url: URL, shared: [DicomDataElement], perFrame: [[DicomDataElement]] = []
+    ) throws {
+        let decoder = try DCMDecoder(contentsOf: url)
+        var dataSet = decoder.dataSet
+        let pixels = try XCTUnwrap(decoder.getAllFrames()).reduce(into: Data()) { $0.append($1.data) }
+        dataSet.set(.init(tag: DicomTag.pixelData.rawValue, vr: .OW, value: .bytes(pixels)))
+        func adding(_ groups: [DicomDataElement], to item: DicomSequenceItem) -> DicomSequenceItem {
+            DicomSequenceItem(dataSet: groups.reduce(item.dataSet) { $0.setting($1) })
+        }
+        let sharedItems = dataSet.sequenceItems(for: .sharedFunctionalGroupsSequence)
+        let frameItems = dataSet.sequenceItems(for: .perFrameFunctionalGroupsSequence)
+        dataSet.set(DicomDataElement(
+            tag: DicomTag.sharedFunctionalGroupsSequence.rawValue, vr: .SQ,
+            value: .sequence(sharedItems.map { adding(shared, to: $0) })
+        ))
+        dataSet.set(DicomDataElement(
+            tag: DicomTag.perFrameFunctionalGroupsSequence.rawValue, vr: .SQ,
+            value: .sequence(frameItems.enumerated().map { index, item in
+                perFrame.indices.contains(index) ? adding(perFrame[index], to: item) : item
+            })
+        ))
+        let rewritten = try write(
+            dataSet: dataSet, transferSyntax: .explicitVRLittleEndian,
+            mediaStorageSOPClassUID: dataSet.string(for: .sopClassUID) ?? enhancedCTSOPClassUID
+        )
+        defer { try? FileManager.default.removeItem(at: rewritten) }
+        try Data(contentsOf: rewritten).write(to: url)
+    }
+
+    private static func fd(_ tag: Int, _ value: Double) -> DicomDataElement {
+        DicomDataElement(tag: tag, vr: .FD, value: .floats([value]))
+    }
+
+    private static func rawDS(_ tag: Int, _ value: String) -> DicomDataElement {
+        DicomDataElement(tag: tag, vr: .DS, value: .strings([value]))
+    }
+
+    private static func cs(_ tag: Int, _ value: String) -> DicomDataElement {
+        DicomDataElement(tag: tag, vr: .CS, value: .strings([value]))
+    }
+
     func testConversionOmitsPartialWindowExplanationsWithoutRejectingOutput() throws {
         let sourceURL = try Self.writeEnhancedObject(
             zPositions: [0.0, 2.5],
@@ -742,6 +915,86 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
         }
     }
 
+    /// Positions of 0.625 mm slices written with one decimal have gaps of 0.6 and 0.7 mm: the Enhanced object takes
+    /// the mean interval, as the same stack in single-frame files does, and a missing slice is still refused.
+    func test_regularStackWithPositionsRoundedToOneDecimal_buildsAtTheMeanInterval() throws {
+        let positions = (0..<9).map { (Double($0) * 6.25).rounded() / 10 }
+        func load(_ positions: [Double]) throws -> DicomSeriesVolume {
+            let url = try Self.writeEnhancedObject(
+                zPositions: positions, frameIntercepts: positions.map { _ in "0" },
+                framePixelValues: positions.indices.map { Array(repeating: Int16($0), count: 4) }
+            )
+            defer { try? FileManager.default.removeItem(at: url) }
+            return try DicomSeriesLoader().loadEnhancedMultiframeVolume(at: url)
+        }
+
+        let volume = try load(positions)
+
+        XCTAssertEqual(volume.depth, 9)
+        XCTAssertEqual(volume.spacing.z, 0.625, accuracy: 1e-9)
+        XCTAssertEqual(volume.geometryProvenance?.sliceSpacingSource, .imagePositionPatient)
+        let slices = positions.enumerated().map { index, position in
+            SliceMeta(url: URL(fileURLWithPath: "/\(index).dcm"), position: SIMD3(0, 0, position),
+                      instanceNumber: index, projection: nil)
+        }
+        let singleFrameSpacing = try DicomSeriesLoader().computeZSpacing(from: slices, normal: SIMD3(0, 0, 1))
+        XCTAssertEqual(try XCTUnwrap(singleFrameSpacing), volume.spacing.z, accuracy: 1e-9)
+        // Slices of 1/3 mm written with two decimals: every gap is 0.33 or 0.34 mm.
+        let thirds = (0..<31).map { (Double($0) * 100 / 3).rounded() / 100 }
+        XCTAssertEqual(try load(thirds).spacing.z, 1.0 / 3, accuracy: 1e-9)
+
+        var withoutASlice = positions
+        withoutASlice.remove(at: 4)
+        XCTAssertThrowsError(try load(withoutASlice)) {
+            guard case DicomSeriesLoaderError.variableSliceSpacing = $0 else { return XCTFail("\($0)") }
+        }
+    }
+
+    /// One decimal rounds every coordinate, so the origins of an oblique stack, or of a tilted gantry, also leave
+    /// their line sideways. An origin half a millimetre off it is still refused.
+    func test_obliqueAndTiltedStacksWithPositionsRoundedToOneDecimal_buildAlongTheirDirection() throws {
+        let sine = sin(30 * Double.pi / 180), cosine = cos(30 * Double.pi / 180)
+        let oblique = ["1", "0", "0", "0", "0.866025", "0.5"]
+        let axial = ["1", "0", "0", "0", "1", "0"]
+        // The step of each stack, in y and z: along the normal of the oblique plane, and 20 degrees off the axial's.
+        let stacks: [(orientation: [String], step: SIMD2<Double>)] = [
+            (orientation: oblique, step: SIMD2(-1.3 * sine, 1.3 * cosine)),
+            (orientation: axial, step: SIMD2(1.3 * tan(20 * Double.pi / 180), 1.3))
+        ]
+        for (orientation, step) in stacks {
+            var origins = (0..<9).map { index -> SIMD2<Double> in
+                SIMD2((step.x * Double(index) * 10).rounded() / 10, (step.y * Double(index) * 10).rounded() / 10)
+            }
+            func load() throws -> DicomSeriesVolume {
+                let url = try Self.writeEnhancedObject(
+                    zPositions: origins.map(\.y), yPositions: origins.map(\.x),
+                    frameIntercepts: origins.map { _ in "0" },
+                    framePixelValues: origins.indices.map { Array(repeating: Int16($0), count: 4) },
+                    orientationValues: orientation
+                )
+                defer { try? FileManager.default.removeItem(at: url) }
+                return try DicomSeriesLoader().loadEnhancedMultiframeVolume(at: url)
+            }
+
+            let volume = try load()
+
+            let length = (step.x * step.x + step.y * step.y).squareRoot()
+            XCTAssertEqual(volume.depth, 9)
+            XCTAssertEqual(volume.spacing.z, length, accuracy: 0.02)
+            XCTAssertEqual(volume.orientation.columns.2.y, step.x / length, accuracy: 0.02)
+            XCTAssertEqual(volume.orientation.columns.2.z, step.y / length, accuracy: 0.02)
+
+            // Moved within the plane, which keeps the interval along the normal.
+            let column: SIMD2<Double> = orientation == oblique ? SIMD2(cosine, sine) : SIMD2(1, 0)
+            origins[4] += column * 0.5
+            // A decimal string has at most 16 characters.
+            origins[4] = SIMD2((origins[4].x * 1e4).rounded() / 1e4, (origins[4].y * 1e4).rounded() / 1e4)
+            XCTAssertThrowsError(try load()) {
+                XCTAssertTrue(String(describing: $0).contains("regular stack"), "\($0)")
+            }
+        }
+    }
+
     func test_selectedPartitionWithInvalidDirectionCosines_rejectsVolume() throws {
         for orientation in [["0", "0", "0", "0", "1", "0"], ["1", "0", "0", "1", "0", "0"]] {
             let url = try Self.writeEnhancedObject(
@@ -822,6 +1075,58 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
                        "per-frame Pixel Value Transformation intercepts follow the spatial order")
         XCTAssertEqual(volume.sliceRescaleParameters.map(\.slope), [1, 1, 1])
         XCTAssertEqual(volume.rescaleIntercept, -1000, accuracy: 1e-9, "volume rescale comes from the first spatial frame")
+    }
+
+    /// Issue #3733: 12-bit samples in 16-bit words are the stored values that the 2D shows.
+    func test_samplesInFewerBitsThanTheirWord_areTheStoredValuesOfThe2D() throws {
+        for sample in DicomClassicMultiframeVolumeTests.narrowSamples {
+            let words = sample.words.map { Int16(bitPattern: $0) }
+            let url = try Self.writeEnhancedObject(
+                zPositions: [2.5, 0.0], frameIntercepts: ["0", "0"], framePixelValues: [words, Array(words.reversed())],
+                bitsStored: 12, highBit: Int(sample.highBit), pixelRepresentation: sample.signed ? 1 : 0
+            )
+            defer { try? FileManager.default.removeItem(at: url) }
+
+            let volume = try DicomSeriesLoader().loadEnhancedMultiframeVolume(at: url)
+            let voxels = volume.voxels.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+            // Spatial order: frame 1, then frame 0.
+            XCTAssertEqual(voxels, Array(sample.values.reversed()) + sample.values, sample.label)
+            try DicomClassicMultiframeVolumeTests.assertVoxels(voxels, equalThe2DOf: url, frames: [1, 0], sample.label)
+        }
+    }
+
+    /// Issue #3710: a tilted gantry shifts each frame within its plane by the same amount.
+    func test_evenlyShiftedFrameOrigins_buildTheVolumeAlongTheStackingDirection() throws {
+        let tangent = tan(20 * Double.pi / 180)
+        let url = try Self.writeEnhancedObject(
+            zPositions: [5.0, 0.0, 2.5], yPositions: [5 * tangent, 0, 2.5 * tangent].map { ($0 * 1_000).rounded() / 1_000 },
+            frameIntercepts: ["0", "0", "0"],
+            framePixelValues: [[3, 3, 3, 3], [1, 1, 1, 1], [2, 2, 2, 2]]
+        )
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let volume = try DicomSeriesLoader().loadEnhancedMultiframeVolume(at: url)
+
+        XCTAssertEqual(volume.spacing.z, 2.5 / cos(20 * Double.pi / 180), accuracy: 1e-3)
+        XCTAssertEqual(volume.orientation.columns.2.y, sin(20 * Double.pi / 180), accuracy: 1e-3)
+        XCTAssertEqual(volume.orientation.columns.2.z, cos(20 * Double.pi / 180), accuracy: 1e-3)
+        XCTAssertEqual(volume.voxels.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) },
+                       [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3])
+    }
+
+    func test_unevenlyShiftedFrameOrigins_rejectVolume() throws {
+        let url = try Self.writeEnhancedObject(
+            zPositions: [0.0, 2.5, 5.0], yPositions: [0, 1, 0], frameIntercepts: ["0", "0", "0"],
+            framePixelValues: Array(repeating: [1, 1, 1, 1], count: 3)
+        )
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertThrowsError(try DicomSeriesLoader().loadEnhancedMultiframeVolume(at: url)) {
+            guard case DicomSeriesLoaderError.unsupportedEnhancedMultiframe(let context) = $0 else {
+                return XCTFail("\($0)")
+            }
+            XCTAssertTrue(context.reason.contains("regular stack"), context.reason)
+            XCTAssertEqual(context.geometryFault, .irregularStack)
+        }
     }
 
     func testEnhancedMRVolumeUsesTheSameFunctionalGroupAssembly() throws {
@@ -1058,6 +1363,7 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
             XCTAssertEqual(context.frameCount, 2)
             XCTAssertEqual(context.transferSyntaxUID, DicomTransferSyntax.explicitVRLittleEndian.rawValue)
             XCTAssertTrue(context.reason.contains("Plane Position"), context.reason)
+            XCTAssertEqual(context.geometryFault, .missing)
         }
     }
 
@@ -1102,6 +1408,7 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
             }
             XCTAssertEqual(context.frameCount, 1)
             XCTAssertTrue(context.reason.contains("single frame"), context.reason)
+            XCTAssertNil(context.geometryFault)
         }
     }
 
@@ -1124,6 +1431,7 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
 
     static func writeEnhancedObject(
         zPositions: [Double],
+        yPositions: [Double]? = nil,
         frameIntercepts: [String],
         framePixelValues: [[Int16]],
         omitPlanePositionForFrame: Int? = nil,
@@ -1153,7 +1461,10 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
         frameVOILUTFunctions: [String?]? = nil,
         omitFrameOfReferenceUID: Bool = false,
         transferSyntax: DicomTransferSyntax = .explicitVRLittleEndian,
-        encodeMalformedDecimalStrings: Bool = false
+        encodeMalformedDecimalStrings: Bool = false,
+        bitsStored: Int = 16,
+        highBit: Int = 15,
+        pixelRepresentation: Int? = nil
     ) throws -> URL {
         var pixelData = Data()
         for frame in framePixelValues {
@@ -1171,14 +1482,19 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
             rows: 2,
             columns: 2,
             bitsAllocated: 16,
-            bitsStored: 16,
-            highBit: 15,
+            bitsStored: bitsStored,
+            highBit: highBit,
             photometricInterpretation: photometricInterpretation
         )
+        if let pixelRepresentation {
+            dataSet.set(DicomDataElement(tag: DicomTag.pixelRepresentation.rawValue, vr: .US,
+                                         value: .unsignedIntegers([UInt(pixelRepresentation)])))
+        }
         dataSet.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OW, value: .bytes(pixelData)))
         appendFunctionalGroups(
             to: &dataSet,
             zPositions: zPositions,
+            yPositions: yPositions,
             frameIntercepts: frameIntercepts,
             omitPlanePositionForFrame: omitPlanePositionForFrame,
             sopClassUID: sopClassUID,
@@ -1250,6 +1566,7 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
     private static func appendFunctionalGroups(
         to dataSet: inout DicomDataSet,
         zPositions: [Double],
+        yPositions: [Double]? = nil,
         frameIntercepts: [String],
         omitPlanePositionForFrame: Int? = nil,
         sopClassUID: String = enhancedCTSOPClassUID,
@@ -1380,7 +1697,7 @@ final class DicomEnhancedMultiframeVolumeTests: XCTestCase {
             if index != omitPlanePositionForFrame {
                 elements.append(sequence(.planePositionSequence, [
                     DicomDataSet(elements: [
-                        ds(.imagePositionPatient, ["0", "0", String(z)])
+                        ds(.imagePositionPatient, ["0", String(yPositions?[index] ?? 0), String(z)])
                     ])
                 ]))
             }

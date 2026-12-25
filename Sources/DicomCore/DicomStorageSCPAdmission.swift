@@ -67,27 +67,79 @@ public protocol DicomStoragePreflightChecking: Sendable {
     func checkStorageAvailability(requiredBytes: Int64) throws
 }
 
+/// Checks the free space of a volume against a reserve. Copies share one measurement: asking the volume is slow,
+/// and a fragment is checked with the governor's lock held, so the bytes admitted since the last answer are taken
+/// from it instead, until `remeasureBytes` were admitted or `measurementLifetime` passed. A refusal always comes
+/// from a new measurement, so freed space is seen at once.
 public struct DicomFileStoragePreflight: DicomStoragePreflightChecking {
     public let directoryURL: URL
     public let reserveBytes: Int64
+    private let budget: DicomVolumeCapacityBudget
 
     public init(directoryURL: URL, reserveBytes: Int64 = 64 * 1_024 * 1_024) {
+        self.init(directoryURL: directoryURL, reserveBytes: reserveBytes, availableBytes: {
+            // A URL keeps the resource values it already read.
+            var url = directoryURL
+            url.removeAllCachedResourceValues()
+            let values = try url.resourceValues(forKeys: [
+                .volumeAvailableCapacityForImportantUsageKey,
+                .volumeAvailableCapacityKey
+            ])
+            return values.volumeAvailableCapacityForImportantUsage ?? values.volumeAvailableCapacity.map(Int64.init)
+        })
+    }
+
+    init(directoryURL: URL, reserveBytes: Int64 = 64 * 1_024 * 1_024,
+         remeasureBytes: Int64 = 16 * 1_024 * 1_024, measurementLifetime: TimeInterval = 1,
+         availableBytes: @escaping @Sendable () throws -> Int64?) {
         self.directoryURL = directoryURL
         self.reserveBytes = reserveBytes
+        budget = DicomVolumeCapacityBudget(remeasureBytes: remeasureBytes, measurementLifetime: measurementLifetime,
+                                           availableBytes: availableBytes)
     }
 
     public func checkStorageAvailability(requiredBytes: Int64) throws {
-        let values = try directoryURL.resourceValues(forKeys: [
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeAvailableCapacityKey
-        ])
-        guard requiredBytes >= 0,
-              let available = values.volumeAvailableCapacityForImportantUsage
-                ?? values.volumeAvailableCapacity.map(Int64.init),
-              available >= reserveBytes,
-              requiredBytes <= available - reserveBytes else {
+        guard requiredBytes >= 0, try budget.admit(requiredBytes, reserve: reserveBytes) else {
             throw DicomStorageSCPAdmissionError.insufficientStorage(requiredBytes: requiredBytes)
         }
+    }
+}
+
+/// The last measured capacity and the bytes admitted against it since, both under `lock`.
+private final class DicomVolumeCapacityBudget: @unchecked Sendable {
+    private let lock = NSLock()
+    private let remeasureBytes: Int64
+    private let measurementLifetime: TimeInterval
+    private let availableBytes: @Sendable () throws -> Int64?
+    private var measurement: (available: Int64, taken: DispatchTime)?
+    private var admittedBytes: Int64 = 0
+
+    init(remeasureBytes: Int64, measurementLifetime: TimeInterval,
+         availableBytes: @escaping @Sendable () throws -> Int64?) {
+        self.remeasureBytes = remeasureBytes
+        self.measurementLifetime = measurementLifetime
+        self.availableBytes = availableBytes
+    }
+
+    func admit(_ bytes: Int64, reserve: Int64) throws -> Bool {
+        try lock.withLock {
+            if let measurement, measurement.taken.secondsElapsed < measurementLifetime,
+               bytes <= remeasureBytes - admittedBytes,
+               Self.fits(bytes, available: measurement.available - admittedBytes, reserve: reserve) {
+                admittedBytes += bytes
+                return true
+            }
+            measurement = nil
+            guard let available = try availableBytes(),
+                  Self.fits(bytes, available: available, reserve: reserve) else { return false }
+            measurement = (available: available, taken: DispatchTime.now())
+            admittedBytes = bytes
+            return true
+        }
+    }
+
+    private static func fits(_ bytes: Int64, available: Int64, reserve: Int64) -> Bool {
+        available >= reserve && bytes <= available - reserve
     }
 }
 

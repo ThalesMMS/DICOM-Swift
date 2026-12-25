@@ -161,6 +161,11 @@ public final class DicomWebInMemoryStorage: @unchecked Sendable {
     private static func dataSet(fromPart10Data data: Data, dataSetOffset: Int,
                                 syntax: DicomTransferSyntax) throws -> DicomDataSet {
         var set = try DicomDataSetParser.read(from: Data(data.dropFirst(dataSetOffset)), transferSyntax: syntax).dataSet
+        // Two sources of pixel bulk data, on purpose (issue #3423). The parser never reads the value of Pixel Data
+        // (7FE0,0010), which may be encapsulated, so its native bytes are re-attached here from the decoder's
+        // descriptor. Float and Double Float Pixel Data (7FE0,0008/0009) are always native and the parser reads
+        // them as numbers; `bulkData(uri:)` encodes them back from the element. The descriptor describes
+        // (7FE0,0010) only: serving the three from it needs the decoder to locate the float elements too.
         if let decoder = try? DCMDecoder(data: data), let descriptor = decoder.pixelDataDescriptor {
             let start = descriptor.pixelDataOffset, end = descriptor.pixelDataOffset + descriptor.totalPixelBytes
             if start >= 0, end <= data.count {
@@ -198,11 +203,15 @@ extension DicomWebInMemoryStorage: DicomWebStorageProviding {
     private func search(_ parameters: DicomWebSearchParameters, key: DicomTag) throws -> [DicomDataSet] {
         var identifier = DicomDataSet()
         // A key with several values matches when any one of them does. UID lists are matched that way by the
-        // matcher itself; every other list becomes one single-valued identifier per value.
+        // matcher itself; every other list becomes one single-valued identifier per value. Under Multiple Value
+        // Matching the matcher takes the list whole and asks for every value (PS3.4 C.2.2.2.8).
+        let matcher = DicomQueryMatcher(emptyValueMatching: parameters.emptyValueMatching == true,
+                                        multipleValueMatching: parameters.multipleValueMatching == true)
         var alternatives: [[DicomDataSet]] = []
         for match in parameters.matches {
             guard let tag = DicomWebSearchAttributes.tag(match.attribute) else { throw DicomWebError(kind: .badRequest) }
-            if match.vr != .UI, match.values.count > 1 {
+            if match.vr != .UI, match.values.count > 1,
+               !(matcher.multipleValueMatching && DicomQueryMatcher.multipleValueVRs.contains(match.vr)) {
                 alternatives.append(match.values.map {
                     DicomDataSet(elements: [.init(tag: tag, vr: match.vr, value: .strings([$0]))])
                 })
@@ -234,7 +243,6 @@ extension DicomWebInMemoryStorage: DicomWebStorageProviding {
                     set.set(.init(tag: 0x00201209, vr: .IS,
                                   value: .strings([String(seriesInstanceCounts[[instance.studyInstanceUID, instance.seriesInstanceUID]] ?? 0)])))
                 }
-                let matcher = DicomQueryMatcher()
                 guard try matcher.matches(set, identifier: identifier),
                       try alternatives.allSatisfy({ try $0.contains { try matcher.matches(set, identifier: $0) } }),
                       seen.insert(set.string(for: key) ?? "").inserted else { continue }

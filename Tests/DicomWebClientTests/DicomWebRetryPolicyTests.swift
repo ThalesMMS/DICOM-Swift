@@ -202,6 +202,33 @@ final class DicomWebRetryPolicyTests: XCTestCase {
         XCTAssertNil(DicomWebError.retryAfter("-5", now: now))
         XCTAssertNil(DicomWebError.retryAfter("soon", now: now))
     }
+
+    /// A wait of more than seven days, and text `Double` reads but the header does not allow, is dropped (issue #3859).
+    func test_retryAfterParsing_dropsWaitsThatAreNotFiniteOrBeyondSevenDays() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertEqual(DicomWebError.retryAfter("604800", now: now), 604_800)
+        XCTAssertEqual(DicomWebError.retryAfter("Mon, 19 Jan 1970 13:46:40 GMT", now: now), 604_800)
+        for value in ["604801", "99999999999999999999", String(repeating: "9", count: 400), "inf", "nan", "infinity",
+                      "1e30", "Mon, 19 Jan 1970 13:46:41 GMT", "Fri, 31 Dec 9999 23:59:59 GMT"] {
+            XCTAssertNil(DicomWebError.retryAfter(value, now: now), value)
+        }
+    }
+
+    func test_retryAfterBeyondSevenDays_isRepeatedAsIfAbsentAndEndsWithTheStatus() async throws {
+        for (status, value) in [(503, "99999999999999999999"), (429, "inf"), (503, "nan")] {
+            server.script = Array(repeating: .respond(status, ["Retry-After": value], "busy"), count: 3)
+            let requests = server.requestCount
+            let client = try await client(Self.policy)
+            do {
+                _ = try await client.searchStudies()
+                XCTFail("Retry-After: \(value) on every attempt completed")
+            } catch let error as DicomWebError {
+                XCTAssertEqual(error.statusCode, status, value)
+                XCTAssertNil(error.retryAfter, value)
+            }
+            XCTAssertEqual(server.requestCount - requests, 3, value)
+        }
+    }
 }
 
 /// Answers each request with the next scripted action, on a connection it then closes.

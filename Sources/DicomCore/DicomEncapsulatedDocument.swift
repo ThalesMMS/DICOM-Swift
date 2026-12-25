@@ -246,30 +246,32 @@ public struct DicomEncapsulatedDocumentBuildOptions: Equatable, Sendable {
             ))
         }
 
-        return DicomEncapsulatedDocumentBuildOptions(
+        var options = DicomEncapsulatedDocumentBuildOptions(
             kind: kind,
             sopInstanceUID: sopInstanceUID,
             studyInstanceUID: decoder.info(for: .studyInstanceUID).dicomEncDocNonEmptyValue,
             seriesInstanceUID: decoder.info(for: .seriesInstanceUID).dicomEncDocNonEmptyValue,
-            patientName: decoder.info(for: .patientName).dicomEncDocNonEmptyValue,
-            patientID: decoder.info(for: .patientID).dicomEncDocNonEmptyValue,
-            studyID: decoder.info(for: .studyID).dicomEncDocNonEmptyValue,
-            studyDate: decoder.info(for: .studyDate).dicomEncDocNonEmptyValue,
-            studyTime: decoder.info(for: .studyTime).dicomEncDocNonEmptyValue,
+            patientName: DicomInheritedIdentification.personName(decoder.info(for: .patientName)).dicomEncDocNonEmptyValue,
+            patientID: DicomInheritedIdentification.longIdentifier(decoder.info(for: .patientID)).dicomEncDocNonEmptyValue,
+            studyID: DicomInheritedIdentification.shortIdentifier(decoder.info(for: .studyID)).dicomEncDocNonEmptyValue,
+            studyDate: DicomInheritedIdentification.date(decoder.info(for: .studyDate)).dicomEncDocNonEmptyValue,
+            studyTime: DicomInheritedIdentification.time(decoder.info(for: .studyTime)).dicomEncDocNonEmptyValue,
             seriesNumber: decoder.intValue(for: .seriesNumber),
             instanceNumber: 1,
-            seriesDate: decoder.info(for: .seriesDate).dicomEncDocNonEmptyValue,
-            seriesTime: decoder.info(for: .seriesTime).dicomEncDocNonEmptyValue,
+            seriesDate: DicomInheritedIdentification.date(decoder.info(for: .seriesDate)).dicomEncDocNonEmptyValue,
+            seriesTime: DicomInheritedIdentification.time(decoder.info(for: .seriesTime)).dicomEncDocNonEmptyValue,
             documentTitle: documentTitle,
             conceptName: conceptName,
             mimeType: mimeType,
             frameOfReferenceUID: decoder.info(for: .frameOfReferenceUID).dicomEncDocNonEmptyValue,
             sourceInstances: sourceInstances,
-            patientBirthDate: decoder.info(for: 0x00100030).dicomEncDocNonEmptyValue,
-            patientSex: decoder.info(for: .patientSex).dicomEncDocNonEmptyValue,
-            referringPhysicianName: decoder.info(for: .referringPhysicianName).dicomEncDocNonEmptyValue,
-            accessionNumber: decoder.info(for: .accessionNumber).dicomEncDocNonEmptyValue
+            patientBirthDate: DicomInheritedIdentification.date(decoder.info(for: 0x00100030)).dicomEncDocNonEmptyValue,
+            patientSex: PatientSex.writableValue(from: decoder.info(for: .patientSex)),
+            referringPhysicianName: DicomInheritedIdentification.personName(decoder.info(for: .referringPhysicianName)).dicomEncDocNonEmptyValue,
+            accessionNumber: DicomInheritedIdentification.shortIdentifier(decoder.info(for: .accessionNumber)).dicomEncDocNonEmptyValue
         )
+        options.positionReferenceIndicator = decoder.info(for: 0x00201040).dicomEncDocNonEmptyValue
+        return options
     }
 }
 
@@ -402,7 +404,7 @@ public enum DicomEncapsulatedDocumentBuilder {
               length != .max else {
             throw DicomEncapsulatedDocumentError.invalidDocumentLength
         }
-        let now = currentDicomDateTime()
+        let now = DicomLocalDateTime.values()
         let sopInstanceUID = options.sopInstanceUID ?? DicomDataSetWriter.makeUID()
         let studyInstanceUID = options.studyInstanceUID ?? DicomDataSetWriter.makeUID()
         let seriesInstanceUID = options.seriesInstanceUID ?? DicomDataSetWriter.makeUID()
@@ -461,13 +463,11 @@ public enum DicomEncapsulatedDocumentBuilder {
         }
 
         appendOptionalStrings(options, to: &elements)
-        if options.kind == .stl || options.kind == .obj {
-            // A.85.1/A.85.2: the Frame of Reference is mandatory; the measurement units (Type 1) are never invented,
-            // so an STL without units stays non-conformant.
+        // STL and OBJ require a Frame of Reference. Whenever the module is present,
+        // its Type 2 Position Reference Indicator must be written even if unknown.
+        if options.kind == .stl || options.kind == .obj || options.frameOfReferenceUID != nil {
             elements.append(string(.frameOfReferenceUID, vr: .UI, options.frameOfReferenceUID ?? DicomDataSetWriter.makeUID()))
-            elements.append(DicomDataElement(tag: 0x00201040, vr: .LO, value: .strings(options.positionReferenceIndicator.map { [$0] } ?? [])))
-        } else if let frameOfReferenceUID = options.frameOfReferenceUID {
-            elements.append(string(.frameOfReferenceUID, vr: .UI, frameOfReferenceUID))
+            elements.append(optionalString(0x00201040, vr: .LO, options.positionReferenceIndicator))
         }
         if let measurementUnits = options.manufacturing3DModel?.measurementUnits ?? options.measurementUnits {
             elements.append(sequence(.measurementUnitsCodeSequence, [codedConceptDataSet(measurementUnits)]))
@@ -495,7 +495,7 @@ public enum DicomEncapsulatedDocumentBuilder {
     ) throws -> Data {
         let dataSet = try dataSet(documentData: documentData, options: options)
         return try DicomDataSetWriter.part10Data(
-            from: dataSet,
+            fromNewObject: dataSet,
             options: DicomPart10WriterOptions(
                 mediaStorageSOPClassUID: options.kind.storageSOPClassUID,
                 mediaStorageSOPInstanceUID: dataSet.string(for: .sopInstanceUID)
@@ -550,10 +550,7 @@ public enum DicomEncapsulatedDocumentBuilder {
     }
 
     private static func codedConceptDataSet(_ concept: DicomCodedConcept) -> DicomDataSet {
-        var elements = [
-            string(.codeValue, vr: .SH, concept.codeValue),
-            string(.codingSchemeDesignator, vr: .SH, concept.codingSchemeDesignator)
-        ]
+        var elements = concept.codeElements
         if let meaning = concept.codeMeaning {
             elements.append(string(.codeMeaning, vr: .LO, meaning))
         }
@@ -578,21 +575,6 @@ public enum DicomEncapsulatedDocumentBuilder {
 
     private static func ul(_ tag: DicomTag, _ value: Int) -> DicomDataElement {
         DicomDataElement(tag: tag.rawValue, vr: .UL, value: .unsignedIntegers([UInt(value)]))
-    }
-
-    private static func currentDicomDateTime() -> (date: String, time: String) {
-        let date = Date()
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        dateFormatter.dateFormat = "yyyyMMdd"
-
-        let timeFormatter = DateFormatter()
-        timeFormatter.locale = Locale(identifier: "en_US_POSIX")
-        timeFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        timeFormatter.dateFormat = "HHmmss"
-
-        return (dateFormatter.string(from: date), timeFormatter.string(from: date))
     }
 }
 
@@ -690,21 +672,7 @@ private enum DicomEncapsulatedDocumentParser {
     }
 
     private static func parseItems(in decoder: DCMDecoder, for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = decoder.tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= decoder.dicomData.count else {
-            return []
-        }
-        let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) ?? .explicitVRLittleEndian
-        return (try? DicomSequenceValueParser.parseItems(
-            in: decoder.dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: decoder.littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: decoder.activeCharacterSet
-        )) ?? []
+        decoder.sequenceItemsUnsafe(for: tag)
     }
 }
 
@@ -753,7 +721,7 @@ internal enum EncDocFields {
     }
 
     static func code(_ value: DicomCodedConcept) -> DicomDataSet {
-        var fields = [text(0x00080100, .SH, value.codeValue), text(0x00080102, .SH, value.codingSchemeDesignator)]
+        var fields = value.codeElements
         if let meaning = value.codeMeaning { fields.append(text(0x00080104, .LO, meaning)) }
         return .init(elements: fields)
     }

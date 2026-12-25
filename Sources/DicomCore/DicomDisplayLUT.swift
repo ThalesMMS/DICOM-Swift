@@ -92,15 +92,16 @@ public struct DicomDisplayLUTKey: Equatable, Sendable {
     let modalityLUTSignature: Int?
     let selectionSignature: SelectionSignature?
     let isMonochrome1: Bool
+    let presentationStateApplied: Bool
     let presentationLUTSignature: Int?
     let presentationLUTShape: DicomPresentationLUTShape?
 
     /// The presentation-relevant identity of the active selection: the
     /// resolved values, not the index or the label they came with.
     enum SelectionSignature: Equatable, Sendable {
-        case window(center: Double, width: Double)
+        case window(center: Double, width: Double, function: DicomVOILUTFunction)
         case voiLUT(signature: Int)
-        case preset(MedicalPreset)
+        case preset(MedicalPreset, function: DicomVOILUTFunction)
     }
 
     public init(profile: DicomDisplayTransformProfile,
@@ -112,22 +113,25 @@ public struct DicomDisplayLUTKey: Equatable, Sendable {
         self.rescale = profile.rescaleParameters
         self.modalityLUTSignature = profile.modalityLUTs.first.map(Self.signature(of:))
         self.isMonochrome1 = profile.isMonochrome1
+        self.presentationStateApplied = profile.presentationStateApplied
         self.presentationLUTSignature = profile.presentationLUT.map(Self.signature(of:))
         self.presentationLUTShape = profile.presentationLUT == nil ? profile.presentationLUTShape : nil
         switch selection ?? profile.defaultSelection {
         case .window(let index):
             self.selectionSignature = profile.windows.indices.contains(index)
                 ? .window(center: profile.windows[index].settings.center,
-                          width: profile.windows[index].settings.width)
+                          width: profile.windows[index].settings.width,
+                          function: profile.voiLUTFunction)
                 : nil
         case .voiLUT(let index):
             self.selectionSignature = profile.voiLUTs.indices.contains(index)
                 ? .voiLUT(signature: Self.signature(of: profile.voiLUTs[index]))
                 : nil
         case .preset(let preset):
-            self.selectionSignature = .preset(preset)
+            self.selectionSignature = .preset(preset, function: profile.manualWindowFunction)
         case .customWindow(let settings):
-            self.selectionSignature = .window(center: settings.center, width: settings.width)
+            self.selectionSignature = .window(center: settings.center, width: settings.width,
+                                              function: profile.manualWindowFunction)
         case nil:
             self.selectionSignature = nil
         }

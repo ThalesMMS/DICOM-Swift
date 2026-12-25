@@ -19,4 +19,8 @@ public enum DicomPart10PreservationFailure: Equatable, Sendable {
     case mediaStorageSOPInstanceUID
     /// The complete Pixel Data value differs from the source.
     case pixelData(beforeByteCount: Int?, afterByteCount: Int?)
+    /// A top-level element the rewrite was not asked to change is gone or has another value, itself or in an item.
+    case element(tag: Int)
+    /// The source or the rewritten data set cannot be parsed whole, so its values cannot be compared.
+    case unreadableDataSet
 }

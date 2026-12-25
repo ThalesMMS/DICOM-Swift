@@ -120,13 +120,14 @@ struct InspectCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Maximum metadata bytes for --bounded (default: 33554432)")
     var metadataByteLimit = 32 * 1024 * 1024
 
-    @Option(name: .long, help: "Metadata validation with --bounded: legacy, strict or recover (default: legacy)")
+    @Option(name: .long, help: "Metadata validation with --bounded: legacy, strict or recover (default: legacy). recover also prints what precedes an element that cannot be read, and where reading stopped")
     var readMode: MetadataReadMode = .legacy
 
     typealias DecoderFactory = @Sendable (String) async throws -> any DicomDecoderProtocol
 
     private static let defaultDecoderFactory: DecoderFactory = { path in
-        try await DCMDecoder(contentsOfFile: path)
+        // Metadata only: an object without Pixel Data is read whatever its SOP Class (issue #3436).
+        try DCMDecoder(data: try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe), requiresImage: false)
     }
     private static let decoderFactory = LockedValue<DecoderFactory>(defaultDecoderFactory)
 
@@ -205,8 +206,10 @@ struct InspectCommand: AsyncParsableCommand {
             case .legacy:
                 parsed = try await DicomSourceMetadata.readPart10(from: source, maximumMetadataBytes: metadataByteLimit)
             case .strict, .recover:
+                // Recovery prints what precedes an element that cannot be read, and where it is (issue #3390).
                 parsed = try await DicomSourceMetadata.readPart10(from: source,
-                    mode: readMode == .strict ? .strict : .recover, maximumMetadataBytes: metadataByteLimit)
+                    mode: readMode == .strict ? .strict : .recover, maximumMetadataBytes: metadataByteLimit,
+                    keepsPartialDataSet: readMode == .recover)
             }
             var output: [String: String] = [:]
             let numericNames: [String: DicomTag] = ["Rows": .rows, "Columns": .columns,
@@ -254,6 +257,10 @@ struct InspectCommand: AsyncParsableCommand {
                         }.joined(separator: "/")
                     }
                 }
+            }
+            if let offset = parsed.unreadableElementSourceOffset, let last = parsed.dataSetDiagnostics.last {
+                output["ReadStoppedAtFileOffset"] = String(offset)
+                output["ReadStoppedAtTag"] = last.tag == 0xFFFF_FFFF ? "(incomplete header)" : String(format: "%08X", last.tag)
             }
             if readMetrics {
                 let metrics = await source.metrics

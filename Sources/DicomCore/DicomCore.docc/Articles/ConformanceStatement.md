@@ -92,7 +92,7 @@ server. The authoritative runtime matrix is
 
 | Feature | Client | Server | Responsibility | Notes |
 | --- | --- | --- | --- | --- |
-| QIDO-RS | supported | study, series and instance searches | `DicomWebClient`/`DicomWebServer` | The client searches all three levels with attribute matches, `includefield`, `fuzzymatching`, `limit` and `offset`. The server applies PS3.4 matching, projection and `limit`/`offset` through injected search providers and announces further results with Warning 299. |
+| QIDO-RS | supported | study, series and instance searches | `DicomWebClient`/`DicomWebServer` | The client searches all three levels with attribute matches, `includefield`, `fuzzymatching`, `emptyvaluematching`, `multiplevaluematching`, `limit` and `offset`, and reads the count of further results from a Warning 299 into `DicomWebSearchPage.remainingCount`. The server applies PS3.4 matching, projection and `limit`/`offset` through injected search providers and announces further results with Warning 299, with their count when the scan reached the end of the provider's results. Decision (#3425): the server does not read further provider pages only to count, so the warning of a page that stops at the first result past the limit carries no number; counting on every page would read and authorize up to `maximumSearchCandidates` results for each request, which the single lookahead row exists to avoid. It hands `emptyvaluematching` and `multiplevaluematching` to the search provider; `DicomWebInMemoryStorage` applies them through `DicomQueryMatcher`: with `emptyvaluematching=true` a key whose value is `""` matches an empty or absent attribute, and with `multiplevaluematching=true` a comma-separated or repeated AE, AS, AT, CS, LO, PN, SH or UC key matches the attribute that holds every listed value (PS3.4 C.2.2.2.8), without wildcards. Without `multiplevaluematching` a code string list still matches any of its values. Retrieve Capabilities reports both as supported, and the client reads them into `DicomWebCapabilities.emptyValueMatching` and `multipleValueMatching`. The UPS-RS worklist search does not apply them and says so with the Warning 299 of PS3.18 8.3.4.5 and 8.3.4.6. |
 | WADO-RS metadata | supported | supported | `DicomWebClient`/`DicomWebServer` | The client decodes DICOM JSON one data set at a time, reads elements outside the DICOM JSON model tolerantly, and lists `BulkDataURI` values for `resolveBulkData(in:)`. The server emits study, series and instance metadata as DICOM JSON or multipart XML with server-owned `BulkDataURI` references. |
 | WADO-RS instance | supported | supported | `DicomWebClient`/`DicomWebServer` | The client retrieves studies, series and instances into a `DicomWebRetrieveSink` as parts arrive, with one Accept or a `DicomWebAcceptList` that asks again without the refused ranges after a fallback status (406 by default, and 500 once per retrieve after a range that names a transfer syntax). The server labels the stored transfer syntax and uses exact entity/per-part lengths plus part `Content-Location`. It streams a study, series or instance one part at a time, without a limit on the total response size. |
 | WADO-RS frame | supported | supported | `DicomWebClient`/`DicomWebServer` | The client asks for `application/octet-stream` frames with `transfer-syntax=*` by default, or with the caller's Accept. The server answers strict ascending one-based frame lists with bounded native or compressed `multipart/related` representations. |
@@ -191,11 +191,11 @@ remote archive qualification.
 | C-FIND | Study Root and Modality Worklist SCU | `DicomDIMSEServiceSCU.find` and `findModalityWorklist` | Pending identifiers, final status, and scheduled procedure step mapping are tested. |
 | C-GET | Study Root retrieve SCU with C-STORE suboperation handling | `DicomDIMSEServiceSCU.get` | Per-instance delivery after the C-STORE response and collector compatibility are tested. |
 | C-MOVE | Study Root retrieve SCU | `DicomDIMSEServiceSCU.move` | Pending/completed suboperation progress and move destination AE title propagation are tested. |
-| C-STORE | Storage SCU and Storage SCP | `DicomDIMSEServiceSCU.store`, `DicomStorageSCPService`, `DicomStorageSCPServer` | Part 10 payload parsing, transfer-syntax mismatch rejection, file cache writes, and association handling are tested. |
+| C-STORE | Storage SCU and Storage SCP | `DicomDIMSEServiceSCU.store`, `DicomStorageSCPService`, `DicomStorageSCPServer` | Part 10 payload parsing, transfer-syntax mismatch rejection, file cache writes, and association handling are tested. The Storage SCP accepts, and C-GET proposes for its returned storage, the transfer syntaxes the caller configures (Explicit and Implicit VR Little Endian by default) and stores the object as received. A caller may list the retired JPEG syntaxes 1.2.840.10008.1.2.4.52 to .56: the toolkit decodes them and never writes them. The retired syntaxes .58 to .66 can be listed and stored too, but have no decoder. |
 | Storage Commitment | Push Model SCP request handling and N-EVENT-REPORT SCU delivery | `DicomStorageSCPService`, `DicomStorageCommitmentPersistence`, and `DicomDIMSEServiceSCU.reportStorageCommitment` | The package supports caller-provided durable checkpoints before successful C-STORE/N-ACTION responses, per-reference failure reasons, Event Type 1/2 datasets, mandatory reverse-role negotiation, and response validation. Transaction storage, destination resolution, and retry policy remain caller-owned. |
 | MPPS | N-CREATE and N-SET SCU helpers | `DicomDIMSEServiceSCU.createMPPS` and `updateMPPS` | Modality worklist-derived create/update datasets are covered by package tests. |
 | Basic Grayscale/Color Print | Basic Grayscale and Basic Color Print Management Meta, matching Image Box, and Printer SOP Classes | `DicomPrintJob` and `DicomDIMSEServiceSCU.sendPrintJob` | Auto proposes both modes and prefers color; explicit color never falls back to grayscale. Grayscale image boxes carry MONOCHROME2 and color image boxes carry color-by-plane RGB8 with Planar Configuration 1. The SCU optionally queries Printer Status with N-GET before and after film acceptance and confirms Printer N-EVENT-REPORT Event Types 1/2/3. Printers that reject or refuse this optional status path retain the print flow. Presentation LUT shape/table, optional Print Job monitoring with N-GET/N-EVENT-REPORT, Printer Configuration Retrieval, Annotation Box and per-film partial results are supported; storage commitment is a separate service. A printer that grants fewer image boxes than the job requested fails the job with `DicomPrintManagementError.insufficientImageBoxes(requested:granted:)` before any N-SET; the SCU never invents image box SOP Instance UIDs. |
-| TLS | Client and Storage SCP listener configuration | `DicomTLSConfiguration` and `DicomTLSOptionsFactory` | Certificate, private-key, trust-store, server-name, and the DICOM PS3.15 B.12 BCP 195 RFC 8996/9325 profile are tested where Network/Security are available. TLS 1.2 is the minimum; newer protocol and cipher negotiation remains system-managed. Retired serialized profile identifiers decode as B.12. |
+| TLS | Client and Storage SCP listener configuration | `DicomTLSConfiguration` and `DicomTLSOptionsFactory` | Certificate, private-key, trust-store, server-name, and the DICOM PS3.15 B.12 BCP 195 RFC 8996/9325 profile are tested where Network/Security are available. TLS 1.2 is the minimum and the operating system may negotiate TLS 1.3. Under the profile the handshake may settle only on the suites of `DicomTLSSecurityProfile.cipherSuites`: the TLS 1.3 suites and, for TLS 1.2, ECDHE key exchange with AES-GCM or ChaCha20-Poly1305 (no static RSA, DHE, CBC or CCM suite, so the complete PS3.15 B.13 server list is not claimed). The factory is shared, so the same suites bound audit syslog over TLS, LDAPS and the DICOMweb listener. `DicomTCPAssociationTransport.tlsSession` and, on a listener, `DicomAccessContext.tlsSession` report the negotiated version, the cipher suite and the peer's certificate chain. Retired serialized profile identifiers decode as B.12. |
 | User identity | Association user identity negotiation | `DicomUserIdentity` | User identity is rejected before association setup when TLS is disabled. |
 | Pooling/retry/cancellation | Association pooling, retry policy, circuit breaker, operation handle, progress, and audit log | `DicomDIMSEAssociationPool`, `DicomNetworkRetryPolicy`, `DicomNetworkCircuitBreaker`, `DicomDIMSEOperationHandle` | Cancellation avoids retries and circuit-breaker trips; pooling keys include node, AE titles, TLS, identity, transfer syntaxes, timeout, and bandwidth settings. |
 | External archive interop | Optional smoke tests and scripts | `DicomInteropSmokeTests` and interop tooling | Orthanc/dcm4che/DICOM-Swift smoke tests require caller-provided endpoints and are not bundled production services. The DICOMweb smoke covers STOW-RS in batches with a refused instance, paged QIDO-RS, WADO-RS retrieve of a study, series and instance, frames, an Accept fallback, and `BulkDataURI` values of pixel data and palette color LUTs. On 2026-10-04 it passed against dcm4chee 5.35.2 and Orthanc 1.13.0 in two consecutive runs, with the dcm4chee study rejected (`113039^DCM`) between them. dcm4chee refuses an Accept it cannot transcode with 500 instead of 406, and gives all representations of an instance one `ETag` without `Vary: Accept`, so the client's URLSession transport sends every request to the server and stores no response in the URL cache. |
@@ -261,8 +261,11 @@ geometry, positive Pixel Spacing, and at most the single Stack ID/In-Stack
 Position dimension pair. Output frames are spatially ordered, carry fresh
 Series/SOP UIDs, `DERIVED\SECONDARY`, and a one-based source-frame reference,
 and are written as native Explicit VR Little Endian. Shared/Per-Frame geometry,
-Pixel Measures, rescale, and Frame VOI are flattened with Per-Frame-over-Shared
-precedence. Each output is reopened and its identities, provenance, attributes,
+Pixel Measures, rescale, Frame VOI and the acquisition groups with one item are
+flattened with Per-Frame-over-Shared precedence, and Real World Value Mapping
+stays a sequence. The groups with no place in a classic instance, such as
+private ones or several X-ray sources, are named in
+`unmappedFunctionalGroupTags`. Each output is reopened and its identities, provenance, attributes,
 pixels, transfer syntax and absence of multiframe/dimension/offset-table tags
 are checked before the result is returned. RGB, wider storage, extra stacks or
 dimensions, incomplete geometry and every other SOP Class/transfer syntax fail
@@ -300,10 +303,15 @@ Use ``DicomTransferSyntaxRegistry`` to inspect encapsulation, fragmentation, dec
 | Transfer Syntax Name | UID | Compression | Pixel Status | Support Detail |
 |---------------------|-----|-------------|--------------|----------------|
 | **Deflated Explicit VR Little Endian** | 1.2.840.10008.1.2.1.99 | Dataset deflate | out-of-scope | zlib handles dataset compression, not a compressed pixel codec |
-| **JPEG Lossless, Non-Hierarchical, First-Order Prediction (Process 14, Selection Value 1)** | 1.2.840.10008.1.2.4.70 | JPEG Lossless | decoded | Native `JPEGLosslessDecoder`, including restart intervals (DRI/RSTn) and 8-bit interleaved RGB; other color shapes are tested rejections |
+| **JPEG Lossless, Non-Hierarchical, First-Order Prediction (Process 14, Selection Value 1)** | 1.2.840.10008.1.2.4.70 | JPEG Lossless | decoded | Native `JPEGLosslessDecoder`: 2- to 16-bit grayscale, RGB up to 16 bits and 8-bit YBR_FULL/YBR_FULL_422, in one interleaved scan or one scan per component, with restart intervals (DRI/RSTn); other color shapes are tested rejections |
 | **JPEG Lossless, Non-Hierarchical (Process 14)** | 1.2.840.10008.1.2.4.57 | JPEG Lossless | decoded | Native `JPEGLosslessDecoder`; all selection values 0-7 |
-| **JPEG Baseline (Process 1)** | 1.2.840.10008.1.2.4.50 | JPEG Lossy | delegated | ImageIO for platform-supported 8-bit payloads |
-| **JPEG Extended (Process 2 & 4)** | 1.2.840.10008.1.2.4.51 | JPEG Lossy | decoded | Native 12-bit grayscale decode preserves precision; <=8-bit payloads delegate to ImageIO |
+| **JPEG Baseline (Process 1)** | 1.2.840.10008.1.2.4.50 | JPEG Lossy | delegated | Own DicomJPEG backend for 8-bit grayscale and colour, exact against libjpeg-turbo; ImageIO when that backend is disabled (`DICOM_JPEGSWIFT_MODE=disabled`) |
+| **JPEG Extended (Process 2 & 4)** | 1.2.840.10008.1.2.4.51 | JPEG Lossy | decoded | Own DicomJPEG backend for 8- and 12-bit grayscale and colour (12-bit colour as 16-bit RGB), exact against libjpeg-turbo; with that backend disabled, the native 12-bit grayscale decoder and ImageIO for <=8-bit payloads |
+| **JPEG Spectral Selection, Non-Hierarchical (Process 6 & 8) (Retired)** | 1.2.840.10008.1.2.4.53 | JPEG Lossy | decoded | Own DicomJPEG backend: SOF2 Huffman frames, 8/12-bit grayscale and colour; never written |
+| **JPEG Full Progression, Non-Hierarchical (Process 10 & 12) (Retired)** | 1.2.840.10008.1.2.4.55 | JPEG Lossy | decoded | Own DicomJPEG backend: SOF2 Huffman frames, 8/12-bit grayscale and colour; never written |
+| **JPEG Extended (Process 3 & 5), Spectral Selection (Process 7 & 9), Full Progression (Process 11 & 13), Non-Hierarchical, arithmetic coding (Retired)** | 1.2.840.10008.1.2.4.52, .54, .56 | JPEG Lossy | decoded | Own DicomJPEG backend: SOF9 and SOF10 arithmetic-coded frames, 8/12-bit grayscale and colour, exact against libjpeg-turbo; never written |
+| **JPEG Lossless, Non-Hierarchical (Process 15) (Retired)** | 1.2.840.10008.1.2.4.58 | JPEG Lossless | decoded | Own DicomJPEG decoder: SOF11 arithmetic-coded frames, 2- to 16-bit grayscale, RGB up to 16 bits and 8-bit YBR_FULL, predictors 1-7, restart intervals of whole lines; exact against the ISO/IEC 10918-1 reference codec; never written |
+| **JPEG Hierarchical processes 16 to 29 (Retired)** | 1.2.840.10008.1.2.4.59 to .66 | JPEG | unsupported | Hierarchical and differential frames: registered, refused with a message that names the process, by decision on cost and risk |
 | **JPEG-LS Lossless Image Compression** | 1.2.840.10008.1.2.4.80 | JPEG-LS | decoded | Own DicomJPEGLS codec (vendored JLSwift 0.9.1 core, ILV none/line/sample, restart lines) with CharLS fallback; reversible encode with interleave/restart options |
 | **JPEG-LS Lossy (Near-Lossless) Image Compression** | 1.2.840.10008.1.2.4.81 | JPEG-LS | decoded | Own DicomJPEGLS codec with CharLS fallback; encode requires an explicit NEAR, verifies the bound after signed normalisation and records lossy metadata |
 | **JPEG 2000 Image Compression (Lossless Only)** | 1.2.840.10008.1.2.4.90 | JPEG 2000 | decoded | Own DicomJPEG2000 codec (vendored J2KSwift 11.0.2 CPU core, exact against OpenJPEG on independent inputs, JP2/JPX/JPH unwrapped) with OpenJPEG fallback; explicit reversible encode route. |
@@ -351,8 +359,8 @@ DicomCore includes a native JPEG Lossless decoder supporting DICOM's most common
 
 **Limitations:**
 - **Multi-frame encapsulated images:** Frame indexing and compressed frame extraction are supported; full decode still depends on the codec for the transfer syntax.
-- **Hierarchical encoding:** Not supported (Process 14 non-hierarchical only)
-- **Other JPEG processes:** Only Process 14 is supported
+- **Hierarchical encoding:** Not supported (non-hierarchical only)
+- **Other JPEG lossless processes:** Process 15 (arithmetic coding, SOF11, 1.2.840.10008.1.2.4.58) is decoded and never written; the hierarchical lossless processes 28 and 29 are not supported
 
 ---
 
@@ -380,7 +388,7 @@ DicomCore can read files from any DICOM Image Storage SOP Class. The library is 
 | **RT Dose Storage** | 1.2.840.10008.5.1.4.1.1.481.2 | Scaled dose grids | ✅ Synthetic RTDOSE |
 | **RT Plan Storage** | 1.2.840.10008.5.1.4.1.1.481.5 | Beam/control point inspection | ✅ Synthetic RTPLAN |
 | **Parametric Map Storage** | 1.2.840.10008.5.1.4.1.1.30 | Quantitative scalar maps | ✅ Synthetic PM |
-| **Basic Text SR Storage** | 1.2.840.10008.5.1.4.1.1.88.11 | Navigable text SR content trees | ⚠️ Syntax only |
+| **Basic Text SR Storage** | 1.2.840.10008.5.1.4.1.1.88.11 | TID 2000 text reports | ✅ Synthetic SR + semantic TID 2000 |
 | **Enhanced SR Storage** | 1.2.840.10008.5.1.4.1.1.88.22 | TID 1500 measurements and references | ✅ Synthetic SR + semantic TID 1500 |
 | **Comprehensive SR Storage** | 1.2.840.10008.5.1.4.1.1.88.33 | TID 1500 measurements and ROIs | ✅ Synthetic SR + semantic TID 1500 |
 | **Comprehensive 3D SR Storage** | 1.2.840.10008.5.1.4.1.1.88.34 | 3D SR content tree metadata | ⚠️ Syntax only |
@@ -388,6 +396,10 @@ DicomCore can read files from any DICOM Image Storage SOP Class. The library is 
 | **Mammography CAD SR Storage** | 1.2.840.10008.5.1.4.1.1.88.50 | CAD finding containers | ⚠️ Syntax and extraction only |
 | **Chest CAD SR Storage** | 1.2.840.10008.5.1.4.1.1.88.65 | CAD finding containers | ⚠️ Syntax and extraction only |
 | **Colon CAD SR Storage** | 1.2.840.10008.5.1.4.1.1.88.69 | CAD finding containers | ⚠️ Syntax and extraction only |
+| **X-Ray Radiation Dose SR Storage** | 1.2.840.10008.5.1.4.1.1.88.67 | CT (TID 10011) and projection X-ray (TID 10001) dose reports | ✅ Synthetic SR + typed `DicomRadiationDoseReport` (totals and irradiation events) |
+| **Radiopharmaceutical Radiation Dose SR Storage** | 1.2.840.10008.5.1.4.1.1.88.68 | SR content tree of a TID 10021 report | ⚠️ Content tree only; no typed dose model |
+| **Patient Radiation Dose SR Storage** | 1.2.840.10008.5.1.4.1.1.88.73 | SR content tree of a TID 10030 report | ⚠️ Content tree only; no typed dose model |
+| **Enhanced X-Ray Radiation Dose SR Storage** | 1.2.840.10008.5.1.4.1.1.88.76 | SR content tree of a TID 10040 report | ⚠️ Content tree only; no typed dose model |
 | **Key Object Selection Document Storage** | 1.2.840.10008.5.1.4.1.1.88.59 | Key image/object references | ✅ Synthetic KOS + semantic references |
 | **Grayscale Softcopy Presentation State Storage** | 1.2.840.10008.5.1.4.1.1.11.1 | Image-relative graphic annotations | ✅ Synthetic GSPS |
 | **Color Softcopy Presentation State Storage** | 1.2.840.10008.5.1.4.1.1.11.2 | Color image presentation transforms | ✅ Synthetic Color PR |
@@ -485,8 +497,8 @@ delimiters, invalid item tags, and unexpected EOF produce parser errors.
 Undefined-length non-SQ element values remain unsupported.
 
 ``DicomDataSetParser`` applies ``DicomDataSetParseLimits/default`` to the complete
-dataset tree. The inclusive default permits a sequence depth of 64, 1,000,000
-encoded element headers, and 500,000 sequence items. The root dataset has depth
+dataset tree. The inclusive default permits a sequence depth of 64, 4,000,000
+encoded element headers, and 2,000,000 sequence items. The root dataset has depth
 zero; element and item counts are cumulative across nested sequences. Callers
 can supply a custom ``DicomDataSetParseLimits`` value, and structural refusals
 produce ``DicomDataSetParseError``. ``DicomStorageSCPConfiguration`` applies the
@@ -813,7 +825,7 @@ depths and operations; `resolve` evaluates the actual requested profile.
 | Limitation | Impact | Workaround |
 |------------|--------|------------|
 | **Encapsulated multi-frame images** | Frame indexing is supported; full decode depends on codec support for the transfer syntax | Extract frames with `getEncapsulatedFrame(_:)` and decode with a supported codec |
-| **JPEG Lossless Non-RGB Color and Separate-Scan Frames** | Native Process 14 decode handles restart intervals and single interleaved scans of 1 or 3 components; non-RGB photometric interpretations, >8-bit color, and separate-scan multicomponent streams are rejected with stable diagnostics | Convert to interleaved 8-bit RGB or grayscale Process 14, or use another validated backend |
+| **JPEG Lossless Non-RGB Color** | Native Process 14 decode handles restart intervals and 1 or 3 components, coded as one interleaved scan or as one scan per component; non-RGB photometric interpretations above 8 bits and scans over two of three components are rejected with stable diagnostics | Convert to RGB or grayscale Process 14, or use another validated backend |
 | **JPEG-LS Runtime Availability** | Qualified own async routes do not require CharLS; the synchronous legacy encoder and explicit fallback routes do | Use the qualified async route or explicitly provision the required fallback |
 | **JLSwift JPEG-LS shapes** | Grayscale below 8 Bits Stored, color above 8 Bits Stored, and non-RGB color are not qualified | Use CharLS through the synchronous path or convert to aligned 8–16-bit grayscale/RGB8 |
 | **Experimental JPEG XL shapes** | 24-bit containers, extra channels (alpha), XYB/lossy Modular, YCbCr, upsampled or patched frames and oversized frames are refused typed; Modular lossless covers Bits Stored 1–16 grayscale (either sign), RGB8 (RGB of 9–16 bits is decoded to 16-bit RGB, never written) and embedded ICC | Use another qualified syntax for those shapes |
@@ -1021,7 +1033,11 @@ syntax, UID values by dataset path and multiplicity, SOP Class, exact edited
 VR/value pairs, and the complete Pixel Data value. Native values include their
 declared bytes; encapsulated values include the Basic Offset Table, item
 headers, fragments, and sequence delimiter. Deflated files preserve the
-inflated Pixel Data value, not the zlib bitstream or whole-file bytes.
+inflated Pixel Data value, not the zlib bitstream or whole-file bytes. The
+File Meta Information of the output names the implementation that wrote it
+(PS3.10 7.1): Implementation Class UID (0002,0012) and Implementation Version
+Name (0002,0013) are the writer's (`DicomDataSetWriter.fileMetaImplementation`),
+not those of the source file. `DicomAnonymizer` does the same.
 
 `DicomAnonymizer` (issue #1236) rewrites Part 10 files under a
 `DicomRewritePolicy` of per-tag keep/remove/replace/remapUID actions plus
@@ -1163,8 +1179,13 @@ Complete list of DICOM Transfer Syntax UIDs mentioned in this document:
 | 1.2.840.10008.1.2.1.98 | Encapsulated Uncompressed Explicit VR Little Endian | ✅ native frames, one fragment per frame |
 | 1.2.840.10008.1.2.1.99 | Deflated Explicit VR Little Endian | out-of-scope for pixel codecs; dataset deflate supported |
 | 1.2.840.10008.1.2.2 | Explicit VR Big Endian | ✅ Full |
-| 1.2.840.10008.1.2.4.50 | JPEG Baseline (Process 1) | delegated ImageIO 8-bit |
-| 1.2.840.10008.1.2.4.51 | JPEG Extended (Process 2 & 4) | native 12-bit grayscale decode; <=8-bit via ImageIO |
+| 1.2.840.10008.1.2.4.50 | JPEG Baseline (Process 1) | own DicomJPEG backend, 8-bit; ImageIO fallback |
+| 1.2.840.10008.1.2.4.51 | JPEG Extended (Process 2 & 4) | own DicomJPEG backend, 8/12-bit grayscale and colour; native 12-bit grayscale and ImageIO fallback |
+| 1.2.840.10008.1.2.4.53 | JPEG Spectral Selection, Non-Hierarchical (Process 6 & 8) (Retired) | decoded by the own DicomJPEG backend (SOF2); never written |
+| 1.2.840.10008.1.2.4.55 | JPEG Full Progression, Non-Hierarchical (Process 10 & 12) (Retired) | decoded by the own DicomJPEG backend (SOF2); never written |
+| 1.2.840.10008.1.2.4.52, .54, .56 | JPEG Extended, Spectral Selection and Full Progression with arithmetic coding (Retired) | decoded by the own DicomJPEG backend (SOF9, SOF10); never written |
+| 1.2.840.10008.1.2.4.58 | JPEG Lossless, Non-Hierarchical (Process 15) (Retired) | decoded by the own DicomJPEG decoder (SOF11); never written |
+| 1.2.840.10008.1.2.4.59 to .66 | JPEG Hierarchical processes (Retired) | registered, not decoded |
 | 1.2.840.10008.1.2.4.57 | JPEG Lossless, Non-Hierarchical (Process 14) | decoded native |
 | 1.2.840.10008.1.2.4.70 | JPEG Lossless, Non-Hierarchical, First-Order Prediction | decoded native |
 | 1.2.840.10008.1.2.4.80 | JPEG-LS Lossless Image Compression | async JLSwift candidate/CharLS fallback; reversible CPU encode/transcode |
@@ -1399,6 +1420,12 @@ HTTP adapter additionally checks explicit N-CREATE Type 2 presence, while A1
 performs attribute and state validation. Optional top-level Update attributes
 outside the transcribed UPS table are ignored with an explicit Warning.
 
+A DICOM JSON or Native DICOM Model XML workitem whose text is outside ASCII and
+that carries no Specific Character Set (0008,0005) is declared `ISO_IR 192`, by
+the origin server on Create, Update and action payloads and by the user agent on
+Retrieve and Search responses, so the workitem can be persisted, sent over DIMSE
+and written by the caller. A declared character set is kept.
+
 Search uses `DicomQueryMatcher`, numeric tags and transcribed UPS keywords,
 Type 1/2 return keys, `includefield`, matching keys, `offset` and `limit`. Matching
 is literal. Results exceeding `maximumSearchResults` return 413; the user agent
@@ -1410,6 +1437,7 @@ Warning values use the exact `299 <service>: <message>` strings from chapter 11:
 created/updated with modifications, unsupported optional attributes, missing or
 incorrect Transaction UID, inconsistent state, already CANCELED/COMPLETED,
 ungranted deletion lock, unsupported filtered subscriptions, literal fuzzy matching,
+unsupported empty value and multiple value matching,
 and a target URI that does not reference a claimed workitem. B304 and B306 retain
 the transaction's success HTTP status. Change State follows the explicit payload
 requirements of 11.7.1.4 despite the overview table's "none" entry, and returns no

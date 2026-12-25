@@ -164,6 +164,97 @@ final class DicomTranscoderTests: XCTestCase {
         XCTAssertEqual(little.ov, Data([0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]))
     }
 
+    /// Issue #4387: the compressed file of a Big Endian source has its tables, its overlay and the LUT of a sequence
+    /// in little-endian order, whether it is streamed or built in memory. Those of a Little Endian one are unchanged.
+    func test_compressionOfABigEndianSource_putsTheWordValuesInLittleEndianOrder() async throws {
+        let transcoder = DicomTranscoder()
+        let little = try Self.makeNativeFile(storedValues: [-1000, -500, 3, 250], extraElements: [
+            DicomDataElement(tag: 0x0028_1201, vr: .OW, value: .unsignedIntegers([0x0102, 0x0304])),
+            DicomDataElement(tag: 0x0028_3010, vr: .SQ, value: .sequence([DicomSequenceItem(dataSet: DicomDataSet(elements: [
+                DicomDataElement(tag: 0x0028_3002, vr: .US, value: .unsignedIntegers([2, 0, 16])),
+                DicomDataElement(tag: 0x0028_3006, vr: .OW, value: .unsignedIntegers([0x0A0B, 0x0C0D]))
+            ]))])),
+            DicomDataElement(tag: 0x6000_0010, vr: .US, value: .unsignedIntegers([2])),
+            DicomDataElement(tag: 0x6000_0011, vr: .US, value: .unsignedIntegers([2])),
+            DicomDataElement(tag: 0x6000_0040, vr: .CS, value: .strings(["G"])),
+            DicomDataElement(tag: 0x6000_0050, vr: .SS, value: .signedIntegers([1, 1])),
+            DicomDataElement(tag: 0x6000_0100, vr: .US, value: .unsignedIntegers([1])),
+            DicomDataElement(tag: 0x6000_0102, vr: .US, value: .unsignedIntegers([0])),
+            DicomDataElement(tag: 0x6000_3000, vr: .OW, value: .bytes(Data([0b0000_0101, 0])))
+        ])
+        let expected = try Self.open(little)
+        for source in [try transcoder.transcode(little, to: .explicitVRBigEndian), little] {
+            for destination in [DicomTransferSyntax.rleLossless, .jpegLSLossless, .jpeg2000Lossless] {
+                let streamed = try await transcoder.execute(try transcoder.plan(source, to: destination), source: source)
+                let inMemory = try await transcoder.transcode(source, to: destination, intent: .reversible)
+                for output in [try XCTUnwrap(streamed.data), inMemory] {
+                    let decoder = try Self.open(output)
+                    for tag in [0x0028_1201, 0x0028_3010, 0x6000_3000] {
+                        XCTAssertEqual(decoder.dataSet[tag]?.value, expected.dataSet[tag]?.value,
+                                       "\(destination) " + String(format: "%08X", tag))
+                    }
+                    XCTAssertEqual(decoder.overlayPlanes(forFrame: 0).map(\.mask), [Data([1, 0, 1, 0])], "\(destination)")
+                }
+            }
+        }
+    }
+
+    /// Issue #4387: the words of a private OW element that a Big Endian file writes as UN are little endian already
+    /// (PS3.5 6.2.2), at the root and inside a sequence: no copy of the file has them swapped.
+    func test_privateWordsWrittenAsUNInABigEndianFile_keepTheirValues() throws {
+        let words = Data([0x02, 0x01, 0x04, 0x03])
+        let creator = DicomDataElement(tag: 0x0017_0010, vr: .LO, value: .strings(["SIEMENS_FLCOMPACT_VA01A_PROC"]))
+        let opaque = DicomDataElement(tag: 0x0017_105A, vr: .UN, value: .bytes(words))
+        let bigEndian = try DicomTranscoder().transcode(
+            Self.makeNativeFile(storedValues: [-1000, -500, 3, 250]), to: .explicitVRBigEndian)
+        var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: Self.open(bigEndian))
+        dataSet.set(creator)
+        dataSet.set(opaque)
+        dataSet.set(DicomDataElement(tag: 0x0040_0275, vr: .SQ, value: .sequence([
+            DicomSequenceItem(dataSet: DicomDataSet(elements: [creator, opaque]))
+        ])))
+        let source = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: .explicitVRBigEndian))
+
+        func assertWords(_ file: Data, _ expected: Data, _ message: String) throws {
+            let root = try Self.open(file).dataSet
+            let nested = try XCTUnwrap(root[0x0040_0275]?.sequenceItems.first?.dataSet)
+            for element in [root[0x0017_105A], nested[0x0017_105A]] {
+                XCTAssertEqual(element?.vr, .OW, message)
+                XCTAssertEqual(element?.value, .bytes(expected), message)
+            }
+        }
+        let fileOrder = Data([0x01, 0x02, 0x03, 0x04])
+        try assertWords(source, fileOrder, "source")
+        for destination in [DicomTransferSyntax.rleLossless, .explicitVRLittleEndian] {
+            try assertWords(DicomTranscoder().transcode(source, to: destination), words, "\(destination)")
+        }
+        let edit = DicomDataElement(tag: 0x0010_4000, vr: .LT, value: .strings(["comment"]))
+        try assertWords(DicomPart10Rewriter().rewrite(source, replacing: [edit]).fileData, fileOrder, "edited")
+    }
+
+    /// Issue #4387: the palette is applied after decoding, so no comparison of stored samples shows a swapped one.
+    func test_compressionOfABigEndianPaletteImage_keepsItsColours() throws {
+        func number(_ tag: Int, _ values: [UInt]) -> DicomDataElement {
+            DicomDataElement(tag: tag, vr: .US, value: .unsignedIntegers(values))
+        }
+        let words: [[UInt]] = [[0x1002, 0x2003, 0x3004, 0x4005], [0x5006, 0x6007, 0x7008, 0x8009], [0x900A, 0xA00B, 0xB00C, 0xC00D]]
+        var dataSet = EncapsulatedFixtureFactory.makeDataSet(
+            transferSyntax: .explicitVRLittleEndian, fragments: [], declaredFrames: nil, photometricInterpretation: "PALETTE COLOR")
+        for (index, table) in words.enumerated() {
+            dataSet.set(number(0x0028_1101 + index, [4, 0, 16]))
+            dataSet.set(DicomDataElement(tag: 0x0028_1201 + index, vr: .OW, value: .unsignedIntegers(table)))
+        }
+        dataSet.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(Data([0, 1, 2, 3]))))
+        let little = try DicomDataSetWriter.part10Data(from: dataSet)
+        let colours = try Self.open(little).displayRGBPixelBuffer(frame: 0).rgbData
+
+        let bigEndian = try DicomTranscoder().transcode(little, to: .explicitVRBigEndian)
+        let compressed = try DicomTranscoder().transcode(bigEndian, to: .rleLossless)
+        let restored = try DicomTranscoder().transcode(compressed, to: .explicitVRLittleEndian)
+
+        XCTAssertEqual(try Self.open(restored).displayRGBPixelBuffer(frame: 0).rgbData, colours)
+    }
+
     /// InlineBinary of DICOM JSON and of the Native DICOM Model is little endian (issue #3349): a Big Endian source
     /// gives the bytes of the same file transcoded to Little Endian first.
     func test_bigEndianSource_inlineBinaryInJSONAndXML_matchesTheLittleEndianTranscode() throws {
@@ -879,7 +970,176 @@ final class DicomTranscoderTests: XCTestCase {
         }
     }
 
+    /// Issue #3846: RLE and lossless JPEG deliver Y, Cb and Cr as coded, so a file written from them says so, on every
+    /// route, and shows the colours of the source.
+    func test_losslessYBRSources_keepTheirColoursOnEveryRoute() async throws {
+        let transcoder = DicomTranscoder()
+        let sources: [(label: String, syntax: DicomTransferSyntax, photometric: String)] = [
+            ("RLE", .rleLossless, "YBR_FULL"), ("lossless JPEG", .jpegLosslessFirstOrder, "YBR_FULL"),
+            ("lossless JPEG 4:2:2", .jpegLosslessFirstOrder, "YBR_FULL_422")
+        ]
+        let encodersOfRGB: [(DicomTransferSyntax, DicomEncodingIntent)] = [
+            (.jpegXLLossless, .reversible), (.jpegBaseline, .irreversible(quality: 0.9))
+        ]
+        for (label, syntax, photometric) in sources {
+            let source = try await Self.makeYBRFile(syntax: syntax, photometric: photometric)
+            let expected = try await Self.displayedFrames(source)
+            XCTAssertEqual(expected.count, 2, label)
+            let explicit = DicomTransferSyntax.explicitVRLittleEndian
+            let streamed = try await transcoder.execute(try transcoder.plan(source, to: explicit), source: source).data
+            var outputs: [(String, Data)] = [
+                ("native, sync", try transcoder.transcode(source, to: explicit)),
+                ("native, async", try await transcoder.transcode(source, to: explicit, intent: .reversible)),
+                ("native, streamed", try XCTUnwrap(streamed))
+            ]
+            for destination in [DicomTransferSyntax.rleLossless, .deflatedImageFrameCompression] where destination != syntax {
+                outputs.append((destination.rawValue, try await transcoder.transcode(source, to: destination, intent: .reversible)))
+                let file = try await transcoder.execute(try transcoder.plan(source, to: destination), source: source).data
+                outputs.append((destination.rawValue + ", streamed", try XCTUnwrap(file)))
+            }
+            for (route, output) in outputs {
+                let decoder = try Self.open(output)
+                XCTAssertEqual(decoder.photometricInterpretation, "YBR_FULL", "\(label), \(route)")
+                XCTAssertEqual(decoder.intValue(for: .planarConfiguration), 0, "\(label), \(route)")
+                let displayed = try await Self.displayedFrames(output)
+                XCTAssertEqual(displayed, expected, "\(label), \(route)")
+            }
+            // These encoders take RGB samples only.
+            for (destination, intent) in encodersOfRGB {
+                do {
+                    _ = try await transcoder.transcode(source, to: destination, intent: intent)
+                    XCTFail("\(label): \(destination.rawValue) took YBR samples")
+                } catch {
+                    XCTAssertNotNil(error as? DicomTranscoder.TranscodeError, "\(label): \(error)")
+                }
+            }
+        }
+    }
+
+    /// Issue #3851: a native image of Y, Cb and Cr is compressed as Y, Cb and Cr, which its check compares, and is not
+    /// offered to a lossless encoder of RGB.
+    func test_nativeYBRSources_compressToRLEWithoutLoss() async throws {
+        let transcoder = DicomTranscoder(), engine = DicomCodecWorkflowEngine()
+        // Two 4 x 2 frames; each pair of pixels shares its chroma, as 4:2:2 has it.
+        func triplet(_ frame: Int, _ pixel: Int) -> [UInt8] {
+            [UInt8(20 + pixel * 25 + frame * 5), UInt8(90 + pixel / 2 * 20), UInt8(200 - pixel / 2 * 30)]
+        }
+        let interleaved: [UInt8] = (0..<2).flatMap { frame in (0..<8).flatMap { triplet(frame, $0) } }
+        let planes: [UInt8] = (0..<2).flatMap { frame in (0..<3).flatMap { sample in (0..<8).map { triplet(frame, $0)[sample] } } }
+        var packed: [UInt8] = []
+        for frame in 0..<2 {
+            for pixel in stride(from: 0, to: 8, by: 2) {
+                let first = triplet(frame, pixel), second = triplet(frame, pixel + 1)
+                packed += [first[0], second[0], first[1], first[2]]
+            }
+        }
+        let sources: [(photometric: String, planar: UInt, pixels: [UInt8])] = [
+            ("YBR_FULL", 0, interleaved), ("YBR_FULL", 1, planes), ("YBR_FULL_422", 0, packed)
+        ]
+        for (photometric, planar, pixels) in sources {
+            let label = "\(photometric), Planar Configuration \(planar)"
+            var dataSet = EncapsulatedFixtureFactory.makeDataSet(
+                transferSyntax: .explicitVRLittleEndian, fragments: [], declaredFrames: 2, rows: 2, columns: 4,
+                samplesPerPixel: 3, photometricInterpretation: photometric)
+            dataSet.set(.init(tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .unsignedIntegers([planar])))
+            dataSet.set(.init(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(Data(pixels))))
+            let source = try DicomDataSetWriter.part10Data(from: dataSet)
+            let expected = try await Self.displayedFrames(source)
+            let streamed = try await transcoder.execute(try transcoder.plan(source, to: .rleLossless), source: source).data
+            let outputs = [
+                try transcoder.transcode(source, to: .rleLossless),
+                try await transcoder.transcode(source, to: .rleLossless, intent: .reversible),
+                try XCTUnwrap(streamed)
+            ]
+            for output in outputs {
+                let decoder = try Self.open(output)
+                XCTAssertEqual(decoder.photometricInterpretation, "YBR_FULL", label)
+                XCTAssertEqual(decoder.intValue(for: .planarConfiguration), 0, label)
+                let displayed = try await Self.displayedFrames(output)
+                XCTAssertEqual(displayed, expected, label)
+                let isLossless = try await engine.decodesToTheSameSamples(source, output, environment: [:])
+                XCTAssertTrue(isLossless, label)
+            }
+            for destination in [DicomTransferSyntax.jpegXLLossless, .jpegLosslessFirstOrder] {
+                XCTAssertFalse(try transcoder.preflight(source, to: destination, environment: [:]).canExecute, "\(label) to \(destination)")
+            }
+            let lossy = try await transcoder.transcode(source, to: .jpegBaseline, intent: .irreversible(quality: 0.9))
+            XCTAssertEqual(try Self.open(lossy).photometricInterpretation, "YBR_FULL_422", label)
+        }
+    }
+
+    func test_nativePartialRangeYBR_isNotOfferedForLosslessCompression() throws {
+        var dataSet = EncapsulatedFixtureFactory.makeDataSet(
+            transferSyntax: .explicitVRLittleEndian, fragments: [], declaredFrames: 1, rows: 2, columns: 4,
+            samplesPerPixel: 3, photometricInterpretation: "YBR_PARTIAL_422")
+        dataSet.set(.init(tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .unsignedIntegers([0])))
+        dataSet.set(.init(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(Data(repeating: 128, count: 24))))
+        let source = try DicomDataSetWriter.part10Data(from: dataSet)
+        for destination in [DicomTransferSyntax.rleLossless, .jpegLosslessFirstOrder] {
+            XCTAssertFalse(try DicomTranscoder().preflight(source, to: destination, environment: [:]).canExecute, "\(destination)")
+        }
+    }
+
+    /// Issue #3846: the comparison of a lossless transcode tells the same bytes under another label apart.
+    func test_losslessComparison_rejectsTheSameBytesUnderAnotherLabel() async throws {
+        let source = try await Self.makeYBRFile(syntax: .rleLossless, photometric: "YBR_FULL")
+        let output = try DicomTranscoder().transcode(source, to: .explicitVRLittleEndian)
+        var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: Self.open(output))
+        XCTAssertEqual(dataSet[.pixelData]?.bytesValue?.count, 48)
+        dataSet.set(.init(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings(["RGB"])))
+        let mislabelled = try DicomDataSetWriter.part10Data(from: dataSet)
+
+        let engine = DicomCodecWorkflowEngine()
+        let accepted = try await engine.decodesToTheSameSamples(source, output, environment: [:])
+        let rejected = try await engine.decodesToTheSameSamples(source, mislabelled, environment: [:])
+        XCTAssertTrue(accepted)
+        XCTAssertFalse(rejected)
+    }
+
     // MARK: - Builders
+
+    /// Two 4 x 2 frames of Y Cb Cr triplets, coded as they are under `syntax`.
+    private static func makeYBRFile(syntax: DicomTransferSyntax, photometric: String) async throws -> Data {
+        let rows = 2, columns = 4
+        var fragments: [Data] = []
+        for frame in 0..<2 {
+            var triplets = Data()
+            for pixel in 0..<(rows * columns) {
+                // Each pair of pixels shares its chroma, as 4:2:2 has it.
+                triplets.append(UInt8(20 + pixel * 25 + frame * 5))
+                triplets.append(UInt8(90 + pixel / 2 * 20))
+                triplets.append(UInt8(200 - pixel / 2 * 30))
+            }
+            if syntax == .rleLossless {
+                fragments.append(try DicomRLECodec.encodeFrame(triplets, width: columns, height: rows, samplesPerPixel: 3, bytesPerSample: 1))
+            } else {
+                let descriptor = DicomCompressedFrameDescriptor(
+                    transferSyntaxUID: syntax.rawValue, rows: rows, columns: columns, bitsAllocated: 8, bitsStored: 8, highBit: 7,
+                    pixelRepresentation: 0, samplesPerPixel: 3, photometricInterpretation: "RGB", planarConfiguration: 0)
+                let request = DicomFrameEncodeRequest(
+                    frame: DicomCodecDecodedFrame(buffer: .owned(triplets), width: columns, height: rows, bitsPerSample: 8, componentCount: 3),
+                    descriptor: descriptor, targetTransferSyntaxUID: syntax.rawValue, intent: .reversible)
+                fragments.append(try await DicomJPEGSwiftBackend().encode(request))
+            }
+        }
+        var dataSet = EncapsulatedFixtureFactory.makeDataSet(
+            transferSyntax: syntax, fragments: [], declaredFrames: 2, rows: rows, columns: columns,
+            samplesPerPixel: 3, photometricInterpretation: photometric)
+        dataSet.set(.init(tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .unsignedIntegers([0])))
+        DicomTranscoder.replaceEncapsulatedPixelData(in: &dataSet, with: try DicomTranscoder.encapsulate(fragments: fragments))
+        return try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: syntax))
+    }
+
+    /// The RGB8 samples each frame is shown with.
+    private static func displayedFrames(_ data: Data) async throws -> [Data] {
+        let decoder = try open(data)
+        let reader = DicomDecodedFrameReader(decoder: decoder)
+        var frames: [Data] = []
+        for index in 0..<reader.frameCount {
+            frames.append(try decoder.displayRGB8(decodedFrame: try await reader.frame(at: index)))
+        }
+        return frames
+    }
 
     private static func makeNativeFile(
         storedValues: [Int],

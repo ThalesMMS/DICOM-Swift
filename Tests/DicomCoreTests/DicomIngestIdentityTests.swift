@@ -89,6 +89,21 @@ final class DicomIngestIdentityTests: XCTestCase {
         }
     }
 
+    /// Issue #4752: the functional groups of a sparse slide of more than some 140,000 tiles pass 32 MiB.
+    func test_objectWithFunctionalGroupsBeyondThirtyTwoMebibytes_isIdentified() async throws {
+        let items = (1...2).map { fill in
+            DicomSequenceItem(dataSet: DicomDataSet(elements: [
+                .init(tag: 0x00290010, vr: .LO, value: .strings(["ISIX TEST"])),
+                .init(tag: 0x00291001, vr: .OB, value: .bytes(Data(repeating: UInt8(fill), count: 17 * 1024 * 1024)))
+            ]))
+        }
+        let set = ingestDataSet().setting(.init(tag: DicomTag.perFrameFunctionalGroupsSequence.rawValue, vr: .SQ,
+                                                value: .sequence(items)))
+        let metadata = try await DicomIngestMetadata.read(from: DicomByteSource(data: part10Data(set)))
+        XCTAssertEqual(metadata.sopInstanceUID, "2.25.2356001")
+        XCTAssertEqual(metadata.dataSet.sequenceItems(for: .perFrameFunctionalGroupsSequence).count, 2)
+    }
+
     private func part10Data(_ set: DicomDataSet) throws -> Data {
         try DicomDataSetWriter.part10Data(from: set, options: .init(
             transferSyntax: .explicitVRLittleEndian,

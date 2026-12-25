@@ -106,6 +106,74 @@ final class DicomRTObjectsTests: XCTestCase {
         XCTAssertEqual(structureSet.contoursByROINumber[7]?.count, 1)
     }
 
+    /// Without Number of Contour Points, a value that is not a number would only shift the ones after it.
+    func test_contourWithoutPointCount_unreadableValueLeavesTheContourOut() throws {
+        func contour(_ number: Int, _ values: [String]) -> DicomDataSet {
+            DicomDataSet(elements: [
+                isValue(.contourNumber, number),
+                string(.contourGeometricType, vr: .CS, "CLOSED_PLANAR"),
+                ds(.contourData, values)
+            ])
+        }
+        let dataSet = DicomDataSet(elements: [
+            string(.sopClassUID, vr: .UI, DicomRTStructureSet.storageSOPClassUID),
+            string(.sopInstanceUID, vr: .UI, "2.25.1005"),
+            string(.modality, vr: .CS, "RTSTRUCT"),
+            sequence(.roiContourSequence, [
+                DicomDataSet(elements: [
+                    isValue(.referencedROINumber, 7),
+                    sequence(.contourSequence, [
+                        contour(1, ["0", "0", "5", "", "0", "5", "10", "10", "5", "0", "10", "5"]),
+                        contour(2, ["0", "0", "5", "10", "0", "5", "10", "10", "5"])
+                    ])
+                ])
+            ])
+        ])
+
+        let decoder = try open(dataSet: dataSet, sopClassUID: DicomRTStructureSet.storageSOPClassUID)
+        let roiContour = try XCTUnwrap(decoder.rtStructureSet?.roiContours.first)
+
+        XCTAssertEqual(roiContour.contours.map(\.number), [2])
+        XCTAssertEqual(roiContour.contours.first?.points.count, 3)
+        XCTAssertEqual(roiContour.unreadableContourCount, 1)
+    }
+
+    /// Issue #4130: a contour that cannot be trusted is left out, and counted.
+    func test_contoursThatDoNotHoldTheirPoints_areCountedByROI() throws {
+        func contour(_ number: Int, points: Int, _ values: [String]) -> DicomDataSet {
+            DicomDataSet(elements: [
+                isValue(.contourNumber, number),
+                string(.contourGeometricType, vr: .CS, "CLOSED_PLANAR"),
+                isValue(.numberOfContourPoints, points),
+                ds(.contourData, values)
+            ])
+        }
+        let triangle = ["0", "0", "5", "10", "0", "5", "10", "10", "5"]
+        func roi(_ number: Int, _ contours: [DicomDataSet]) -> DicomDataSet {
+            DicomDataSet(elements: [isValue(.referencedROINumber, number), sequence(.contourSequence, contours)])
+        }
+        let dataSet = DicomDataSet(elements: [
+            string(.sopClassUID, vr: .UI, DicomRTStructureSet.storageSOPClassUID),
+            string(.sopInstanceUID, vr: .UI, "2.25.4130"),
+            string(.modality, vr: .CS, "RTSTRUCT"),
+            sequence(.roiContourSequence, [
+                roi(7, [
+                    contour(1, points: 3, triangle),
+                    contour(2, points: 5, triangle),
+                    contour(3, points: 3, ["0", "", "5"] + triangle.dropFirst(3)),
+                    contour(4, points: 3, [""])
+                ]),
+                roi(8, [contour(1, points: 3, triangle)])
+            ])
+        ])
+
+        let decoder = try open(dataSet: dataSet, sopClassUID: DicomRTStructureSet.storageSOPClassUID)
+        let roiContours = try XCTUnwrap(decoder.rtStructureSet).roiContours
+
+        XCTAssertEqual(roiContours.map { $0.contours.map(\.number) }, [[1], [1]])
+        XCTAssertEqual(roiContours.map(\.unreadableContourCount), [3, 0])
+    }
+
     func testRTDoseParsesScaledDoseVolume() throws {
         let storedValues: [UInt16] = [10, 20, 30, 40, 50, 60, 70, 80]
         let dataSet = DicomDataSet(elements: [

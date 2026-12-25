@@ -20,6 +20,18 @@ final class DicomSRTemplateValidatorTests: XCTestCase {
             root: .init(valueType: "CONTAINER", conceptName: Fixture.code("126000"), children: items))
     }
 
+    /// The rows of the fixture whose code the PS3.16 2026e context group does not list, in report order: the
+    /// retired SRT procedure (CID 100) and derivations (CID 7464), Image Region as the purpose of a SCOORD
+    /// (CID 7551) and Length as a measurement derived from several ROIs (CID 7465).
+    private static let fixtureRowsOutsideTheirContextGroup = ["1500:4", "320:3", "301:4", "320:3", "301:4", "1420:1"]
+
+    /// The rows reported as outside their context group; any other informational diagnostic fails the test.
+    private func notListed(_ result: DicomSRTemplateValidationResult, file: StaticString = #filePath, line: UInt = #line) -> [String] {
+        XCTAssertTrue(result.informational.allSatisfy { $0.kind == .contextGroupValueNotListed }, "\(result.informational)",
+                      file: file, line: line)
+        return result.informational.map { $0.templateIdentifier + ":" + $0.rowID }
+    }
+
     func test_fullReport_roundTripsThroughValidatedBuilder() throws {
         let original = try Builder.build(Fixture.fullReport())
         let parsed = try XCTUnwrap(DCMDecoder(data: Fixture.fixtureData()).structuredReport)
@@ -28,7 +40,7 @@ final class DicomSRTemplateValidatorTests: XCTestCase {
         XCTAssertTrue(result.limitations.allSatisfy {
             $0.kind == .contextGroupNotChecked || $0.kind == .customConditionNotEvaluated
         }, "\(result.limitations)")
-        XCTAssertTrue(result.informational.isEmpty, "\(result.informational)")
+        XCTAssertEqual(notListed(result), Self.fixtureRowsOutsideTheirContextGroup)
         XCTAssertEqual(parsed.root, original.root)
         XCTAssertTrue(DicomSRSemanticValidator.validateWithTemplate(parsed).semantic.isValid)
     }
@@ -135,7 +147,19 @@ final class DicomSRTemplateValidatorTests: XCTestCase {
         let built = try Builder.build(Fixture.fullReport())
         let result = DicomSRTemplateValidator.validate(built)
         XCTAssertTrue(result.errors.isEmpty, "\(result.errors)")
-        XCTAssertTrue(result.informational.isEmpty, "\(result.informational)")
+        XCTAssertEqual(notListed(result), Self.fixtureRowsOutsideTheirContextGroup)
+    }
+
+    func test_builtReport_codesOfTheGeneratedContextGroups_areNotReported() throws {
+        var report = Fixture.fullReport()
+        // CID 100 lists the LOINC procedure and CID 7464 includes CID 3488, which lists Mean and Maximum (#3407).
+        report.proceduresReported = [Fixture.code("25045-6", "CT unspecified body region", scheme: "LN")]
+        report.measurementGroups[0].measurements[0].derivation = Fixture.code("373098007", "Mean", scheme: "SCT")
+        report.measurementGroups[0].measurements[1].derivation = Fixture.code("56851009", "Maximum", scheme: "SCT")
+        let result = DicomSRTemplateValidator.validate(try Builder.build(report))
+        XCTAssertTrue(result.errors.isEmpty, "\(result.errors)")
+        XCTAssertEqual(notListed(result), ["320:3", "320:3", "1420:1"])
+        XCTAssertFalse(result.limitations.contains { $0.kind == .contextGroupNotChecked && $0.templateIdentifier == "301" && $0.rowID == "4" })
     }
 
     func test_bestInSetKOS_requiresConditionalTitleModifier() {

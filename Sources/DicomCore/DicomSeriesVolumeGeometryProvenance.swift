@@ -21,10 +21,13 @@ public struct DicomSeriesVolumeGeometryProvenance: Equatable, Sendable {
         case fileName
         /// The frames of one classic multi-frame object, in stored order.
         case storedFrames
+        /// The same, of a Nuclear Medicine object whose Image Type does not say that its frames are slices.
+        case undeclaredFrames
     }
 
     public enum SliceSpacingSource: String, Equatable, Sendable {
-        /// The median distance between adjacent slice positions along the normal.
+        /// The distance between slice positions along the normal: the mean of an even stack, or the median when an
+        /// interval within the tolerance leaves the even grid.
         case imagePositionPatient
         /// The slice positions are not evenly spaced (issue #3116): the median distance between adjacent positions,
         /// one interval for the whole volume, as GDCM takes one; out-of-plane geometry is approximate.

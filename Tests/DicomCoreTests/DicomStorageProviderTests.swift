@@ -40,6 +40,32 @@ struct PlacementFixture: Sendable {
     }
 }
 
+/// The local file system, counting the files whose bytes are read and the writes. A checksum reads its file.
+final class ReadCountingFileSystem: DicomIngestFileSystem, @unchecked Sendable {
+    private let base = DicomLocalIngestFileSystem()
+    private let lock = NSLock()
+    private var reads: [String] = []
+    private var writes = 0
+    var readNames: [String] { lock.withLock { reads } }
+    var writeCount: Int { lock.withLock { writes } }
+
+    func createDirectory(_ path: URL) throws { try base.createDirectory(path) }
+    func write(_ data: Data, to path: URL, append: Bool) throws {
+        lock.withLock { writes += 1 }
+        try base.write(data, to: path, append: append)
+    }
+    func fsyncFile(_ path: URL) throws { try base.fsyncFile(path) }
+    func fsyncDirectory(_ path: URL) throws { try base.fsyncDirectory(path) }
+    func rename(_ source: URL, to destination: URL) throws { try base.rename(source, to: destination) }
+    func remove(_ path: URL) throws { try base.remove(path) }
+    func exists(_ path: URL) throws -> Bool { try base.exists(path) }
+    func contentsOf(_ directory: URL) throws -> [URL] { try base.contentsOf(directory) }
+    func read(_ path: URL) throws -> Data {
+        lock.withLock { reads.append(path.lastPathComponent) }
+        return try base.read(path)
+    }
+}
+
 @MainActor
 func storageError(_ expected: DicomStorageProviderError,
                   _ operation: () async throws -> Void, file: StaticString = #filePath, line: UInt = #line) async {

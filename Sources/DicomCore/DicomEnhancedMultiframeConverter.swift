@@ -91,6 +91,9 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
         public let modality: String
         public let seriesDescription: String?
         public let seriesInstanceUID: String
+        /// Tags of the functional groups whose content the classic instances do not hold, in ascending order. A caller
+        /// that removes the source loses it.
+        public let unmappedFunctionalGroupTags: [Int]
     }
 
     /// Identity and instances produced by a complete in-memory conversion.
@@ -105,6 +108,9 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
         public let seriesInstanceUID: String
         /// Derived classic instances in spatial order.
         public let instances: [Instance]
+        /// Tags of the functional groups whose content the classic instances do not hold, in ascending order. A caller
+        /// that removes the source loses it.
+        public let unmappedFunctionalGroupTags: [Int]
 
         /// Creates a complete conversion result.
         public init(
@@ -112,13 +118,15 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
             sourceSOPInstanceUID: String,
             sourceSeriesInstanceUID: String,
             seriesInstanceUID: String,
-            instances: [Instance]
+            instances: [Instance],
+            unmappedFunctionalGroupTags: [Int] = []
         ) {
             self.sourceSOPClassUID = sourceSOPClassUID
             self.sourceSOPInstanceUID = sourceSOPInstanceUID
             self.sourceSeriesInstanceUID = sourceSeriesInstanceUID
             self.seriesInstanceUID = seriesInstanceUID
             self.instances = instances
+            self.unmappedFunctionalGroupTags = unmappedFunctionalGroupTags
         }
     }
 
@@ -186,8 +194,8 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
     private static let legacyConvertedMRSOPClassUID = "1.2.840.10008.5.1.4.1.1.4.4"
     /// Unassigned Shared / Per-Frame Converted Attributes (PS3.3 C.7.6.16.2.24/25): classic attributes a legacy
     /// conversion could not place, restored to the derived classic instance.
-    private static let unassignedSharedConvertedAttributesSequence = 0x0020_9170
-    private static let unassignedPerFrameConvertedAttributesSequence = 0x0020_9171
+    static let unassignedSharedConvertedAttributesSequence = 0x0020_9170
+    static let unassignedPerFrameConvertedAttributesSequence = 0x0020_9171
     private static let ctImageStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
     private static let mrImageStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.4"
 
@@ -249,7 +257,8 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
             sourceSOPInstanceUID: summary.sourceSOPInstanceUID,
             sourceSeriesInstanceUID: summary.sourceSeriesInstanceUID,
             seriesInstanceUID: summary.seriesInstanceUID,
-            instances: instances
+            instances: instances,
+            unmappedFunctionalGroupTags: summary.unmappedFunctionalGroupTags
         )
     }
 
@@ -317,6 +326,13 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
             sourceSeriesInstanceUID: sourceSeriesInstanceUID
         )
 
+        // The classic instances are in Explicit VR Little Endian, whatever the source is in.
+        let sourceDataSet = try DicomTranscoder.converting(decoder.dataSet, of: decoder, to: .explicitVRLittleEndian)
+        let sharedGroups = sourceDataSet[.sharedFunctionalGroupsSequence]?.sequenceItems.first
+        let perFrameGroups = sourceDataSet[.perFrameFunctionalGroupsSequence]?.sequenceItems ?? []
+        var classicTemplate = sourceDataSet
+        stripMultiframeAttributes(from: &classicTemplate)
+        var unmappedGroups = Set<Int>()
         for (spatialIndex, frame) in orderedFrames.enumerated() {
             try Task.checkCancellation()
             let sourceFrameNumber = frame.index + 1
@@ -331,8 +347,7 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
                 )
             }
 
-            var dataSet = decoder.dataSet
-            stripMultiframeAttributes(from: &dataSet)
+            var dataSet = classicTemplate
             dataSet.set(element(.sopClassUID, .UI, [classicSOPClassUID]))
             dataSet.set(element(.sopInstanceUID, .UI, [sopInstanceUID]))
             dataSet.set(element(.seriesInstanceUID, .UI, [outputIdentifiers.seriesInstanceUID]))
@@ -340,12 +355,13 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
             dataSet.set(element(.imageType, .CS, ["DERIVED", "SECONDARY"]))
             dataSet.set(element(.photometricInterpretation, .CS, [photometricInterpretation]))
             flatten(frame.functionalGroups, into: &dataSet)
-            restoreUnassignedConvertedAttributes(from: decoder.dataSet, frameIndex: frame.index, into: &dataSet)
+            let frameGroups = perFrameGroups.indices.contains(frame.index) ? perFrameGroups[frame.index] : nil
+            unmappedGroups.formUnion(restoreFunctionalGroups(
+                frame.functionalGroups, shared: sharedGroups, perFrame: frameGroups, into: &dataSet
+            ))
+            restoreUnassignedConvertedAttributes(shared: sharedGroups, perFrame: frameGroups, into: &dataSet)
             if classicSOPClassUID == Self.ctImageStorageSOPClassUID, !dataSet.contains(0x00180060) {
-                let shared = decoder.dataSet[.sharedFunctionalGroupsSequence]?.sequenceItems.first
-                let perFrame = decoder.dataSet[.perFrameFunctionalGroupsSequence]?.sequenceItems ?? []
-                let frameDetails = perFrame.indices.contains(frame.index) ? perFrame[frame.index][0x00189325] : nil
-                let details = (frameDetails ?? shared?[0x00189325])?.sequenceItems ?? []
+                let details = (frameGroups?[0x00189325] ?? sharedGroups?[0x00189325])?.sequenceItems ?? []
                 let voltages = details.compactMap { $0[0x00180060] }
                 if let voltage = voltages.first, voltages.count == details.count,
                    voltages.allSatisfy({ $0.value == voltage.value }) {
@@ -409,7 +425,8 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
             frameOfReferenceUID: frameOfReferenceUID,
             modality: modality,
             seriesDescription: seriesDescription,
-            seriesInstanceUID: outputIdentifiers.seriesInstanceUID
+            seriesInstanceUID: outputIdentifiers.seriesInstanceUID,
+            unmappedFunctionalGroupTags: unmappedGroups.sorted()
         )
     }
 
@@ -628,27 +645,19 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
 
     /// Elements of the Unassigned Shared/Per-Frame Converted Attributes functional groups become classic top-level
     /// attributes again; identity, pixel-structure and multi-frame elements are never taken from them.
-    private func restoreUnassignedConvertedAttributes(from source: DicomDataSet, frameIndex: Int, into dataSet: inout DicomDataSet) {
-        let shared = source[.sharedFunctionalGroupsSequence]?.sequenceItems.first?[Self.unassignedSharedConvertedAttributesSequence]?.sequenceItems.first?.dataSet.elements ?? []
-        let perFrameItems = source[.perFrameFunctionalGroupsSequence]?.sequenceItems ?? []
-        let perFrame = perFrameItems.indices.contains(frameIndex)
-            ? perFrameItems[frameIndex][Self.unassignedPerFrameConvertedAttributesSequence]?.sequenceItems.first?.dataSet.elements ?? []
-            : []
-        let protected: Set<Int> = [
-            DicomTag.sopClassUID.rawValue, DicomTag.sopInstanceUID.rawValue, DicomTag.seriesInstanceUID.rawValue, DicomTag.studyInstanceUID.rawValue,
-            DicomTag.frameOfReferenceUID.rawValue, DicomTag.instanceNumber.rawValue, DicomTag.imageType.rawValue, DicomTag.pixelData.rawValue,
-            DicomTag.numberOfFrames.rawValue, DicomTag.rows.rawValue, DicomTag.columns.rawValue, DicomTag.bitsAllocated.rawValue,
-            DicomTag.bitsStored.rawValue, DicomTag.highBit.rawValue, DicomTag.pixelRepresentation.rawValue, DicomTag.samplesPerPixel.rawValue,
-            DicomTag.photometricInterpretation.rawValue, DicomTag.sharedFunctionalGroupsSequence.rawValue, DicomTag.perFrameFunctionalGroupsSequence.rawValue,
-            DicomTag.sourceImageSequence.rawValue
-        ]
-        for element in shared + perFrame where !protected.contains(element.tag) && element.group != 0x0002 && element.element != 0 {
+    private func restoreUnassignedConvertedAttributes(
+        shared: DicomSequenceItem?, perFrame: DicomSequenceItem?, into dataSet: inout DicomDataSet
+    ) {
+        let sharedAttributes = shared?[Self.unassignedSharedConvertedAttributesSequence]?.sequenceItems.first?.dataSet.elements ?? []
+        let frameAttributes = perFrame?[Self.unassignedPerFrameConvertedAttributesSequence]?.sequenceItems.first?.dataSet.elements ?? []
+        for element in sharedAttributes + frameAttributes
+        where !Self.attributesNeverRestored.contains(element.tag) && element.group != 0x0002 && element.element != 0 {
             dataSet.set(element)
         }
         // Rescale Type travels with the Pixel Value Transformation group but has no typed field in the flattened form.
-        let sharedTransformation = source[.sharedFunctionalGroupsSequence]?.sequenceItems.first?[.pixelValueTransformationSequence]?.sequenceItems.first
-        let frameTransformation = perFrameItems.indices.contains(frameIndex) ? perFrameItems[frameIndex][.pixelValueTransformationSequence]?.sequenceItems.first : nil
-        if let rescaleType = (frameTransformation ?? sharedTransformation)?[.rescaleType] {
+        let transformation = perFrame?[.pixelValueTransformationSequence]?.sequenceItems.first
+            ?? shared?[.pixelValueTransformationSequence]?.sequenceItems.first
+        if let rescaleType = transformation?[.rescaleType] {
             dataSet.set(rescaleType)
         }
     }
@@ -929,7 +938,7 @@ public struct DicomEnhancedMultiframeConverter: Sendable {
         DicomDataElement(tag: tag.rawValue, vr: vr, value: .strings(values))
     }
 
-    private func decimal(_ value: Double) -> String {
+    func decimal(_ value: Double) -> String {
         let locale = Locale(identifier: "en_US_POSIX")
         for precision in stride(from: 15, through: 1, by: -1) {
             let result = String(format: "%.*g", locale: locale, precision, value)

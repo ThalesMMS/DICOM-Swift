@@ -34,13 +34,19 @@ enum DicomCancellableDetachedOperation {
         }, finished: {
             context?.workerFinished()
         })
-        let value = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                state.install(continuation)
+        let value = try await withPriorityEscalation {
+            // The caller may have risen while the worker was starting.
+            worker.raisePriority(to: Task.currentPriority)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    state.install(continuation)
+                }
+            } onCancel: {
+                worker.cancel()
+                state.resolve(.failure(CancellationError()))
             }
-        } onCancel: {
-            worker.cancel()
-            state.resolve(.failure(CancellationError()))
+        } onRaise: { raised in
+            worker.raisePriority(to: raised)
         }
         try Task.checkCancellation()
         return value

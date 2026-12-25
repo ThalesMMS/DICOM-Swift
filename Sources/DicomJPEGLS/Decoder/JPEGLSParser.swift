@@ -574,12 +574,11 @@ public final class JPEGLSParser {
             let tableID = try reader.readByte()
             // data bytes = length - 4 (subtract: 2 for Ll, 1 for Id, 1 for TID)
             let dataBytes = Int(length) - 4
-            guard let existingTable = mappingTables[tableID] else {
+            guard let entryWidth = mappingTables[tableID]?.entryWidth else {
                 // No existing table — skip the data gracefully
                 _ = try reader.readBytes(dataBytes)
                 return
             }
-            let entryWidth = existingTable.entryWidth
             guard dataBytes % entryWidth == 0 else {
                 throw JPEGLSError.invalidBitstreamStructure(
                     reason: "Mapping table continuation data length \(dataBytes) not a multiple of entry width \(entryWidth)"
@@ -595,13 +594,8 @@ public final class JPEGLSParser {
                     additionalEntries.append(Int(try reader.readUInt16()))
                 }
             }
-            let combinedEntries = existingTable.entries + additionalEntries
-            let updatedTable = try JPEGLSMappingTable(
-                id: tableID,
-                entryWidth: existingTable.entryWidth,
-                entries: combinedEntries
-            )
-            mappingTables[tableID] = updatedTable
+            // In place: joining and checking the whole table at each segment took time quadratic in their number.
+            mappingTables[tableID]?.appendContinuation(additionalEntries)
 
         case .extendedDimensions:
             // Parse extended X/Y dimensions per ITU-T.87 §5.1.1.4.

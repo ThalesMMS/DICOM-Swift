@@ -132,6 +132,8 @@ public enum DicomNativeXMLCodec {
 
     // MARK: - Decoding
 
+    /// `DecodingOptions.declaresUnicodeCharacterSet` is not read here: it is a DICOM JSON option, and a Native
+    /// DICOM Model document is decoded with the Specific Character Set (0008,0005) it carries, or none.
     public static func decode(_ data: Data, options: DecodingOptions = .init()) throws -> Decoded {
         guard data.count <= options.maximumBytes else { throw Error.inputTooLarge(byteCount: data.count, limit: options.maximumBytes) }
         // A Native DICOM Model document never needs a DTD; refusing one up front closes entity expansion and external references.

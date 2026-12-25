@@ -14,14 +14,18 @@ import Foundation
 public enum DicomJPEGFrameValidator {
     public static func rules(for syntax: DicomTransferSyntax) -> [DicomAttributeRule] {
         guard supported.contains(syntax) else { return [] }
-        let lossless = syntax == .jpegLossless || syntax == .jpegLosslessFirstOrder
+        let lossless = [.jpegLossless, .jpegLosslessFirstOrder, .jpegLosslessArithmetic].contains(syntax)
         let precision: [Int] = lossless ? Array(1...16) : syntax == .jpegBaseline ? [8] : [8, 12]
+        // PS3.5 Table 8.2.1-1 has no row for the retired syntaxes (.52 to .56, .58); they take the shapes their decoder
+        // reads, and lossless arithmetic (.58) those of JPEG Lossless (.57).
+        // Colour under JPEG Extended (.51) takes the photometric values of JPEG Baseline (issue #3434).
         let photos = lossless ? ["MONOCHROME1", "MONOCHROME2", "PALETTE COLOR", "RGB", "YBR_FULL"] :
-            syntax == .jpegBaseline ? ["MONOCHROME1", "MONOCHROME2", "RGB", "YBR_FULL_422"] : ["MONOCHROME1", "MONOCHROME2"]
+            syntax == .jpegBaseline || syntax == .jpegExtended ? ["MONOCHROME1", "MONOCHROME2", "RGB", "YBR_FULL_422"] :
+            ["MONOCHROME1", "MONOCHROME2", "RGB", "YBR_FULL", "YBR_FULL_422"]
         return [0x00280010, 0x00280011].map {
             .init(tag: $0, requirement: .type1, constraints: [.valueCount(1...1), .integerRange(1...65535)])
         } + [
-            .init(tag: 0x00280002, requirement: .type1, constraints: [.valueCount(1...1), .integers(syntax == .jpegExtended ? [1] : [1, 3])]),
+            .init(tag: 0x00280002, requirement: .type1, constraints: [.valueCount(1...1), .integers([1, 3])]),
             .init(tag: 0x00280004, requirement: .type1, constraints: [.valueCount(1...1), .strings(Set(photos))]),
             .init(tag: 0x00280006, requirement: .type1C, condition: .integerGreaterThan(0x00280002, 1), constraints: [.valueCount(1...1), .integers([0])]),
             .init(tag: 0x00280100, requirement: .type1, constraints: [.valueCount(1...1), .integers(syntax == .jpegBaseline ? [8] : [8, 16])]),
@@ -68,7 +72,7 @@ public enum DicomJPEGFrameValidator {
             record(.valueUnavailable, .codestream, severity: .limitation)
             return .init(evaluatedLayers: evaluated, diagnostics: diagnostics)
         }
-        let lossless = transferSyntax == .jpegLossless || transferSyntax == .jpegLosslessFirstOrder
+        let lossless = [.jpegLossless, .jpegLosslessFirstOrder, .jpegLosslessArithmetic].contains(transferSyntax)
         if let photo = dataSet[0x00280004], photo.vr == .CS, case .strings(let values) = photo.value, values.count == 1, values[0].utf8.count <= 16 {
             let value = values[0].trimmingCharacters(in: CharacterSet(charactersIn: " "))
             if ["MONOCHROME1", "MONOCHROME2", "PALETTE COLOR", "RGB", "YBR_FULL", "YBR_FULL_422"].contains(value) {
@@ -94,8 +98,20 @@ public enum DicomJPEGFrameValidator {
         }
         do {
             let actual = try DicomJPEGFrameInspector.inspect(frame, maximumEncodedBytes: maximumEncodedBytes)
-            let expected: UInt8 = lossless ? 0xC3 : transferSyntax == .jpegBaseline ? 0xC0 : 0xC1
-            if actual.startOfFrame != expected || (transferSyntax == .jpegLosslessFirstOrder && actual.scans.contains(where: { $0.predictor != 1 })) {
+            let expected: UInt8
+            switch transferSyntax {
+            case .jpegBaseline: expected = 0xC0
+            case .jpegExtended: expected = 0xC1
+            case .jpegSpectralSelection, .jpegFullProgression: expected = 0xC2
+            case .jpegExtendedArithmetic: expected = 0xC9
+            case .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic: expected = 0xCA
+            case .jpegLosslessArithmetic: expected = 0xCB
+            default: expected = 0xC3
+            }
+            // Spectral Selection (.53, .54) excludes successive approximation, which is Full Progression (.55, .56).
+            let spectralOnly = transferSyntax == .jpegSpectralSelection || transferSyntax == .jpegSpectralSelectionArithmetic
+            if actual.startOfFrame != expected || (transferSyntax == .jpegLosslessFirstOrder && actual.scans.contains(where: { $0.predictor != 1 }))
+                || (spectralOnly && actual.scans.contains(where: { $0.successiveHigh != 0 || $0.successiveLow != 0 })) {
                 record(.codestreamProfileMismatch, .codestream)
             }
             for (tag, actualValue) in [(0x00280010, actual.height), (0x00280011, actual.width), (0x00280002, actual.components.count)] {
@@ -129,20 +145,21 @@ public enum DicomJPEGFrameValidator {
                     record(.pixelMetadataContradiction, .pixelsAndGeometry, tag: 0x00280004, severity: .warning)
                 }
             }
-            // The toolkit decodes lossless (Annex H) and extended 12-bit (Annex F) frames natively; that decode verifies the
-            // entropy-coded segments. Baseline frames are delegated to ImageIO and stay unverified here.
+            // The toolkit decodes every process the inspector accepts; that decode verifies the entropy-coded segments.
             switch actual.startOfFrame {
-            case 0xC3:
+            case 0xC3, 0xCB:
                 if let result = try? JPEGLosslessDecoder().decode(data: frame),
                    result.width == actual.width, result.height == actual.height, result.componentCount == actual.components.count,
                    result.pixels.count == actual.width * actual.height * actual.components.count {} else { record(.invalidCodestream, .codestream) }
-            case 0xC1:
-                if let result = try? JPEGExtendedDecoder.decode(frame), result.width == actual.width, result.height == actual.height,
-                   result.pixels.count == actual.width * actual.height {} else { record(.invalidCodestream, .codestream) }
-            case 0xC0, 0xC2:
-                // The own DCT decoder (DicomJPEG) verifies the entropy-coded segments of baseline and progressive frames.
+            case 0xC0, 0xC1, 0xC2, 0xC9, 0xCA:
+                // The own DCT decoder (DicomJPEG) verifies the entropy-coded segments of baseline, extended, progressive
+                // and arithmetic-coded frames, grayscale and colour. The backend ties the entropy coding to the syntax, so a frame whose coding
+                // contradicts the syntax (already a profile mismatch above) is decoded under one that carries it.
+                let arithmetic = actual.startOfFrame >= 0xC9
+                let decodingSyntax = DicomJPEGSwiftBackend.arithmeticTransferSyntaxes.contains(transferSyntax.rawValue) == arithmetic
+                    ? transferSyntax : arithmetic ? .jpegFullProgressionArithmetic : .jpegFullProgression
                 let descriptor = DicomCompressedFrameDescriptor(
-                    transferSyntaxUID: transferSyntax.rawValue, rows: actual.height, columns: actual.width,
+                    transferSyntaxUID: decodingSyntax.rawValue, rows: actual.height, columns: actual.width,
                     bitsAllocated: actual.precision > 8 ? 16 : 8, bitsStored: actual.precision, highBit: actual.precision - 1,
                     pixelRepresentation: 0, samplesPerPixel: actual.components.count,
                     photometricInterpretation: actual.components.count == 3 ? "YBR_FULL" : "MONOCHROME2", planarConfiguration: nil)
@@ -162,5 +179,9 @@ public enum DicomJPEGFrameValidator {
         return .init(evaluatedLayers: evaluated, diagnostics: diagnostics)
     }
 
-    private static let supported: Set<DicomTransferSyntax> = [.jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder]
+    static let supported: Set<DicomTransferSyntax> = [
+        .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder,
+        .jpegSpectralSelection, .jpegFullProgression,
+        .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic, .jpegLosslessArithmetic
+    ]
 }

@@ -221,8 +221,8 @@ public struct DicomRoutingSubject: Equatable, Sendable {
             callingAETitle: callingAETitle,
             calledAETitle: calledAETitle,
             priority: priority,
-            isDerived: dataSet.strings(for: .imageType).first == "DERIVED"
-                || dataSet.string(for: .lossyImageCompression) == "01",
+            // Value 1 of Image Type alone tells: lossy compression does not make an ORIGINAL image derived.
+            isDerived: dataSet.strings(for: .imageType).first == "DERIVED",
             phiAuthorized: phiAuthorized, transferSyntaxUID: transferSyntaxUID,
             contentReferences: references(in: dataSet))
     }

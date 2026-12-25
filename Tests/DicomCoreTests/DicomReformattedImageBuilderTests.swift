@@ -62,6 +62,69 @@ final class DicomReformattedImageBuilderTests: XCTestCase {
         )
     }
 
+    /// Issue #4187: a DS longer than 16 bytes in an attribute the reformat keeps is no obstacle to it.
+    func test_templateWithADecimalLongerThanADSAllows_keepsIt() throws {
+        let diameter = DicomDataValue.strings(["250.00000000000001"])
+        let source = try DicomDataSetWriter.part10Data(from: template().setting(DicomDataElement(
+            tag: 0x0018_1100, vr: .DS, value: diameter,
+            verbatimText: DicomVerbatimText(bytes: Data("250.00000000000001".utf8), value: diameter))))
+
+        let image = try DicomReformattedImageBuilder.image(request(
+            samples: [0, 1, 2, 3, 4, 5], kind: .signedInteger, template: DicomReformattedImageBuilder.template(fromPart10: source)))
+
+        XCTAssertEqual(try reopen(image).dataSet.string(for: 0x0018_1100), "250.00000000000001")
+    }
+
+    /// Issue #3934: a source without a character set, or with one that lacks the letters of the new name.
+    func test_nameTheSourcesCharacterSetDoesNotHold_isWritten_andTheSourcesTextStaysLegible() throws {
+        // `declared` nil leaves (0008,0005) out; `patient` holds the bytes as the file has them.
+        func saved(_ name: String, declared: String?, patient: Data,
+                   fallback: DicomSpecificCharacterSet? = nil) throws -> DicomDataSet {
+            var elements = template().elements.filter { $0.tag != 0x0010_0010 }
+            if let declared { elements.append(.init(tag: 0x0008_0005, vr: .CS, value: .strings([declared]))) }
+            let text = DicomDataValue.strings([String(decoding: patient, as: UTF8.self)])
+            elements.append(.init(tag: 0x0010_0010, vr: .PN, value: text,
+                                  verbatimText: DicomVerbatimText(bytes: patient, value: text)))
+            let source = try DicomDataSetWriter.part10Data(from: DicomDataSet(elements: elements))
+            var asked = request(samples: [0, 1, 2, 3, 4, 5], kind: .signedInteger,
+                                template: try DicomReformattedImageBuilder.template(
+                                    fromPart10: source, fallbackCharacterSet: fallback))
+            asked.seriesDescription = name
+            return try reopen(try DicomReformattedImageBuilder.image(asked)).dataSet
+        }
+        let ascii = Data("Doe^Jane".utf8)
+        let latin1 = Data([0x4A, 0x6F, 0x73, 0xE9, 0x5E, 0x41, 0x6E, 0x61]) // José^Ana
+
+        var dataSet = try saved("MPR Série sem nome", declared: nil, patient: ascii)
+        XCTAssertEqual(dataSet.string(for: 0x0008_103E), "MPR Série sem nome")
+        XCTAssertEqual(dataSet.string(for: 0x0008_0005), "ISO_IR 100")
+        XCTAssertEqual(dataSet.string(for: 0x0010_0010), "Doe^Jane")
+
+        // Bytes nobody declared become the text they were read as.
+        dataSet = try saved("MPR Série sem nome", declared: nil, patient: latin1)
+        XCTAssertEqual(dataSet.string(for: 0x0010_0010), "José^Ana")
+        XCTAssertEqual(dataSet.string(for: 0x0008_0005), "ISO_IR 100")
+        let cyrillic = Data([0xB8, 0xD2, 0xD0, 0xDD, 0xDE, 0xD2]) // Иванов
+        dataSet = try saved("MPR 肝臓", declared: nil, patient: cyrillic, fallback: DicomSpecificCharacterSet("ISO_IR 144"))
+        XCTAssertEqual(dataSet.string(for: 0x0010_0010), "Иванов")
+        XCTAssertEqual(dataSet.string(for: 0x0008_103E), "MPR 肝臓")
+
+        dataSet = try saved("MPR 肝臓", declared: "ISO_IR 100", patient: latin1)
+        XCTAssertEqual(dataSet.string(for: 0x0008_103E), "MPR 肝臓")
+        XCTAssertEqual(dataSet.string(for: 0x0008_0005), "ISO_IR 192")
+        XCTAssertEqual(dataSet.string(for: 0x0010_0010), "José^Ana")
+
+        // A name the declared set holds leaves the declaration alone, and an ASCII one declares nothing.
+        dataSet = try saved("MPR fígado", declared: "ISO_IR 100", patient: latin1)
+        XCTAssertEqual(dataSet.string(for: 0x0008_103E), "MPR fígado")
+        XCTAssertEqual(dataSet.string(for: 0x0008_0005), "ISO_IR 100")
+        dataSet = try saved("MPR oblique", declared: nil, patient: ascii)
+        XCTAssertNil(dataSet[0x0008_0005])
+        dataSet = try saved("MPR oblique", declared: nil, patient: latin1)
+        XCTAssertNil(dataSet[0x0008_0005])
+        XCTAssertEqual(dataSet.string(for: 0x0010_0010), "José^Ana")
+    }
+
     private func reopen(_ image: DicomReformattedImage) throws -> (dataSet: DicomDataSet, pixels: Data) {
         let meta = try DicomPart10FileMetaParser.parse(image.data)
         XCTAssertEqual(meta.transferSyntaxUID, "1.2.840.10008.1.2.1")
@@ -113,6 +176,19 @@ final class DicomReformattedImageBuilderTests: XCTestCase {
 
         let words = pixels.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         XCTAssertEqual(words, [-1_000, 0, 1, 40, 3_071, 32_767], "rounded, and clamped to what 16 bits hold")
+    }
+
+    /// The samples of a MONOCHROME1 source are written as they are, so the image must say so.
+    func test_theReformatOfAMonochrome1Source_staysMonochrome1() throws {
+        for (photometric, expected) in [("MONOCHROME1 ", "MONOCHROME1"), ("MONOCHROME2", "MONOCHROME2")] {
+            var source = template()
+            source.set(.init(tag: 0x0028_0004, vr: .CS, value: .strings([photometric])))
+            var reformat = request(samples: Array(repeating: 0, count: 6), kind: .signedInteger, template: source)
+            XCTAssertEqual(try reopen(DicomReformattedImageBuilder.image(reformat)).dataSet.string(for: 0x0028_0004), expected)
+            reformat.keepsSourcePolarity = false
+            XCTAssertEqual(try reopen(DicomReformattedImageBuilder.image(reformat)).dataSet.string(for: 0x0028_0004),
+                           "MONOCHROME2")
+        }
     }
 
     func test_aDerivationNote_followsTheReformatsOwnDescription() throws {
@@ -169,6 +245,45 @@ final class DicomReformattedImageBuilderTests: XCTestCase {
         }
     }
 
+    /// Issue #3925: the source maps its stored values with a slope of 2, and the reformat stores the mapped ones.
+    func test_realWorldValueMappingOfTheSource_isNotKeptOverTheNewStoredValues() throws {
+        for kind in [DicomReformattedImageRequest.SampleKind.signedInteger, .unsignedInteger, .real] {
+            let image = try DicomReformattedImageBuilder.image(request(
+                samples: [1_000, 0, 250, 500, 2_000, 4_000], kind: kind, template: template().setting(mappingBySlopeTwo())
+            ))
+            let decoder = try DCMDecoder(data: image.data)
+            XCTAssertNil(decoder.dataSet[0x0040_9096], "\(kind)")
+            XCTAssertTrue(decoder.quantitativeValueProfile(forFrame: 0).realWorldValueMaps.isEmpty, "\(kind)")
+            let stored = try reopen(image).pixels.withUnsafeBytes { Int($0.loadUnaligned(as: UInt16.self)) }
+            XCTAssertEqual(Double(stored) * image.rescaleSlope + image.rescaleIntercept, 1_000, accuracy: 0.1, "\(kind)")
+            XCTAssertEqual(decoder.dataSet.string(for: 0x0018_0060), "120", "the rest of the source stays")
+        }
+    }
+
+    /// A reformat saved before that change has the mapping in its file; another image keeps its own.
+    func test_mappingInAReformatAlreadySaved_isNotRead() throws {
+        let image = try DicomReformattedImageBuilder.image(request(
+            samples: Array(repeating: 1_000, count: 6), kind: .signedInteger
+        ))
+        let saved = try reopen(image).dataSet.setting(mappingBySlopeTwo())
+        func maps(of dataSet: DicomDataSet) throws -> Int {
+            try DCMDecoder(data: DicomDataSetWriter.part10Data(from: dataSet), requiresImage: false)
+                .quantitativeValueProfile(forFrame: 0).realWorldValueMaps.count
+        }
+        XCTAssertEqual(try maps(of: saved), 0)
+        let other = saved.setting(DicomDataElement(tag: 0x0008_2111, vr: .ST, value: .strings(["Resampled elsewhere"])))
+        XCTAssertEqual(try maps(of: other), 1)
+    }
+
+    private func mappingBySlopeTwo() -> DicomDataElement {
+        DicomDataElement(tag: 0x0040_9096, vr: .SQ, value: .sequence([DicomSequenceItem(dataSet: DicomDataSet(elements: [
+            .init(tag: 0x0040_9211, vr: .US, value: .unsignedIntegers([4_095])),
+            .init(tag: 0x0040_9216, vr: .US, value: .unsignedIntegers([0])),
+            .init(tag: 0x0040_9224, vr: .FD, value: .floats([0])),
+            .init(tag: 0x0040_9225, vr: .FD, value: .floats([2]))
+        ]))]))
+    }
+
     func test_whatCannotBeWrittenIsRefused() {
         let enhanced = template(sopClass: "1.2.840.10008.5.1.4.1.1.2.1")
         XCTAssertThrowsError(try DicomReformattedImageBuilder.image(request(samples: Array(repeating: 0, count: 6), kind: .signedInteger, template: enhanced))) {
@@ -180,6 +295,14 @@ final class DicomReformattedImageBuilderTests: XCTestCase {
         var bad = request(samples: Array(repeating: 0, count: 6), kind: .signedInteger)
         bad.pixelSpacing = 0
         XCTAssertThrowsError(try DicomReformattedImageBuilder.image(bad))
+        // Directions 20° off a right angle, and one that is not a unit vector (IsiX issue #4359).
+        for column in [[0.342, 0.9397, 0], [0, 0.5, 0]] {
+            var slanted = request(samples: Array(repeating: 0, count: 6), kind: .signedInteger)
+            slanted.columnDirection = column
+            XCTAssertThrowsError(try DicomReformattedImageBuilder.image(slanted)) {
+                XCTAssertEqual($0 as? DicomReformattedImageError, .invalidGeometry)
+            }
+        }
     }
 
     func test_decimalText_fitsADecimalString() {

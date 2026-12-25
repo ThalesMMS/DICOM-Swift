@@ -36,6 +36,8 @@ public struct DicomDIMSEConnectionConfiguration: Equatable, Sendable {
     /// `DicomRetrievedInstance.part10FileURL`, instead of holding it in memory (issue #2793); nil keeps objects in
     /// memory.
     public var receivedFileDirectory: URL?
+    /// The Implementation Class UID and Version Name announced in the association requests (issue #3414).
+    public var implementationIdentity: DicomImplementationIdentity = .dicomSwift
 
     public init(host: String,
                 port: UInt16,
@@ -139,6 +141,9 @@ public struct DicomDIMSEOperationResult: Equatable, Sendable {
     /// The acceptor's SOP Class Extended Negotiation answer for `negotiatedQueryModelUID` (for example
     /// relational queries or relational retrieval); nil when it returned none, which means unsupported.
     public var acceptedExtendedNegotiation: DicomSOPClassExtendedNegotiation?
+    /// Error Comment (0000,0902) of the final response, the peer's own explanation of a failure or warning
+    /// (issue #3377); nil when it sent none. It may name the patient or the study.
+    public var errorComment: String?
 
     public init(status: UInt16,
                 remainingSuboperations: UInt16? = nil,
@@ -146,8 +151,10 @@ public struct DicomDIMSEOperationResult: Equatable, Sendable {
                 failedSuboperations: UInt16? = nil,
                 warningSuboperations: UInt16? = nil,
                 negotiatedQueryModelUID: String? = nil,
-                failedSOPInstanceUIDs: [String] = []) {
+                failedSOPInstanceUIDs: [String] = [],
+                errorComment: String? = nil) {
         self.status = status
+        self.errorComment = errorComment
         self.remainingSuboperations = remainingSuboperations
         self.completedSuboperations = completedSuboperations
         self.failedSuboperations = failedSuboperations
@@ -173,8 +180,10 @@ extension DicomRetrieveFailure: LocalizedError {
     public var errorDescription: String? {
         let completed = result.completedSuboperations.map(String.init) ?? "unknown"
         let failed = result.failedSuboperations.map(String.init) ?? "unknown"
-        return String(format: "DIMSE retrieve failed with status 0x%04X", result.status)
+        let text = String(format: "DIMSE retrieve failed with status 0x%04X", result.status)
             + " (\(completed) completed, \(failed) failed, \(result.failedSOPInstanceUIDs.count) listed as failed)"
+        guard let comment = result.errorComment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty else { return text }
+        return text + ". Peer comment: \(comment)"
     }
 }
 

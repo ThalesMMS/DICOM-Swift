@@ -58,6 +58,12 @@ public struct DicomBackupEvidence: Codable, Equatable, Sendable {
         try bind(report.inventoryID, report.destinationProviderID, report.inventorySHA256)
         copied = .init(byObjects: report.copied.count, bytes: report.bytes, detail: "Bytes transferred")
     }
+    /// For a host that knows when the copy was made and no longer has its report: a verification found it complete.
+    public mutating func recordCopied(at date: Date, verifiedBy report: DicomBackupVerifier.VerifyReport) throws {
+        guard report.status == .verified else { throw DicomStorageProviderError.integrity("Failed verification report") }
+        try bind(report.inventoryID, report.destinationProviderID, report.inventorySHA256)
+        copied = .init(at: date, byObjects: report.verifiedObjects, bytes: report.bytes, detail: "Found by a verification")
+    }
     public mutating func recordVerified(report: DicomBackupVerifier.VerifyReport) throws {
         try bind(report.inventoryID, report.destinationProviderID, report.inventorySHA256)
         guard report.status == .verified else {

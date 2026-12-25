@@ -133,7 +133,8 @@ enum DicomWholeSlideModules {
         for (index, item) in frames.enumerated() {
             let path: [DicomValidationReport.PathComponent] = [.tag(0x52009230), .item(index)]
             if !full {
-                for tag in [0x0048021A, 0x00480207] where !item.dataSet.contains(tag) {
+                // Table A.32.8-2 requires them for the frame and does not forbid sharing them (issue #4128).
+                for tag in [0x0048021A, 0x00480207] where !item.dataSet.contains(tag) && !shared.contains(tag) {
                     state.record(.requiredAttributeMissing, path: path + [.tag(tag)])
                 }
             }

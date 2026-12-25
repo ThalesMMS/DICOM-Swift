@@ -51,11 +51,14 @@ public struct DicomWebhookDeliveryClient: Sendable {
                 throw DicomWebhookDeliveryError.invalidHeaderValue
             }
         }
-        var addresses = try policy.validatedAddresses(url)
+        // A name that does not resolve now says nothing about the target; the policy's own refusals still throw.
+        var addresses: [String]
+        do { addresses = try policy.validatedAddresses(url) }
+        catch DicomWebhookTargetError.resolutionFailed { return .transient(.network, retryAfter: nil) }
         var addressIndex = 0
         let body = try DicomWebhookCanonicalJSON.encode(event)
         let signature = try signer.sign(body: body, now: now)
-        let headers = ["Content-Type": "application/json", DicomWebhookSignatureHeader.headerName: signature.serialized,
+        var headers = ["Content-Type": "application/json", DicomWebhookSignatureHeader.headerName: signature.serialized,
                        "X-Isis-Event-ID": event.eventID, "X-Isis-Idempotency-Key": idempotencyKey,
                        "User-Agent": "Isis-DICOM-Webhook/1"]
         var target = url
@@ -102,18 +105,18 @@ public struct DicomWebhookDeliveryClient: Sendable {
                       let location = response.headers.first(where: { $0.key.lowercased() == "location" })?.value,
                       let next = URL(string: location, relativeTo: target)?.absoluteURL,
                       sameOrigin(url, next) else { return .rejected(.redirectNotAllowed) }
-                addresses = try policy.validatedAddresses(next)
+                do { addresses = try policy.validatedAddresses(next) }
+                catch DicomWebhookTargetError.resolutionFailed { return .transient(.network, retryAfter: nil) }
                 addressIndex = 0
                 target = next
                 redirects += 1
-                // Explicit same-origin redirects retain the original signature and nonce; never re-sign.
+                // A receiver that verifies before it redirects has consumed the nonce, so the next request has its own.
+                headers[DicomWebhookSignatureHeader.headerName] = try signer.sign(body: body, now: now).serialized
                 continue
             }
             if [408, 425, 429].contains(status) || (500...599).contains(status) {
                 let raw = response.headers.first { $0.key.lowercased() == "retry-after" }?.value
-                let seconds = raw.flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-                let retry = seconds.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-                return .transient(.status(status), retryAfter: retry)
+                return .transient(.status(status), retryAfter: raw.flatMap { DicomWebError.retryAfter($0, now: now) })
             }
             return .rejected(.status(status))
         }

@@ -16,7 +16,8 @@ extension JPEGLosslessDecoder {
     ///
     /// Samples are reconstructed per T.81 Annex H: the selected predictor (Ss = 0...7) over the point-transformed
     /// samples, modulo 2^16, then shifted left by the point transform (Al) as libjpeg-turbo outputs them. One or
-    /// three components with 1x1 sampling in a single interleaved scan are supported; restart intervals are whole
+    /// three components with 1x1 sampling in a single interleaved scan are supported here (`decodeComponentScans`
+    /// reads one scan per component); restart intervals are whole
     /// MCU rows (the libjpeg-turbo rule) and reset prediction like the start of a scan.
     /// - Returns: `width × height` samples for one component, or interleaved (R,G,B per pixel) for three.
     /// - Throws: `DICOMError.invalidDICOMFormat` for missing tables, invalid codes, malformed restart framing,
@@ -27,8 +28,10 @@ extension JPEGLosslessDecoder {
         sof3: SOF3Info,
         sos: SOSInfo,
         compressedDataStart: Int,
+        compressedDataEnd: Int? = nil,
         cornellCategory16: Bool = false
     ) throws -> [UInt16] {
+        let compressedDataEnd = compressedDataEnd ?? data.count
         let width = sof3.width
         let height = sof3.height
         let precision = sof3.precision
@@ -85,7 +88,7 @@ extension JPEGLosslessDecoder {
         }
 
         if restartInterval == 0 {
-            guard !containsRestartMarker(data: data, startIndex: compressedDataStart, endIndex: data.count) else {
+            guard !containsRestartMarker(data: data, startIndex: compressedDataStart, endIndex: compressedDataEnd) else {
                 throw DICOMError.invalidDICOMFormat(
                     reason: "JPEG Lossless restart markers (RSTn) appear in the entropy-coded data but no restart interval was defined (missing DRI marker)"
                 )
@@ -106,7 +109,7 @@ extension JPEGLosslessDecoder {
         defer { tables.forEach { $0.deallocate() } }
         try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let bytes = raw.bindMemory(to: UInt8.self)
-            var reader = JPEGLosslessEntropyReader(bytes: bytes, start: compressedDataStart, end: data.count,
+            var reader = JPEGLosslessEntropyReader(bytes: bytes, start: compressedDataStart, end: compressedDataEnd,
                                                    cornellCategory16: cornellCategory16)
             try samples.withUnsafeMutableBufferPointer { buffer in
                 var restartCount = 0
@@ -171,6 +174,79 @@ extension JPEGLosslessDecoder {
             }
         }
         return interleaved
+    }
+
+    /// Issue #3395: a colour frame coded as one scan per component (T.81 A.2.3, non-interleaved). Each scan is a
+    /// single-component scan with its own predictor, point transform, tables and restart interval; the tables and
+    /// the interval may be redefined between scans. Every frame component must be coded exactly once.
+    /// - Returns: interleaved samples, as the interleaved scan of the same content decodes.
+    /// - Parameter cornellCategory16: reads 16 bits after each SSSS 16 code in every scan, as the Cornell encoder wrote them.
+    func decodeComponentScans(data: Data, sof3: SOF3Info, firstScan: SOSInfo, cornellCategory16: Bool = false) throws -> [UInt16] {
+        let componentCount = sof3.numberOfComponents
+        var planes = [[UInt16]?](repeating: nil, count: componentCount)
+        var scan = firstScan
+        while true {
+            guard scan.numberOfComponents == 1,
+                  let component = sof3.components.firstIndex(where: { $0.id == scan.components[0].componentId }),
+                  planes[component] == nil else {
+                throw DICOMError.invalidDICOMFormat(
+                    reason: "JPEG Lossless component scans must each code one frame component, once"
+                )
+            }
+            let specification = sof3.components[component]
+            guard specification.horizontalSamplingFactor == 1, specification.verticalSamplingFactor == 1 else {
+                throw DICOMError.invalidDICOMFormat(
+                    reason: "JPEG Lossless multi-component decode requires 1x1 sampling; component \(specification.id) declares "
+                        + "\(specification.horizontalSamplingFactor)x\(specification.verticalSamplingFactor)"
+                )
+            }
+            let scanEnd = entropySegmentEnd(data: data, startIndex: compressedDataStart)
+            let plane = SOF3Info(width: sof3.width, height: sof3.height, precision: sof3.precision,
+                                 numberOfComponents: 1, components: [specification])
+            planes[component] = try decodePixels(data: data, sof3: plane, sos: scan,
+                                                 compressedDataStart: compressedDataStart, compressedDataEnd: scanEnd,
+                                                 cornellCategory16: cornellCategory16)
+            if !planes.contains(where: { $0 == nil }) { break }
+            sosInfo = nil
+            try parseMarkers(data: data, from: scanEnd)
+            guard let next = sosInfo else {
+                throw DICOMError.invalidDICOMFormat(
+                    reason: "JPEG Lossless stream ends before every frame component was coded in a scan"
+                )
+            }
+            try validateFrameParameters(sof3: sof3, sos: next)
+            scan = next
+        }
+        let numPixels = sof3.width * sof3.height
+        var interleaved = [UInt16](repeating: 0, count: numPixels * componentCount)
+        for (component, plane) in planes.enumerated() {
+            guard let plane else { continue }
+            var target = component
+            for pixel in 0..<numPixels {
+                interleaved[target] = plane[pixel]
+                target += componentCount
+            }
+        }
+        return interleaved
+    }
+
+    /// The offset of the marker that ends an entropy-coded segment: the first 0xFF followed by neither a stuffed
+    /// zero, a fill byte nor a restart marker; the end of the data when there is none.
+    private func entropySegmentEnd(data: Data, startIndex: Int) -> Int {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var index = startIndex
+            while index + 1 < bytes.count {
+                if bytes[index] == JPEGMarker.prefix {
+                    let marker = bytes[index + 1]
+                    if marker != JPEGMarker.stuffingByte, marker != JPEGMarker.prefix, !JPEGMarker.isRestart(marker) {
+                        return index
+                    }
+                }
+                index += 1
+            }
+            return bytes.count
+        }
     }
 
     /// Tight single-component row loop.

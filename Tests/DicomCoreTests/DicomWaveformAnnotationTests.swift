@@ -33,6 +33,26 @@ final class DicomWaveformAnnotationTests: XCTestCase {
         }
     }
 
+    func test_timeOffsetThatIsNotANumber_leavesOutTheTimesOfItsAnnotationWhole() {
+        for (values, expected) in [(["0.5", "1,5", "2.5"], []), (["0.5", "1.5 "], [0.5, 1.5])] as [([String], [Double])] {
+            let annotation = DicomWaveformAnnotation(dataSet: DicomDataSet(elements: [
+                DicomDataElement(tag: 0x0040A130, vr: .CS, value: .strings(["MULTIPOINT"])),
+                DicomDataElement(tag: 0x0040A138, vr: .DS, value: .strings(values))
+            ]))
+            XCTAssertEqual(annotation.referencedTimeOffsets, expected)
+        }
+    }
+
+    func test_samplePositionThatIsNotANumber_leavesOutThePositionsOfItsAnnotationWhole() {
+        for (values, expected) in [(["5", "x", "15"], []), (["5", "10 "], [5, 10])] as [([String], [Int])] {
+            let annotation = DicomWaveformAnnotation(dataSet: DicomDataSet(elements: [
+                DicomDataElement(tag: 0x0040A130, vr: .CS, value: .strings(["MULTIPOINT"])),
+                DicomDataElement(tag: 0x0040A132, vr: .IS, value: .strings(values))
+            ]))
+            XCTAssertEqual(annotation.referencedSamplePositions, expected)
+        }
+    }
+
     func test_annotationsDisplayAndPadding_roundTrip() throws {
         let code = DicomCodedConcept(codeValue: "1", codingSchemeDesignator: "99TEST", codeMeaning: "Test", codingSchemeVersion: "1")
         let reference = DicomWaveformChannelReference(multiplexGroupNumber: 1, channel: .all)

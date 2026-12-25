@@ -232,6 +232,24 @@ final class ParityCommandTests: XCTestCase {
         await XCTAssertThrowsErrorAsync({ try await self.run(["image", "to-dicom", junk.path, "--output", self.directory.appendingPathComponent("x.dcm").path]) }) {
             guard case .fileNotReadable? = $0 as? CLIError else { return XCTFail("\($0)") }
         }
+        // The two commands overlap for one PNG; each help says when the other one is the right choice.
+        XCTAssertTrue(ImageCommand.ToDicom.helpMessage(columns: 400).contains("use `image dicomize`"))
+        XCTAssertTrue(DicomizeCommand.helpMessage(columns: 400).contains("`image to-dicom` is the simpler command"))
+
+        // dicomize: the same PNG through DicomDicomizedImage, as a Secondary Capture and as a photograph.
+        let dicomized = directory.appendingPathComponent("dicomized.dcm")
+        _ = try await run(["image", "dicomize", png.path, "--output", dicomized.path, "--patient-id", "S1"])
+        let dicomizedSet = try await DCMDecoder(contentsOf: dicomized).dataSet
+        XCTAssertEqual(dicomizedSet.string(for: .sopClassUID), DicomDicomizedImage.secondaryCaptureSOPClassUID)
+        XCTAssertEqual(dicomizedSet.string(for: .patientID), "S1")
+        XCTAssertEqual(dicomizedSet.string(for: 0x00280301), "YES")
+        let photo = directory.appendingPathComponent("photo.dcm")
+        _ = try await run(["image", "dicomize", png.path, "--output", photo.path, "--kind", "photograph"])
+        let photoSet = try await DCMDecoder(contentsOf: photo).dataSet
+        XCTAssertEqual(photoSet.string(for: .sopClassUID), DicomDicomizedImage.photographSOPClassUID)
+        await XCTAssertThrowsErrorAsync({ try await self.run(["image", "dicomize", junk.path, "--output", self.directory.appendingPathComponent("y.dcm").path]) }) {
+            guard case .validationFailed? = $0 as? CLIError else { return XCTFail("\($0)") }
+        }
         let sheet = directory.appendingPathComponent("sheet.png")
         _ = try await run(["image", "contact-sheet", dicom.path, junk.path, sc.path, "--output", sheet.path, "--columns", "2", "--cell", "16"])
         let api = try DicomContactSheet.render(inputs: [dicom, junk, sc], columns: 2, cellSize: 16, maxFramesPerInput: 16)

@@ -377,12 +377,13 @@ struct EncoderPipeline: Sendable {
 
         // Stage 2: Colour Transform
         reportProgress(progress, stage: .colorTransform, stageProgress: 0.0)
-        let (transformedData, transformedFloatData) = try applyColorTransform(componentData, image: image)
+        let (transformedData, transformedFloatData) = try applyColorTransform(
+            componentData, image: image, writesArrayTransform: true)
         // T.801 Annex J (#2331): after an array-based transformation the coded components carry the transformed
         // range (signed, wider), the SIZ/QCD/CAP describe those coded components and the CBD marker the originals.
         var codedImage = image
         var part2Markers: J2KPart2EncodingMarkers?
-        if case .arrayBased(let matrix) = config.mctConfiguration.mode, config.mctConfiguration.perTileMCT.isEmpty {
+        if case .arrayBased(let matrix) = config.mctConfiguration.mode {
             (codedImage, part2Markers) = try Self.part2CodedImage(image, matrix: matrix, reversibleCoding: config.useReversibleFilter)
         }
         reportProgress(progress, stage: .colorTransform, stageProgress: 1.0)
@@ -637,8 +638,8 @@ struct EncoderPipeline: Sendable {
 
         // CAP/CPF — HTJ2K Part-15 capability markers.
         if config.useHTJ2K {
-            try writeCAPMarker(&writer, qcd: qcdSegment(
-                image: image, decompositionLevels: levels, adaptiveStepSizes: stepSizes))
+            try writeCAPMarker(
+                &writer, image: image, decompositionLevels: levels, adaptiveStepSizes: stepSizes)
             try writeCPFMarker(&writer)
         }
 
@@ -744,11 +745,11 @@ struct EncoderPipeline: Sendable {
             stageStart = t
         }
 
-        // Stage 4: Build adaptive step sizes (lossless reversible →
+        // Stage 4: Build the step sizes (lossless reversible →
         // content-independent epsilons; same value per band across
-        // all tiles).
+        // all tiles, lossy included).
         let adaptiveStepSizes = buildAdaptiveLossyStepSizes(
-            decompositions, image: tileImage, totalLevels: actualLevels)
+            decompositions, image: tileImage, totalLevels: actualLevels, followsContent: false)
         do {
             let t = CFAbsoluteTimeGetCurrent()
             J2KEncodeTimings.recordQuantization(t - stageStart)
@@ -1218,8 +1219,8 @@ struct EncoderPipeline: Sendable {
         writer.writeMarker(J2KMarker.soc.rawValue)
         try writeSIZMarker(&writer, image: image)
         if config.useHTJ2K {
-            try writeCAPMarker(&writer, qcd: qcdSegment(
-                image: image, decompositionLevels: actualDecompositionLevels, adaptiveStepSizes: adaptiveLossyStepSizes))
+            try writeCAPMarker(
+                &writer, image: image, decompositionLevels: actualDecompositionLevels, adaptiveStepSizes: adaptiveLossyStepSizes)
             try writeCPFMarker(&writer)
         }
         // Pad / truncate precinctExponents to actualDecompositionLevels + 1
@@ -1357,8 +1358,8 @@ struct EncoderPipeline: Sendable {
         writer.writeMarker(J2KMarker.soc.rawValue)
         try writeSIZMarker(&writer, image: image)
         if config.useHTJ2K {
-            try writeCAPMarker(&writer, qcd: qcdSegment(
-                image: image, decompositionLevels: actualDecompositionLevels, adaptiveStepSizes: adaptiveLossyStepSizes))
+            try writeCAPMarker(
+                &writer, image: image, decompositionLevels: actualDecompositionLevels, adaptiveStepSizes: adaptiveLossyStepSizes)
             try writeCPFMarker(&writer)
         }
         try writeCODMarker(
@@ -1868,6 +1869,8 @@ struct EncoderPipeline: Sendable {
                 }
                 J2KPreprocessSubstageTimings.recordExtractComponentData16(
                     CFAbsoluteTimeGetCurrent() - _t0)
+            } else {
+                throw J2KError.unsupportedFeature("the encoder reads samples of up to 16 bits, not \(component.bitDepth)")
             }
 
             result.append(pixels)
@@ -1883,45 +1886,49 @@ struct EncoderPipeline: Sendable {
     /// - Parameters:
     ///   - components: The component data.
     ///   - image: The source image.
-    ///   - tileIndex: The tile index (default: 0 for non-tiled images).
+    ///   - writesArrayTransform: Whether the caller writes the Annex J marker segments of an array-based transformation.
     /// - Returns: Transformed component data as Int32 and optionally as Double (for ICT lossy path).
+    /// - Throws: ``J2KError/notImplemented(_:)`` for a transformation whose marker segments are not written: no decoder
+    ///   could undo it.
     private func applyColorTransform(
-        _ components: [[Int32]], image: J2KImage, tileIndex: Int = 0
+        _ components: [[Int32]], image: J2KImage, writesArrayTransform: Bool = false
     ) throws -> ([[Int32]], [[Float]]?) {
-        // Check for per-tile MCT override first
-        if let tileMatrix = config.mctConfiguration.perTileMCT[tileIndex] {
-            return (try applyArrayBasedMCT(components, matrix: tileMatrix, image: image), nil)
+        guard config.mctConfiguration.perTileMCT.isEmpty else {
+            throw J2KError.notImplemented("encoding with a multiple component transformation per tile is not supported")
         }
 
-        // Check if MCT is enabled in configuration
         switch config.mctConfiguration.mode {
         case .disabled:
             // Use standard Part 1 colour transform
             return try applyStandardColorTransform(components, image: image)
 
         case .arrayBased(let matrix):
-            // Use array-based MCT with specified matrix
+            guard writesArrayTransform else {
+                throw J2KError.notImplemented(
+                    "encoding with an array-based multiple component transformation is supported only in one tile and without a strict bit rate")
+            }
             return (try applyArrayBasedMCT(components, matrix: matrix, image: image), nil)
 
-        case .dependency(let depConfig):
-            // Use dependency-based MCT
-            return (try applyDependencyMCT(components, configuration: depConfig, image: image), nil)
+        case .dependency:
+            throw J2KError.notImplemented("encoding with a dependency multiple component transformation is not supported")
 
-        case let .adaptive(candidates, criteria):
-            // Select best matrix adaptively based on criteria
-            return try applyAdaptiveMCT(
-                components, candidates: candidates,
-                criteria: criteria, image: image,
-                tileIndex: tileIndex)
+        case .adaptive:
+            throw J2KError.notImplemented("encoding with an adaptive multiple component transformation is not supported")
         }
+    }
+
+    /// Whether the RCT or the ICT runs. They are defined on three components of the same bit depth
+    /// (ISO/IEC 15444-1 G.2, G.3).
+    private static func usesColorTransform(_ image: J2KImage) -> Bool {
+        let colors = image.components.prefix(3)
+        return colors.count == 3 && colors.allSatisfy { $0.bitDepth == colors[0].bitDepth }
     }
 
     /// Applies standard Part 1 colour transform (RCT/ICT).
     private func applyStandardColorTransform(
         _ components: [[Int32]], image: J2KImage
     ) throws -> ([[Int32]], [[Float]]?) {
-        // Colour transform only applies to 3+ component images
-        guard components.count >= 3 else { return (components, nil) }
+        guard Self.usesColorTransform(image) else { return (components, nil) }
 
         let mode: J2KColorTransformMode = config.useReversibleFilter ? .reversible : .irreversible
         let ctConfig = J2KColorTransformConfiguration(mode: mode)
@@ -2053,63 +2060,6 @@ struct EncoderPipeline: Sendable {
         }
     }
 
-    /// Applies dependency-based MCT.
-    private func applyDependencyMCT(
-        _ components: [[Int32]], configuration: J2KMCTDependencyConfiguration, image: J2KImage
-    ) throws -> [[Int32]] {
-        // Convert Int32 to Double for dependency transform
-        let doubleComponents = components.map { component in
-            component.map { Double($0) }
-        }
-
-        // Apply dependency transform
-        let transformer = J2KMCTDependencyTransform()
-        let transformed: [[Double]]
-
-        switch configuration.transform {
-        case .chain(let chain):
-            transformed = try transformer.forwardTransform(components: doubleComponents, chain: chain)
-
-        case .hierarchical(let hierarchical):
-            transformed = try transformer.forwardHierarchicalTransform(
-                components: doubleComponents,
-                transform: hierarchical
-            )
-        }
-
-        // Convert back to Int32
-        return transformed.map { component in
-            component.map { j2kClampedInt32($0) }
-        }
-    }
-
-    /// Applies adaptive MCT by selecting the best matrix based on criteria.
-    private func applyAdaptiveMCT(
-        _ components: [[Int32]],
-        candidates: [J2KMCTMatrix],
-        criteria: J2KMCTEncodingConfiguration.AdaptiveSelectionCriteria,
-        image: J2KImage,
-        tileIndex: Int = 0
-    ) throws -> ([[Int32]], [[Float]]?) {
-        // For now, use a simple heuristic: correlation-based selection
-        // In a full implementation, this would evaluate each candidate matrix
-        // and select based on the specified criteria
-
-        // TODO: Implement proper adaptive selection based on:
-        // - correlation: Analyse component correlation
-        // - rateDistortion: Evaluate R-D performance of each candidate
-        // - compressionEfficiency: Compare compression ratios
-
-        // Default to first candidate if available
-        guard let selectedMatrix = candidates.first else {
-            // Fall back to standard transform
-            return try applyStandardColorTransform(components, image: image)
-        }
-
-        // Apply the selected matrix
-        return (try applyArrayBasedMCT(components, matrix: selectedMatrix, image: image), nil)
-    }
-
     // MARK: - Stage 3: Wavelet Transform
 
     /// **v7.2.0 Phase A — UMA encode-side boundary elimination.**
@@ -2224,8 +2174,8 @@ struct EncoderPipeline: Sendable {
     }
 
     @inline(__always)
-    private func adaptiveStepKey(for subband: J2KSubband, level: Int) -> String {
-        "\(subband.rawValue)_L\(level)"
+    private func adaptiveStepKey(for subband: J2KSubband, level: Int, bitDepth: Int) -> String {
+        "\(subband.rawValue)_L\(level)_\(bitDepth)"
     }
 
     private func sampledStats(for info: SubbandInfo, sampleBudget: Int = 2048) -> AdaptiveQuantizationStats {
@@ -2317,10 +2267,13 @@ struct EncoderPipeline: Sendable {
         return min(1.10, max(0.78, scale))
     }
 
+    /// - Parameter followsContent: false for a tile. The tiles share the QCD of the main header, so their steps cannot
+    ///   follow the statistics of each one.
     private func buildAdaptiveLossyStepSizes(
         _ componentSubbands: [[SubbandInfo]],
         image: J2KImage,
-        totalLevels: Int
+        totalLevels: Int,
+        followsContent: Bool = true
     ) -> [String: Double] {
         guard !config.useReversibleFilter, !config.lossless else {
             return [:]
@@ -2329,16 +2282,18 @@ struct EncoderPipeline: Sendable {
         var grouped = [String: [SubbandInfo]]()
         for subbands in componentSubbands {
             for info in subbands where info.width > 0 && info.height > 0 {
-                grouped[adaptiveStepKey(for: info.subband, level: info.level), default: []].append(info)
+                let bitDepth = image.components[info.componentIndex].bitDepth
+                grouped[adaptiveStepKey(for: info.subband, level: info.level, bitDepth: bitDepth), default: []].append(info)
             }
         }
 
         var steps = [String: Double]()
         steps.reserveCapacity(grouped.count)
+        var rangeBits = [String: Int]()
 
         for (key, infos) in grouped {
             guard let representative = infos.first else { continue }
-            let bitDepth = infos.map { image.components[$0.componentIndex].bitDepth }.max() ?? 8
+            let bitDepth = image.components[representative.componentIndex].bitDepth
             let baseParams = lossyQuantizationParameters(
                 bitDepth: bitDepth,
                 componentCount: image.components.count
@@ -2370,15 +2325,47 @@ struct EncoderPipeline: Sendable {
                 zeroFraction: zeroFraction * invCount
             )
 
-            let adaptiveScale = adaptiveQuantizationScale(
+            let adaptiveScale = followsContent ? adaptiveQuantizationScale(
                 for: aggregated,
                 subband: representative.subband,
                 bitDepth: bitDepth
-            )
+            ) : 1
             steps[key] = nominalStep * adaptiveScale
+            rangeBits[key] = bitDepth + Self.nominalGainExponent(of: representative.subband)
         }
 
-        return steps
+        return signallableSteps(steps, rangeBits: rangeBits)
+    }
+
+    /// The step of every sub-band as the quantizer divides by it, the code-block bit-planes are counted from it and the
+    /// QCD marker signals it: the three read this one table.
+    ///
+    /// A step needs the exponent `rangeBits - floor(log2(step))`. The marker holds up to 31, and the HT block coder codes
+    /// at most 30 magnitude bit-planes, `exponent + guard bits - 1`; OpenJPEG reads no more than 30 from an EBCOT block
+    /// either. A deep image at a high quality asks for more, first on its coarsest diagonal band (#3847). Every step of
+    /// that image then stays within 30 bit-planes, at 16 bits 2^-11 of a grey level or finer.
+    ///
+    /// The marker rounds a step to 11 bits of mantissa. A quantizer that divides by the unrounded one is off by up to
+    /// 1/4096 of each coefficient, 16 grey levels at 16 bits (#3850), so the table holds the rounded steps.
+    private func signallableSteps(_ steps: [String: Double], rangeBits: [String: Int]) -> [String: Double] {
+        let blockCoderLimit = 31 - Int(J2KPart2QuantizationExtensions(configuration: config).extendedGuardBits)
+        let limit = config.useHTJ2K ? blockCoderLimit : 31
+        let isTooFine = steps.contains { $1 < exp2(Double(rangeBits[$0, default: 0] - limit)) }
+        return Dictionary(uniqueKeysWithValues: steps.map { key, step in
+            let range = rangeBits[key, default: 0]
+            let finest = isTooFine ? exp2(Double(range - blockCoderLimit)) : 0
+            let (exponent, mantissa) = Self.encodeJ2KStepSize(max(step, finest), rangeBits: range)
+            return (key, exp2(Double(range - exponent)) * (1 + Double(mantissa) / 2048))
+        })
+    }
+
+    /// log2 of the nominal gain of a sub-band (ISO/IEC 15444-1 Table E.1).
+    private static func nominalGainExponent(of subband: J2KSubband) -> Int {
+        switch subband {
+        case .ll: return 0
+        case .hl, .lh: return 1
+        case .hh: return 2
+        }
     }
 
     private func lossyStepSize(
@@ -2388,7 +2375,7 @@ struct EncoderPipeline: Sendable {
         totalLevels: Int,
         adaptiveStepSizes: [String: Double]
     ) -> Double {
-        let key = adaptiveStepKey(for: info.subband, level: info.level)
+        let key = adaptiveStepKey(for: info.subband, level: info.level, bitDepth: imageBitDepth)
         if let step = adaptiveStepSizes[key] {
             return step
         }
@@ -2419,18 +2406,14 @@ struct EncoderPipeline: Sendable {
         // implicit in a size assumption.
         isMultiTilePerTile: Bool = false
     ) async throws -> ([[SubbandInfo]], Int) {
-        // Select filter based on wavelet kernel configuration
-        let filter: J2KDWT1D.Filter
-        switch config.waveletKernelConfiguration {
-        case .standard:
-            // Use standard Part 1 wavelets
-            filter = config.useReversibleFilter ? .reversible53 : .irreversible97
-        case .arbitrary(let kernel):
-            // Use arbitrary kernel for all components
-            filter = kernel.toDWTFilter()
-        case .perTileComponent:
-            // Per-tile-component selection handled below
-            filter = config.useReversibleFilter ? .reversible53 : .irreversible97
+        // The codestream names the wavelet as the 9-7 or the 5-3 of Part 1, and no ATK segment is written: no decoder could
+        // undo another kernel.
+        guard !config.waveletKernelConfiguration.usesArbitraryWavelets else {
+            throw J2KError.notImplemented("encoding with an arbitrary wavelet kernel (T.801 ATK marker segment) is not supported")
+        }
+        // Rsiz would announce an offset that nothing subtracts from the samples nor writes in a DCO segment.
+        guard !config.dcOffsetConfiguration.enabled else {
+            throw J2KError.notImplemented("encoding with a variable DC offset (T.801 DCO marker segment) is not supported")
         }
 
         // Clamp decomposition levels to what the image dimensions can support
@@ -2439,32 +2422,25 @@ struct EncoderPipeline: Sendable {
 
         // No-decomp fast path: all components share the same `levels` value, so
         // handle the levels==0 case before spinning up the task group.
+        // The irreversible path still hands over floats (the colour-transformed ones when there are any): only those go
+        // through the quantizer whose step the QCD marker signals.
         guard levels >= 1 else {
             let allSubbands = components.enumerated().map { (compIdx, compData) in
-                [SubbandInfo(
+                let floats = floatComponents.flatMap { compIdx < $0.count ? $0[compIdx] : nil }
+                return [SubbandInfo(
                     componentIndex: compIdx, level: 0, subband: .ll,
-                    coefficients: compData, doubleCoefficients: nil,
-                    width: width, height: height
+                    coefficients: config.useReversibleFilter ? compData : [], doubleCoefficients: nil,
+                    width: width, height: height,
+                    floatCoefficients: config.useReversibleFilter ? nil : floats ?? vDSPConvert.int32sToFloats(compData)
                 )]
             }
             return (allSubbands, levels)
         }
 
-        // Pre-compute per-component filter outside the task group to avoid
-        // capturing `config` (non-Sendable) in @Sendable task closures.
-        let componentFilters: [J2KDWT1D.Filter] = (0..<components.count).map { compIdx in
-            if case .perTileComponent(let kernelMap) = config.waveletKernelConfiguration {
-                let key = J2KWaveletKernelConfiguration.TileComponentKey(tileIndex: 0, componentIndex: compIdx)
-                if let kernel = kernelMap[key] { return kernel.toDWTFilter() }
-                return config.useReversibleFilter ? .reversible53 : .irreversible97
-            }
-            return filter
-        }
-
+        let isIrreversible = !config.useReversibleFilter
         var allSubbands: [[SubbandInfo]] = Array(repeating: [], count: components.count)
         try await withThrowingTaskGroup(of: (Int, [SubbandInfo]).self) { group in
             for (compIdx, compData) in components.enumerated() {
-                let componentFilter = componentFilters[compIdx]
                 let floatComp: [Float]? = floatComponents.flatMap { fc in
                     compIdx < fc.count ? fc[compIdx] : nil
                 }
@@ -2474,22 +2450,13 @@ struct EncoderPipeline: Sendable {
                 // priority task is E-core-eligible (3-4× slower).
                 // Mirrors the v10.24.2 decode-entropy QoS fix.
                 group.addTask(priority: .high) {
-                    let use97DoublePrecision: Bool
-                    if case .irreversible97 = componentFilter { use97DoublePrecision = true }
-                    else { use97DoublePrecision = false }
-
-                    let useAcceleratedPath: Bool
-                    switch componentFilter {
-                    case .irreversible97, .reversible53: useAcceleratedPath = true
-                    case .custom: useAcceleratedPath = false
-                    }
-
                     var subbands: [SubbandInfo] = []
 
-                    if use97DoublePrecision && useAcceleratedPath {
+                    if isIrreversible {
                         let flatFloat: [Float] = floatComp ?? vDSPConvert.int32sToFloats(compData)
                         let decomposition = await AcceleratedDWT2D.forwardDecomposition(
-                            data: flatFloat, width: width, height: height, levels: levels
+                            data: flatFloat, width: width, height: height, levels: levels,
+                            tileOriginX: tileOriginX, tileOriginY: tileOriginY
                         )
                         for (levelIdx, level) in decomposition.levels.enumerated() {
                             let decomLevel = levelIdx + 1
@@ -2508,7 +2475,7 @@ struct EncoderPipeline: Sendable {
                             width: decomposition.llW, height: decomposition.llH,
                             floatCoefficients: decomposition.coarsestLL), at: 0)
 
-                    } else if !use97DoublePrecision && useAcceleratedPath {
+                    } else {
                             // v6-alpha3 step 3: route through the parity-aware
                             // overload so per-tile image-coordinate origin is
                             // honoured. When (tileOriginX, tileOriginY) == (0, 0)
@@ -2534,75 +2501,6 @@ struct EncoderPipeline: Sendable {
                             subbands.insert(SubbandInfo(componentIndex: compIdx, level: 0, subband: .ll,
                                 coefficients: decomposition.coarsestLL, doubleCoefficients: nil,
                                 width: decomposition.llW, height: decomposition.llH), at: 0)
-
-                    } else if use97DoublePrecision {
-                        var img2D: [[Double]] = []
-                        img2D.reserveCapacity(height)
-                        if let fc = floatComp {
-                            for row in 0..<height {
-                                let rs = row * width
-                                img2D.append(fc[rs..<rs + width].map { Double($0) })
-                            }
-                        } else {
-                            for row in 0..<height {
-                                let rs = row * width
-                                img2D.append(compData[rs..<rs + width].map { Double($0) })
-                            }
-                        }
-                        let decomposition = try J2KDWT2D.forwardDecompositionDouble(
-                            image: img2D, levels: levels, filter: componentFilter
-                        )
-                        for levelIdx in 0..<decomposition.levelCount {
-                            let level = decomposition.levels[levelIdx]
-                            let decomLevel = levelIdx + 1
-                            let hlFlat = level.hl.flatMap { $0 }
-                            subbands.append(SubbandInfo(componentIndex: compIdx, level: decomLevel, subband: .hl,
-                                coefficients: vDSPConvert.doublesToInt32s(hlFlat), doubleCoefficients: hlFlat,
-                                width: level.hl.isEmpty ? 0 : level.hl[0].count, height: level.hl.count))
-                            let lhFlat = level.lh.flatMap { $0 }
-                            subbands.append(SubbandInfo(componentIndex: compIdx, level: decomLevel, subband: .lh,
-                                coefficients: vDSPConvert.doublesToInt32s(lhFlat), doubleCoefficients: lhFlat,
-                                width: level.lh.isEmpty ? 0 : level.lh[0].count, height: level.lh.count))
-                            let hhFlat = level.hh.flatMap { $0 }
-                            subbands.append(SubbandInfo(componentIndex: compIdx, level: decomLevel, subband: .hh,
-                                coefficients: vDSPConvert.doublesToInt32s(hhFlat), doubleCoefficients: hhFlat,
-                                width: level.hh.isEmpty ? 0 : level.hh[0].count, height: level.hh.count))
-                        }
-                        let coarsestLL = decomposition.coarsestLL
-                        let llFlat = coarsestLL.flatMap { $0 }
-                        subbands.insert(SubbandInfo(componentIndex: compIdx, level: 0, subband: .ll,
-                            coefficients: vDSPConvert.doublesToInt32s(llFlat), doubleCoefficients: llFlat,
-                            width: coarsestLL.isEmpty ? 0 : coarsestLL[0].count,
-                            height: coarsestLL.count), at: 0)
-
-                    } else {
-                        var image2D: [[Int32]] = []
-                        image2D.reserveCapacity(height)
-                        for row in 0..<height {
-                            let rs = row * width
-                            image2D.append(Array(compData[rs..<rs + width]))
-                        }
-                        let decomposition = try J2KDWT2D.forwardDecomposition(
-                            image: image2D, levels: levels, filter: componentFilter
-                        )
-                        for levelIdx in 0..<decomposition.levelCount {
-                            let level = decomposition.levels[levelIdx]
-                            let decomLevel = levelIdx + 1
-                            subbands.append(SubbandInfo(componentIndex: compIdx, level: decomLevel, subband: .hl,
-                                coefficients: level.hl.flatMap { $0 }, doubleCoefficients: nil,
-                                width: level.hl.isEmpty ? 0 : level.hl[0].count, height: level.hl.count))
-                            subbands.append(SubbandInfo(componentIndex: compIdx, level: decomLevel, subband: .lh,
-                                coefficients: level.lh.flatMap { $0 }, doubleCoefficients: nil,
-                                width: level.lh.isEmpty ? 0 : level.lh[0].count, height: level.lh.count))
-                            subbands.append(SubbandInfo(componentIndex: compIdx, level: decomLevel, subband: .hh,
-                                coefficients: level.hh.flatMap { $0 }, doubleCoefficients: nil,
-                                width: level.hh.isEmpty ? 0 : level.hh[0].count, height: level.hh.count))
-                        }
-                        let coarsestLL = decomposition.coarsestLL
-                        subbands.insert(SubbandInfo(componentIndex: compIdx, level: 0, subband: .ll,
-                            coefficients: coarsestLL.flatMap { $0 }, doubleCoefficients: nil,
-                            width: coarsestLL.isEmpty ? 0 : coarsestLL[0].count,
-                            height: coarsestLL.count), at: 0)
                     }
 
                     return (compIdx, subbands)
@@ -3086,29 +2984,31 @@ struct EncoderPipeline: Sendable {
                     quantizedSubband = info.coefficients
                 }
 
-                let blocksX = (info.width + cbWidth - 1) / cbWidth
-                let blocksY = (info.height + cbHeight - 1) / cbHeight
-                deferred.reserveCapacity(deferred.count + blocksX * blocksY)
+                let bandDepth = info.subband == .ll ? actualLevels : info.level
+                let columns = Self.codeBlockSpans(
+                    tileOrigin: tileOriginX, length: info.width, size: cbWidth, depth: bandDepth,
+                    highPass: info.subband == .hl || info.subband == .hh)
+                let rows = Self.codeBlockSpans(
+                    tileOrigin: tileOriginY, length: info.height, size: cbHeight, depth: bandDepth,
+                    highPass: info.subband == .lh || info.subband == .hh)
+                deferred.reserveCapacity(deferred.count + columns.count * rows.count)
 
-                for by in 0..<blocksY {
-                    for bx in 0..<blocksX {
-                        let blockW = min(cbWidth, info.width - bx * cbWidth)
-                        let blockH = min(cbHeight, info.height - by * cbHeight)
-
+                for (by, row) in rows.enumerated() {
+                    for (bx, column) in columns.enumerated() {
                         deferred.append(DeferredCodeBlock(
                             index: blockIndex,
                             x: bx * cbWidth,
                             y: by * cbHeight,
-                            width: blockW,
-                            height: blockH,
+                            width: column.count,
+                            height: row.count,
                             subband: info.subband,
                             componentIndex: info.componentIndex,
                             resolutionLevel: resolutionLevel,
                             bitDepth: bandKb,
                             subbandCoefficients: quantizedSubband,
                             subbandWidth: info.width,
-                            originX: bx * cbWidth,
-                            originY: by * cbHeight,
+                            originX: column.lowerBound,
+                            originY: row.lowerBound,
                             floatSubbandCoefficients: nil,
                             quantizationStep: Float(pcrdStep)
                         ))
@@ -3137,6 +3037,16 @@ struct EncoderPipeline: Sendable {
         }
 
         return allCodeBlocks
+    }
+
+    /// The code-blocks of a band along one axis, as ranges of its samples. Their grid is anchored at the canvas origin
+    /// (ISO/IEC 15444-1 B.7), so the band of a tile that starts inside a cell opens with a partial block.
+    private static func codeBlockSpans(
+        tileOrigin: Int, length: Int, size: Int, depth: Int, highPass: Bool
+    ) -> [Range<Int>] {
+        let bandOrigin = ceilDivIntegerOrigin(tileOrigin - (highPass ? 1 << (depth - 1) : 0), 1 << depth)
+        let cells = (bandOrigin / size)...((bandOrigin + length - 1) / size)
+        return cells.map { max(0, $0 * size - bandOrigin)..<min(length, ($0 + 1) * size - bandOrigin) }
     }
 
     /// Standard J2K fused EBCOT path: lightweight descriptors followed by
@@ -4703,8 +4613,8 @@ struct EncoderPipeline: Sendable {
             var rawM = HTMagSgnEncoderRawConformant(buf: mBuf, capacity: rawCap)
             var rawL = HTMELEncoderRawConformant(buf: lBuf, capacity: rawCap)
             var rawV = HTReverseBitEmitterRawConformant(buf: vBuf, capacity: rawCap)
-            let counts = conformantInBuf.withUnsafeBufferPointer { buf in
-                HTBlockEncoderConformant.encode(
+            let counts = try conformantInBuf.withUnsafeBufferPointer { buf in
+                try HTBlockEncoderConformant.encode(
                     coefficients: buf,
                     width: pending.width, height: pending.height,
                     missingMSBs: missingMSBs,
@@ -4731,8 +4641,8 @@ struct EncoderPipeline: Sendable {
                 bitPlanePopulation: pending.bitPlanePopulation,
                 cumulativePassDistortion: [pending.coefficientSquaredSum])
         }
-        let result = conformantInBuf.withUnsafeBufferPointer { buf in
-            HTBlockEncoderConformant.encode(
+        let result = try conformantInBuf.withUnsafeBufferPointer { buf in
+            try HTBlockEncoderConformant.encode(
                 coefficients: buf,
                 width: pending.width, height: pending.height,
                 missingMSBs: missingMSBs,
@@ -4929,16 +4839,24 @@ struct EncoderPipeline: Sendable {
         // entry point intercepts and converts to .fixedQstep per
         // iteration, so the same fast-path applies as a defensive
         // fallback when the pipeline is invoked directly.
+        let quantizerSetsQuality: Bool
         switch config.bitrateMode {
         case .fixedQstep, .constantBitrateViaQstep, .constantBitrateBounded, .constantBitrateStrict:
+            quantizerSetsQuality = true
+        case .constantQuality:
+            // An HT code-block is one cleanup pass over all its bit-planes: PCRD can only keep it whole or drop it, and
+            // a dropped one leaves a hole in the image. The quality is the step the quality chose.
+            quantizerSetsQuality = config.useHTJ2K
+        default:
+            quantizerSetsQuality = false
+        }
+        if quantizerSetsQuality {
             var contributions = [Int: Int](minimumCapacity: codeBlocks.count)
             for cb in codeBlocks where cb.passeCount > 0 {
                 contributions[cb.index] = cb.passeCount
             }
             return [QualityLayer(index: 0, targetRate: nil,
                                  codeBlockContributions: contributions)]
-        default:
-            break
         }
 
         let rateConfig: RateControlConfiguration
@@ -5084,8 +5002,8 @@ struct EncoderPipeline: Sendable {
         // These markers must appear before COD when HTJ2K is enabled
         if config.useHTJ2K {
             t = CFAbsoluteTimeGetCurrent()
-            try writeCAPMarker(&writer, qcd: qcdSegment(
-                image: image, decompositionLevels: actualDecompositionLevels, adaptiveStepSizes: adaptiveStepSizes))
+            try writeCAPMarker(
+                &writer, image: image, decompositionLevels: actualDecompositionLevels, adaptiveStepSizes: adaptiveStepSizes)
             J2KCodestreamMarkerTimings.recordCAP(CFAbsoluteTimeGetCurrent() - t)
 
             t = CFAbsoluteTimeGetCurrent()
@@ -5212,7 +5130,12 @@ struct EncoderPipeline: Sendable {
     /// Format per ISO/IEC 15444-15:
     /// - Pcap (4 bytes): Part capabilities (bit 17 set for Part 15)
     /// - Ccap (2 × N bytes): Capability pairs (HT support flags)
-    private func writeCAPMarker(_ writer: inout J2KBitWriter, qcd: Data) throws {
+    private func writeCAPMarker(
+        _ writer: inout J2KBitWriter,
+        image: J2KImage,
+        decompositionLevels: Int,
+        adaptiveStepSizes: [String: Double]
+    ) throws {
         var segment = J2KBitWriter()
 
         // Pcap (4 bytes): bit 14 (0x00020000) declares the Part 15 capabilities word.
@@ -5222,9 +5145,14 @@ struct EncoderPipeline: Sendable {
         // Ccap15 (T.814 A.3.2): bits 15–14 = 0 (every code-block uses the HT
         // coder, single HT set), bit 5 = irreversible transform in use, bits
         // 0–4 = MAGB, the largest number of magnitude bit-planes B = G + ε - 1
-        // over the sub-bands signalled in the QCD segment.
+        // over the sub-bands signalled in the QCD and QCC segments.
         var ccap15: UInt16 = config.useReversibleFilter ? 0x0000 : 0x0020
-        ccap15 |= UInt16(Self.magbCode(maximumMagnitudeBitPlanes: Self.maximumMagnitudeBitPlanes(qcd: qcd)))
+        let bitPlanes = try image.components.indices.map { component in
+            Self.maximumMagnitudeBitPlanes(qcd: try qcdSegment(
+                image: image, decompositionLevels: decompositionLevels, adaptiveStepSizes: adaptiveStepSizes,
+                component: component))
+        }
+        ccap15 |= UInt16(Self.magbCode(maximumMagnitudeBitPlanes: bitPlanes.max() ?? 8))
         segment.writeUInt16(ccap15)
 
         writer.writeMarkerSegment(J2KMarker.cap.rawValue, segmentData: segment.data)
@@ -5368,9 +5296,9 @@ struct EncoderPipeline: Sendable {
         segment.writeUInt16(UInt16(max(1, numLayers)))
 
         // Multiple component transform (1 = RCT/ICT, 0 = none)
-        // MCT is applied whenever the encoder performs a colour transform (3+ components)
+        // MCT is applied whenever the encoder performs a colour transform
         // T.801 Table A.8: 2 signals the Annex J transformation carried by the MCC/MCO marker segments.
-        let useMCT: Bool = image.components.count >= 3 && !part2Active
+        let useMCT: Bool = Self.usesColorTransform(image) && !part2Active
         segment.writeUInt8(part2Active ? 2 : (useMCT ? 1 : 0))
 
         // SPcod — Coding parameters
@@ -5531,13 +5459,28 @@ struct EncoderPipeline: Sendable {
             J2KMarker.qcd.rawValue,
             segmentData: try qcdSegment(
                 image: image, decompositionLevels: decompositionLevels, adaptiveStepSizes: adaptiveStepSizes))
+
+        // The exponents count from the bit depth of a component, so one of another depth has a QCC of its own
+        // (ISO/IEC 15444-1 A.6.5).
+        for (index, component) in image.components.enumerated() where component.bitDepth != image.components[0].bitDepth {
+            var segment = J2KBitWriter()
+            if image.components.count < 257 {
+                segment.writeUInt8(UInt8(index))
+            } else {
+                segment.writeUInt16(UInt16(index))
+            }
+            segment.writeBytes(try qcdSegment(
+                image: image, decompositionLevels: decompositionLevels, adaptiveStepSizes: adaptiveStepSizes, component: index))
+            writer.writeMarkerSegment(J2KMarker.qcc.rawValue, segmentData: segment.data)
+        }
     }
 
-    /// Sqcd + SPqcd bytes of the QCD marker segment.
+    /// Sqcd + SPqcd bytes of the QCD marker segment, or Sqcc + SPqcc of the QCC of a component.
     func qcdSegment(
         image: J2KImage,
         decompositionLevels: Int,
-        adaptiveStepSizes: [String: Double]
+        adaptiveStepSizes: [String: Double],
+        component: Int = 0
     ) throws -> Data {
         var segment = J2KBitWriter()
 
@@ -5554,7 +5497,7 @@ struct EncoderPipeline: Sendable {
             // Per JPEG 2000 (ISO 15444-1 Table E.1), for the reversible 5/3 filter:
             //   epsilon_b = R_I + G_b  where R_I = bit depth, G_b = subband gain exponent
             //   LL: G=0, HL/LH: G=1, HH: G=2
-            let bitDepth = image.components.first?.bitDepth ?? 8
+            let bitDepth = image.components[component].bitDepth
             let guardBits = Int(quantExt.extendedGuardBits)
 
             // Part-15 conformant path encodes ε_b = B + G_b + 1 -
@@ -5610,7 +5553,7 @@ struct EncoderPipeline: Sendable {
 
             // Compute step sizes using the SAME parameters as the actual quantizer
             // in Stage 4 (applyQuantization), so the QCD marker matches encoding.
-            let bitDepth = image.components.first?.bitDepth ?? 8
+            let bitDepth = image.components[component].bitDepth
             // For the irreversible 9/7 path, the DWT normalization already
             // equalizes subband energy, so the effective QCD range-bits use the
             // base image precision for all subbands. This matches the OpenJPEG
@@ -5625,7 +5568,7 @@ struct EncoderPipeline: Sendable {
             //   μ_b = round((Δ_b / 2^(R_b - ε_b) - 1) × 2^11)
 
             // LL subband (quantizer uses decompositionLevel=0 for LL, gain=0)
-            let llStep = adaptiveStepSizes[adaptiveStepKey(for: .ll, level: 0)] ?? J2KStepSizeCalculator.calculateStepSize(
+            let llStep = adaptiveStepSizes[adaptiveStepKey(for: .ll, level: 0, bitDepth: bitDepth)] ?? J2KStepSizeCalculator.calculateStepSize(
                 baseStepSize: lossyQuantizationParameters(bitDepth: bitDepth, componentCount: image.components.count).baseStepSize,
                 subband: .ll,
                 decompositionLevel: 0,
@@ -5643,7 +5586,7 @@ struct EncoderPipeline: Sendable {
             if decompositionLevels > 0 {
                 for level in (1...decompositionLevels).reversed() {
                     for subband in [J2KSubband.hl, .lh, .hh] {
-                        let step = adaptiveStepSizes[adaptiveStepKey(for: subband, level: level)] ?? J2KStepSizeCalculator.calculateStepSize(
+                        let step = adaptiveStepSizes[adaptiveStepKey(for: subband, level: level, bitDepth: bitDepth)] ?? J2KStepSizeCalculator.calculateStepSize(
                             baseStepSize: lossyQuantizationParameters(bitDepth: bitDepth, componentCount: image.components.count).baseStepSize,
                             subband: subband,
                             decompositionLevel: level,

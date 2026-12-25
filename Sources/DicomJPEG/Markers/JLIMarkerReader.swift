@@ -36,6 +36,8 @@ struct JPEGFrameInfo: Sendable {
     /// SOF3 — lossless (predictive, no DCT). The SOS `spectralStart` carries the
     /// predictor selection (1–7) and `successiveApproxLow` the point transform.
     var isLossless: Bool = false
+    /// SOF9 / SOF10 — the DCT processes with arithmetic entropy coding (T.81 Annex D) instead of Huffman.
+    var isArithmetic: Bool = false
 }
 
 /// Scan header information from the SOS marker.
@@ -56,8 +58,14 @@ struct JPEGScanData: Sendable {
     /// snapshot active at its point in the stream, not a global merge.
     let dcTables: [Int: HuffmanTable]
     let acTables: [Int: HuffmanTable]
-    /// DRI in effect at this scan; one MCU is one block in a single-component scan.
+    /// DRI in effect at this scan, which another DRI may change before the next one; one MCU is one block in a
+    /// single-component scan. 0 means no restart markers. Apple ImageIO and many other encoders emit DRI +
+    /// RST0–RST7 for error resilience even on baseline JPEGs.
     let restartInterval: Int
+    /// Arithmetic conditioning in effect at this scan, per table destination (DAC, T.81 B.2.4.3): the DC byte
+    /// holds U in its high nibble and L in its low nibble (default L = 0, U = 1), the AC byte holds Kx (default 5).
+    var arithmeticDCConditioning: [UInt8] = [0x10, 0x10, 0x10, 0x10]
+    var arithmeticACConditioning: [UInt8] = [5, 5, 5, 5]
 }
 
 /// Fully parsed JPEG data ready for decoding.
@@ -67,10 +75,6 @@ struct ParsedJPEG: Sendable {
     let huffmanDCTables: [Int: HuffmanTable]
     let huffmanACTables: [Int: HuffmanTable]
     let scans: [JPEGScanData]
-    /// Number of MCUs between restart markers. 0 means no restart markers in the
-    /// stream. Apple ImageIO and many other encoders emit DRI + RST0–RST7 for
-    /// error resilience even on baseline JPEGs.
-    let restartInterval: Int
     /// ICC color profile reassembled from APP2 `ICC_PROFILE` segments, or nil.
     let iccProfile: [UInt8]?
     /// Exif payload (APP1 body after the `Exif\0\0` identifier), or nil.
@@ -103,6 +107,11 @@ struct MarkerReader {
                 // (both Huffman sequential); SOF1 just permits 12-bit precision.
                 frameInfo = try readSOF(progressive: marker == JPEGMarker.sof2,
                                         lossless: marker == JPEGMarker.sof3)
+
+            case JPEGMarker.sof9, JPEGMarker.sof10:
+                // The same DCT frames with arithmetic entropy coding (issue #3394).
+                frameInfo = try readSOF(progressive: marker == JPEGMarker.sof10)
+                frameInfo?.isArithmetic = true
 
             case JPEGMarker.eoi:
                 break
@@ -148,6 +157,7 @@ struct MarkerReader {
         var huffAC = [Int: HuffmanTable]()
         var scans: [JPEGScanData] = []
         var restartInterval: Int = 0
+        var arithmeticDC: [UInt8] = [0x10, 0x10, 0x10, 0x10], arithmeticAC: [UInt8] = [5, 5, 5, 5]
         var exifData: [UInt8]? = nil
         var iccChunks: [Int: [UInt8]] = [:]   // sequence number → chunk payload
 
@@ -160,6 +170,11 @@ struct MarkerReader {
                 // (both Huffman sequential); SOF1 just permits 12-bit precision.
                 frameInfo = try readSOF(progressive: marker == JPEGMarker.sof2,
                                         lossless: marker == JPEGMarker.sof3)
+
+            case JPEGMarker.sof9, JPEGMarker.sof10:
+                // The same DCT frames with arithmetic entropy coding (issue #3394).
+                frameInfo = try readSOF(progressive: marker == JPEGMarker.sof10)
+                frameInfo?.isArithmetic = true
 
             case JPEGMarker.dqt:
                 let tables = try readDQT()
@@ -188,8 +203,28 @@ struct MarkerReader {
                 // Snapshot the tables and restart interval active at this SOS.
                 scans.append(JPEGScanData(
                     header: scanHeader, entropyData: entropyData,
-                    dcTables: huffDC, acTables: huffAC, restartInterval: restartInterval
+                    dcTables: huffDC, acTables: huffAC, restartInterval: restartInterval,
+                    arithmeticDCConditioning: arithmeticDC, arithmeticACConditioning: arithmeticAC
                 ))
+
+            case JPEGMarker.dac:
+                // Pairs of (class and destination, conditioning value).
+                let segment = try readSegmentBytes()
+                guard segment.count.isMultiple(of: 2) else { throw JLIError.decodingFailed("Invalid DAC segment") }
+                for index in stride(from: 0, to: segment.count, by: 2) {
+                    let destination = Int(segment[index] & 0x0F), value = segment[index + 1]
+                    guard destination <= 3 else { throw JLIError.decodingFailed("Invalid DAC table destination") }
+                    switch segment[index] >> 4 {
+                    case 0:
+                        guard value & 0x0F <= value >> 4 else { throw JLIError.decodingFailed("Invalid DAC DC conditioning") }
+                        arithmeticDC[destination] = value
+                    case 1:
+                        guard (1...63).contains(value) else { throw JLIError.decodingFailed("Invalid DAC AC conditioning") }
+                        arithmeticAC[destination] = value
+                    default:
+                        throw JLIError.decodingFailed("Invalid DAC table class")
+                    }
+                }
 
             case JPEGMarker.eoi:
                 break
@@ -246,7 +281,6 @@ struct MarkerReader {
             huffmanDCTables: huffDC,
             huffmanACTables: huffAC,
             scans: scans,
-            restartInterval: restartInterval,
             iccProfile: iccProfile,
             exif: exifData
         )

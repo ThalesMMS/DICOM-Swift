@@ -131,7 +131,26 @@ final class DicomUltrasoundCorpusTests: XCTestCase {
         XCTAssertTrue(limited.diagnostics.contains { $0.code == .evaluationLimitReached })
         let multi = fixture().setting(text(0x00080016, "1.2.840.10008.5.1.4.1.1.3.1", .UI))
         let unqualified = try DicomInstanceValidator.validate(DicomDataSetWriter.part10Data(from: multi), imageConditions: facts)
-        XCTAssertTrue(unqualified.diagnostics.contains { $0.code == .moduleRuleUnavailable })
+        // US Multi-frame has no hand-written composition: it goes through the generated PS3.3 tables (#3392).
+        XCTAssertTrue(unqualified.diagnostics.contains { $0.code == .generatedModuleRule })
+        XCTAssertFalse(unqualified.diagnostics.contains { $0.code == .moduleRuleUnavailable && $0.path == [.tag(0x00080016)] })
+    }
+
+    /// Issue #3429: PS3.3 C.8.5.6.1.2 has no row for the retired JPEG processes, so no colour photometric is imposed
+    /// on them; the syntaxes it lists keep theirs.
+    func test_retiredJPEGSyntaxes_imposeNoColourPhotometricInterpretation() {
+        let colour = fixture().setting(text(0x00280004, "YBR_FULL_422", .CS)).setting(number(0x00280002, 3))
+            .setting(number(0x00280006, 0)).setting(text(0x00282110, "01", .CS))
+        func refusesPhotometric(_ syntax: DicomTransferSyntax) -> Bool {
+            DicomUltrasoundModules.validate(colour, transferSyntax: syntax, pixelData: .integer, conditions: facts)
+                .diagnostics.contains { $0.severity == .error && $0.path.last == .tag(0x00280004) }
+        }
+        for syntax in [DicomTransferSyntax.jpegSpectralSelection, .jpegFullProgression, .jpegExtendedArithmetic] {
+            XCTAssertFalse(refusesPhotometric(syntax), syntax.rawValue)
+        }
+        XCTAssertFalse(refusesPhotometric(.jpegBaseline))
+        XCTAssertTrue(refusesPhotometric(.jpegLSNearLossless))
+        XCTAssertTrue(refusesPhotometric(.explicitVRLittleEndian))
     }
 
     func test_referenceTargets_resolveIdentityAndKeepContradictionsVisible() throws {

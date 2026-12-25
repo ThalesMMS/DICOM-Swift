@@ -139,6 +139,33 @@ final class DicomFilmCompositorTests: XCTestCase {
         XCTAssertTrue(nonzero.allSatisfy { (6..<14).contains($0 / 20) })
     }
 
+    func test_pixelSpacingOfTheImageBox_shapesTheImageWithBothValues() throws {
+        func spacing(_ value: DicomDataValue) throws -> (row: Double, column: Double)? {
+            var film = try description().film
+            film.imageBoxes[0].originalImage = DicomDataSet(elements: [
+                DicomDataElement(tag: DicomTag.pixelSpacing.rawValue, vr: .DS, value: value)
+            ])
+            var input = try DicomFilmDescription(film: film)
+            guard let read = input.imagePixelSpacing[1] else { return nil }
+            input.outputWidth = 20
+            input.film.imageBoxes[0].requestedImageSize = 71.12
+            // The gray levels 0 to 3 of the image print bright on the black film.
+            input.film.imageBoxes[0].polarity = .reverse
+            let output = try DicomFilmCompositor().compose(input)
+            // Four pixels wide on a 355.6 mm, 20-pixel film, and twice as high.
+            let rows = Set(output.pixelData.enumerated().filter { $0.element != 0 }.map { $0.offset / 20 })
+            XCTAssertEqual(rows, Set(6..<14))
+            return read
+        }
+
+        for value in [DicomDataValue.strings(["2", "1"]), .floats([2, 1])] {
+            let read = try XCTUnwrap(try spacing(value))
+            XCTAssertEqual([read.row, read.column], [2, 1])
+        }
+        XCTAssertNil(try spacing(.strings(["0", "0"])))
+        XCTAssertNil(try spacing(.strings(["2"])))
+    }
+
     func test_identification_usesStudyUIDPerFilm() throws {
         var input = try description(format: .standard(columns: 2, rows: 1))
         input.outputWidth = 128
@@ -233,6 +260,60 @@ final class DicomFilmCompositorTests: XCTestCase {
         let cubic = try DicomFilmCompositor().compose(input)
         XCTAssertNotEqual(nearest.pixelData, bilinear.pixelData)
         XCTAssertEqual(cubic.width, bilinear.width)
+    }
+
+    /// Issue #4279: a film pixel over several image pixels took one of them, so thin lines vanished.
+    func test_reducedImage_isAveragedInsteadOfLosingLines() throws {
+        for color in [false, true] {
+            for magnification in ["REPLICATE", "BILINEAR", "CUBIC"] {
+                for vertical in [false, true] {
+                    var input = try description(width: 16, height: 16)
+                    input.color = color
+                    input.film.filmBox.magnificationType = magnification
+                    var lines = Data()
+                    for pixel in 0..<256 {
+                        let line = vertical ? pixel % 16 : pixel / 16
+                        let value: UInt8 = line % 2 == 0 ? 0 : 255
+                        lines.append(contentsOf: [value, value, value])
+                    }
+                    input.film.imageBoxes[0] = try .init(bitmap: DicomRenderedBitmap(width: 16, height: 16, rgbData: lines))
+                    let half = try DicomFilmCompositor().compose(input)
+                    XCTAssertEqual(half.width, 8)
+                    XCTAssertTrue(half.pixelData.allSatisfy { (127...128).contains($0) }, "\(magnification) \(half.pixelData[0])")
+                    // Two and two thirds image pixels to one of the film: no line of the pattern is left out.
+                    input.outputWidth = 6
+                    let third = try DicomFilmCompositor().compose(input).pixelData
+                    XCTAssertTrue(third.allSatisfy { (90...165).contains($0) }, "\(magnification) \(Array(third.prefix(6)))")
+                }
+            }
+        }
+    }
+
+    func test_reducedImage_averagesEachChannelAndTheNativeSamples() throws {
+        var color = try description(width: 4, height: 4)
+        color.color = true
+        color.outputWidth = 2
+        var ramps = Data()
+        for pixel in 0..<16 {
+            let red = UInt8(pixel % 4 * 40)
+            let green = UInt8(pixel / 4 * 40)
+            ramps.append(contentsOf: [red, green, 10])
+        }
+        color.film.imageBoxes[0] = try .init(bitmap: DicomRenderedBitmap(width: 4, height: 4, rgbData: ramps))
+        XCTAssertEqual(try DicomFilmCompositor().compose(color).pixelData,
+                       Data([20, 20, 10, 100, 20, 10, 20, 100, 10, 100, 100, 10]))
+
+        var native = try description(width: 4, height: 4)
+        native.outputWidth = 2
+        native.nativeGrayscaleSamples[1] = (0..<16).map { $0 % 2 == 0 ? 0 : 4_095 }
+        native.nativeBitsStored[1] = 12
+        XCTAssertTrue(try DicomFilmCompositor().compose(native).pixelData.allSatisfy { (127...128).contains($0) })
+    }
+
+    func test_imageAtItsOwnSize_keepsItsPixels() throws {
+        var input = try description(width: 8, height: 8)
+        input.color = true
+        XCTAssertEqual(try DicomFilmCompositor().compose(input).pixelData, input.film.imageBoxes[0].bitmap.rgbData)
     }
 
     func test_physicalFilmTable_supportsEveryRequiredIdentifier() throws {

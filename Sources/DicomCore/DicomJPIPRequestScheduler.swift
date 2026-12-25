@@ -53,7 +53,14 @@ public actor DicomJPIPRequestScheduler {
     public func cancel() {
         generation &+= 1
         inFlight?.cancel()
+        retiring = inFlight ?? retiring
         inFlight = nil
         sequence = nil
+    }
+
+    /// Returns once the work that was cancelled has ended: until then a request may still open a channel.
+    public func waitForCancelledWork() async {
+        guard let work = retiring else { return }
+        _ = try? await work.value
     }
 }

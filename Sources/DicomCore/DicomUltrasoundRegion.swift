@@ -76,10 +76,12 @@ public struct DicomUltrasoundRegion: Equatable, Sendable {
     public let physicalDeltaX: Double?
     public let physicalDeltaY: Double?
     public let regionFlags: UInt32
-    public let referencePixelX0: Int
-    public let referencePixelY0: Int
-    public let referencePixelPhysicalValueX: Double
-    public let referencePixelPhysicalValueY: Double
+    /// The pixel of the region whose physical value is known, and that value; nil when the file does not say (Type 3).
+    /// Without them an axis has a scale but no origin.
+    public let referencePixelX0: Int?
+    public let referencePixelY0: Int?
+    public let referencePixelPhysicalValueX: Double?
+    public let referencePixelPhysicalValueY: Double?
 
     public init(
         minX0: Int,
@@ -93,10 +95,10 @@ public struct DicomUltrasoundRegion: Equatable, Sendable {
         physicalDeltaX: Double?,
         physicalDeltaY: Double?,
         regionFlags: UInt32 = 0,
-        referencePixelX0: Int = 0,
-        referencePixelY0: Int = 0,
-        referencePixelPhysicalValueX: Double = 0,
-        referencePixelPhysicalValueY: Double = 0
+        referencePixelX0: Int? = nil,
+        referencePixelY0: Int? = nil,
+        referencePixelPhysicalValueX: Double? = nil,
+        referencePixelPhysicalValueY: Double? = nil
     ) {
         self.minX0 = minX0
         self.minY0 = minY0
@@ -125,6 +127,12 @@ public extension DCMDecoder {
     /// Resolves frame-scoped regions without leaking metadata from a sibling frame.
     func ultrasoundRegions(forFrame frameIndex: Int) -> [DicomUltrasoundRegion] {
         guard frameIndex >= 0 else { return [] }
+        return ultrasoundRegions(forFrame: frameIndex, in: dataSet)
+    }
+
+    /// The same regions from ``dataSet`` as the caller already read it, for one that asks for many frames.
+    func ultrasoundRegions(forFrame frameIndex: Int, in dataSet: DicomDataSet) -> [DicomUltrasoundRegion] {
+        guard frameIndex >= 0 else { return [] }
         let perFrameItems = dataSet.sequenceItems(for: .perFrameFunctionalGroupsSequence)
         if perFrameItems.indices.contains(frameIndex) {
             let regions = Self.findUltrasoundRegions(in: perFrameItems[frameIndex].dataSet)
@@ -134,7 +142,7 @@ public extension DCMDecoder {
             let regions = Self.findUltrasoundRegions(in: shared.dataSet)
             if !regions.isEmpty { return regions }
         }
-        return ultrasoundRegions()
+        return Self.ultrasoundRegions(in: dataSet)
     }
 }
 
@@ -182,10 +190,10 @@ extension DCMDecoder {
             physicalDeltaX: dataSet.float(for: 0x0018602C),
             physicalDeltaY: dataSet.float(for: 0x0018602E),
             regionFlags: UInt32(clamping: dataSet.int(for: 0x00186016) ?? 0),
-            referencePixelX0: dataSet.int(for: 0x00186020) ?? 0,
-            referencePixelY0: dataSet.int(for: 0x00186022) ?? 0,
-            referencePixelPhysicalValueX: dataSet.float(for: 0x00186028) ?? 0,
-            referencePixelPhysicalValueY: dataSet.float(for: 0x0018602A) ?? 0
+            referencePixelX0: dataSet.int(for: 0x00186020),
+            referencePixelY0: dataSet.int(for: 0x00186022),
+            referencePixelPhysicalValueX: dataSet.float(for: 0x00186028),
+            referencePixelPhysicalValueY: dataSet.float(for: 0x0018602A)
         )
     }
 }

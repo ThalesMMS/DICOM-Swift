@@ -51,8 +51,7 @@ public struct DicomSourceFrameIndex: Sendable {
         try await source.checkOpen()
         guard let pixels = metadata.pixelDataRange else { throw DicomDecodedFrameReader.ReadError.noPixelData }
         let dataSet = metadata.dataSet
-        let frames = dataSet.int(for: .numberOfFrames) ?? (dataSet[.numberOfFrames] == nil ? 1 : 0)
-        guard frames > 0 else { throw Failure.invalidLayout }
+        guard let frames = dataSet.declaredNumberOfFrames else { throw Failure.invalidLayout }
         if metadata.pixelDataIsEncapsulated {
             guard metadata.pixelDataTag == DicomTag.pixelData.rawValue else { throw Failure.invalidLayout }
             let descriptor = try await DicomEncapsulatedPixelDataParser().parse(

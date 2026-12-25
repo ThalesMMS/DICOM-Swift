@@ -39,6 +39,35 @@ final class DicomStudyPackageSafetyTests: StudyPackageTestCase {
         let url = try zip(manifest([entry("A", data: data), entry("A", data: data)]), payloads: [("A", data)])
         assertError(.duplicateRelativePath("A")) { try DicomStudyPackageReader(url: url) }
     }
+    func test_collidingPaths_rejectedInAnyOrder() throws {
+        let data = Data([1])
+        for (one, other) in [("A", "A"), ("A/B", "a/b"), ("CAF\u{C9}/I", "CAFE\u{301}/I"), ("A", "A/B"), ("a/b", "A/B/C/D")] {
+            for (first, second) in [(one, other), (other, one)] {
+                var index = StudyPackagePath.Index()
+                try index.insert("Z/Y/X", limits: .default)
+                try index.insert(first, limits: .default)
+                assertError(.duplicateRelativePath(second)) { try index.insert(second, limits: .default) }
+                // An archive cannot hold one name twice under different spellings either.
+                let url = try zip(manifest([entry(first, data: data)]), payloads: [(first, data), (second, data)])
+                assertError(.duplicateRelativePath(second)) { try DicomStudyPackageReader(url: url) }
+            }
+        }
+        var index = StudyPackagePath.Index()
+        for path in ["A/B/C", "A/B/D", "A/E", "AB", "A.B/C"] {
+            XCTAssertNoThrow(try index.insert(path, limits: .default), path)
+        }
+    }
+    func test_manyPaths_costDoesNotGrowWithThePathsBefore() throws {
+        var index = StudyPackagePath.Index()
+        let start = Date()
+        for series in 1...20 {
+            for image in 1...1_000 {
+                try index.insert("ST000001/SE\(series)/IM\(image)", limits: .default)
+            }
+        }
+        // Comparing each path with every one before it takes minutes here.
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+    }
     func test_symlink_rejectedAtOpen() throws {
         let data = Data("/tmp".utf8)
         let url = try zip(manifest([entry("LINK", data: data)]), payloads: [("LINK", data)], symlink: "LINK")

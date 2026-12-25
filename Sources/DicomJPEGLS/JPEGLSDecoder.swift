@@ -133,8 +133,7 @@ public struct JPEGLSDecoder: Sendable {
             return (header, samples)
         }
         let parameters = prepared.parameters, near = scan.near
-        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: near,
-                                                   bitsPerSample: header.bitsPerSample)
+        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: near)
         let interval = prepared.scanRestartIntervals.first ?? 0
         try samples.withUnsafeMutableBytes { raw in
             let plane = raw.bindMemory(to: Sample.self)
@@ -563,7 +562,6 @@ public struct JPEGLSDecoder: Sendable {
                 height: frameHeader.height,
                 scanHeader: scanHeader,
                 parameters: parameters,
-                bitsPerSample: frameHeader.bitsPerSample,
                 restartInterval: scanIndex < restartIntervals.count ? restartIntervals[scanIndex] : 0
             )
 
@@ -598,9 +596,19 @@ public struct JPEGLSDecoder: Sendable {
         parameters: JPEGLSPresetParameters,
         mappingTables: [UInt8: JPEGLSMappingTable] = [:]
     ) throws -> [MultiComponentImageData.ComponentData] {
+        // Only this mode takes the size of its lines from the sampling factors (issue #4063): zero gives a component
+        // without samples, whose lines are still read below. T.81 B.2.2 limits a factor to 1...4.
+        for component in frameHeader.components {
+            guard (1...4).contains(component.horizontalSamplingFactor), (1...4).contains(component.verticalSamplingFactor) else {
+                throw JPEGLSError.invalidFrameHeader(
+                    reason: "Sampling factors \(component.horizontalSamplingFactor)x\(component.verticalSamplingFactor) of component "
+                        + "\(component.id) are outside 1...4"
+                )
+            }
+        }
         let reader = JPEGLSBitstreamReader(data: scanData)
         let componentCount = scanHeader.componentCount
-        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: scanHeader.near, bitsPerSample: frameHeader.bitsPerSample)
+        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: scanHeader.near)
 
         // Compute maximum sampling factors across all frame components.
         let hMax = max(1, frameHeader.components.map { Int($0.horizontalSamplingFactor) }.max() ?? 1)
@@ -609,14 +617,23 @@ public struct JPEGLSDecoder: Sendable {
         // For each scan component, look up its sampling factors in the frame header and compute
         // its actual pixel dimensions.  For uniform images (all factors == 1) this reduces to the
         // full frame dimensions, preserving existing behaviour.
-        let frameCompByID = Dictionary(uniqueKeysWithValues: frameHeader.components.map { ($0.id, $0) })
+        // A repeated ID names no single component, so the scan must then list the frame's components in the same
+        // order, which maps them by position.
+        let frameComponents = frameHeader.components
+        let followsFrameOrder = scanHeader.components.map(\.id) == frameComponents.map(\.id)
+        guard followsFrameOrder || Set(frameComponents.map(\.id)).count == frameComponents.count else {
+            throw JPEGLSError.parameterMismatch(
+                reason: "Line-interleaved scan does not follow the frame order of its repeated component IDs"
+            )
+        }
         var compWidths:   [Int] = []
         var compHeights:  [Int] = []
         var compVFactors: [Int] = []
         for i in 0..<componentCount {
             let scanCompID = scanHeader.components[i].id
-            let h = frameCompByID[scanCompID].map { Int($0.horizontalSamplingFactor) } ?? 1
-            let v = frameCompByID[scanCompID].map { Int($0.verticalSamplingFactor) } ?? 1
+            let frameComponent = followsFrameOrder ? frameComponents[i] : frameComponents.first { $0.id == scanCompID }
+            let h = frameComponent.map { Int($0.horizontalSamplingFactor) } ?? 1
+            let v = frameComponent.map { Int($0.verticalSamplingFactor) } ?? 1
             compWidths.append((frameHeader.width  * h + hMax - 1) / hMax)
             compHeights.append((frameHeader.height * v + vMax - 1) / vMax)
             compVFactors.append(v)
@@ -718,7 +735,7 @@ public struct JPEGLSDecoder: Sendable {
     ) throws -> [MultiComponentImageData.ComponentData] {
         let reader = JPEGLSBitstreamReader(data: scanData)
         let componentCount = scanHeader.componentCount
-        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: scanHeader.near, bitsPerSample: frameHeader.bitsPerSample)
+        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: scanHeader.near)
 
         // Initialize pixel buffers for all components
         var componentPixels = (0..<componentCount).map { _ in
@@ -889,10 +906,9 @@ public struct JPEGLSDecoder: Sendable {
         height: Int,
         scanHeader: JPEGLSScanHeader,
         parameters: JPEGLSPresetParameters,
-        bitsPerSample: Int,
         restartInterval: Int = 0
     ) throws -> [[Int]] {
-        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: scanHeader.near, bitsPerSample: bitsPerSample)
+        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: scanHeader.near)
         let near = scanHeader.near
 
         if restartInterval > 0 && restartInterval < height {
@@ -1441,18 +1457,18 @@ public struct JPEGLSDecoder: Sendable {
 
     /// Compute the Golomb-Rice bit-range parameter (qbppBits) and LIMIT for a scan.
     ///
-    /// Per ITU-T.87 §4.4, LIMIT = 2 × (bpp + max(8, bpp)) where bpp is the
-    /// original bits per sample, and qbppBits = ⌈log₂(RANGE)⌉.
+    /// Per ITU-T.87 §4.4, LIMIT = 2 × (bpp + max(8, bpp)) where bpp is
+    /// max(2, ⌈log₂(MAXVAL + 1)⌉), which is less than the precision of the
+    /// frame when an LSE segment gives a smaller MAXVAL, and
+    /// qbppBits = ⌈log₂(RANGE)⌉.
     ///
     /// - Parameters:
     ///   - parameters: Preset coding parameters (MAXVAL, etc.)
     ///   - near: Near-lossless parameter (0 for lossless)
-    ///   - bitsPerSample: Original bits per sample from frame header
     /// - Returns: Tuple of (limit, qbppBits)
     private func computeGolombLimit(
         parameters: JPEGLSPresetParameters,
-        near: Int,
-        bitsPerSample: Int
+        near: Int
     ) -> (limit: Int, qbppBits: Int) {
         let range: Int
         if near == 0 {
@@ -1469,7 +1485,8 @@ public struct JPEGLSDecoder: Sendable {
             r >>= 1
         }
         qbppBits = max(qbppBits, 2)
-        let limit = 2 * (bitsPerSample + max(8, bitsPerSample))
+        let bpp = max(2, Int.bitWidth - parameters.maxValue.leadingZeroBitCount)
+        let limit = 2 * (bpp + max(8, bpp))
         return (limit, qbppBits)
     }
 

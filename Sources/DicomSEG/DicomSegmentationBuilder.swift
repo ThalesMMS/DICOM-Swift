@@ -19,6 +19,12 @@ import Foundation
 public enum DicomSegmentationBuilder {
     public static let labelMapSegmentationStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.66.7"
     public static let segmentationStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.66.4"
+
+    /// Whether a reference is to a segmentation, which one made from another cites beside its source images.
+    static func isSegmentation(sopClassUID: String?) -> Bool {
+        sopClassUID == segmentationStorageSOPClassUID || sopClassUID == labelMapSegmentationStorageSOPClassUID
+    }
+
     /// (113076, DCM, "Segmentation") and (121322, DCM, "Source image for image processing operation").
     package static let derivationCode = DicomCodedConcept(codeValue: "113076", codingSchemeDesignator: "DCM", codeMeaning: "Segmentation")
     package static let sourcePurposeCode = DicomCodedConcept(codeValue: "121322", codingSchemeDesignator: "DCM",
@@ -78,7 +84,7 @@ public enum DicomSegmentationBuilder {
         let isLabelmap = segmentation.segmentationType == .labelmap
         let bitsAllocated = segmentation.segmentationType == .binary ? 1 : (isLabelmap && labelmapNeedsSixteenBits(segmentation) ? 16 : 8)
         let highBit = bitsAllocated - 1
-        let now = currentDicomDateTime()
+        let now = DicomLocalDateTime.values()
         let dimensionUID = options.dimensionOrganizationUID ?? derivedUID(from: instanceUID, suffix: 1)
         let positions = distinctPositions(in: segmentation)
 
@@ -215,7 +221,7 @@ public enum DicomSegmentationBuilder {
     }
 
     /// C.12.2: the referenced instances of one series, from the options or from the frames when the
-    /// segmentation references a single series.
+    /// segmentation references a single series. A segmentation the frames derive from is of another one.
     private static func referencedSeriesDataSet(_ uid: String, segmentation: DicomSegmentation,
                                                 options: DicomSegmentationBuildOptions) -> DicomDataSet? {
         var references = (segmentation.referencedInstancesBySeries[uid] ?? options.referencedInstancesBySeries[uid] ?? []).filter {
@@ -226,6 +232,7 @@ public enum DicomSegmentationBuilder {
             var seen = Set<String>()
             for reference in segmentation.frames.flatMap(\.sourceImageReferences) {
                 guard let instance = reference.referencedSOPInstanceUID, reference.referencedSOPClassUID != nil,
+                      !isSegmentation(sopClassUID: reference.referencedSOPClassUID),
                       seen.insert(instance).inserted else { continue }
                 references.append(reference)
             }
@@ -249,18 +256,6 @@ public enum DicomSegmentationBuilder {
     private static func derivedUID(from uid: String, suffix: Int) -> String {
         let candidate = uid + "." + String(suffix)
         return candidate.utf8.count <= 64 ? candidate : DicomDataSetWriter.makeUID()
-    }
-
-    private static func currentDicomDateTime() -> (date: String, time: String) {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        // Content Date and Time are local time, as a DA and a TM without a Timezone Offset From UTC are read.
-        formatter.timeZone = .current
-        formatter.dateFormat = "yyyyMMdd"
-        let now = Date()
-        let date = formatter.string(from: now)
-        formatter.dateFormat = "HHmmss"
-        return (date, formatter.string(from: now))
     }
 
     private static func segmentDataSet(_ segment: DicomSegment, options: DicomSegmentationBuildOptions,
@@ -419,10 +414,7 @@ public enum DicomSegmentationBuilder {
     }
 
     private static func codedConceptDataSet(_ concept: DicomCodedConcept) -> DicomDataSet {
-        var elements = [
-            string(.codeValue, vr: .SH, concept.codeValue),
-            string(.codingSchemeDesignator, vr: .SH, concept.codingSchemeDesignator)
-        ]
+        var elements = concept.codeElements
         if let meaning = concept.codeMeaning {
             elements.append(string(.codeMeaning, vr: .LO, meaning))
         }
@@ -445,6 +437,12 @@ public enum DicomSegmentationBuilder {
                 tag: DicomTag.referencedFrameNumber.rawValue,
                 vr: .IS,
                 value: .strings(reference.referencedFrameNumbers.map(String.init))
+            ))
+        } else if isSegmentation(sopClassUID: reference.referencedSOPClassUID), !reference.referencedSegmentNumbers.isEmpty {
+            // Table 10-3: a reference to some segments of a segmentation names them when it names no frames.
+            elements.append(DicomDataElement(
+                tag: DicomTag.referencedSegmentNumber.rawValue, vr: .US,
+                value: .unsignedIntegers(reference.referencedSegmentNumbers.compactMap(UInt.init(exactly:)))
             ))
         }
         elements.append(sequence(0x0040A170, [codedConceptDataSet(reference.purposeOfReferenceCode ?? sourcePurposeCode)]))

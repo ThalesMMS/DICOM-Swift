@@ -45,13 +45,18 @@ public enum DicomInstanceValidator {
     /// SOP Classes whose applicable modules are all composed; declared optional content may still
     /// report explicit limitations. Listed in Docs/QA/SCConformanceCoverage.md with their evidence.
     /// The SOP Classes of `DicomQualifiedProfileCatalog`: their modules are composed on native transfer syntaxes and a
-    /// valid instance passes every non-operation layer; other SOP Classes keep the global `moduleRuleUnavailable`.
+    /// valid instance passes every non-operation layer. The other storage SOP Classes of PS3.4 are checked against
+    /// the generated PS3.3 tables (`DicomGeneratedIODRules`) and report `generatedModuleRule`; a SOP Class those
+    /// tables do not know keeps the global `moduleRuleUnavailable`.
     public static let qualifiedProfiles: Set<String> = Set(DicomQualifiedProfileCatalog.profiles.map(\.sopClassUID))
 
     /// Targets contain actual metadata keyed by SOP Instance UID; no network fetch or pixel decoding is performed.
+    /// `inheritedUIDs` are the UIDs of the study, series and instances a new object was made from: a leading zero in one
+    /// of them is a warning instead of an error, since the object has to repeat the UID as it is (issue #4191).
     public static func validate(_ data: Data, targets: [String: DicomDataSet] = [:],
                                 imageConditions: DicomCompositeImageModules.Conditions = .init(),
-                                limits: Limits = .init()) throws -> DicomValidationReport {
+                                limits: Limits = .init(),
+                                inheritedUIDs: Set<String> = []) throws -> DicomValidationReport {
         try Task.checkCancellation()
         var state = State(limits: limits)
         guard data.count <= limits.maximumObjectBytes else {
@@ -102,7 +107,8 @@ public enum DicomInstanceValidator {
             }
         }
         let parsed = try DicomEncodedDataSetValidator.validate(body, transferSyntax: bodySyntax,
-            limits: limits.parsing, maximumDiagnostics: max(1, limits.maximumDiagnostics - state.report.diagnostics.count))
+            limits: limits.parsing, maximumDiagnostics: max(1, limits.maximumDiagnostics - state.report.diagnostics.count),
+            inheritedUIDs: inheritedUIDs)
         state.merge(parsed.report)
         guard !state.stopped, let dataSet = parsed.dataSet else {
             state.record(.validationInterrupted, layer: .attributes, severity: .limitation)
@@ -125,9 +131,15 @@ public enum DicomInstanceValidator {
         }
         guard !state.stopped else { return state.report }
         let sop = dataSet.string(for: 0x00080016)
-        // Profiles outside `qualifiedProfiles` still have modules without composition.
+        // Profiles outside `qualifiedProfiles` have no composed modules: the generated PS3.3 tables apply where they
+        // know the SOP Class (Isis issue #3392), marked `generatedModuleRule`; the others keep the global limitation.
         if !qualifiedProfiles.contains(sop ?? "") {
-            state.record(.moduleRuleUnavailable, layer: .attributes, path: [.tag(0x00080016)], severity: .limitation)
+            if let sop, let generated = DicomGeneratedIODRules.validate(dataSet, sopClassUID: sop, limits: state.attributeLimits) {
+                state.merge(generated)
+                guard !state.stopped else { return state.report }
+            } else {
+                state.record(.moduleRuleUnavailable, layer: .attributes, path: [.tag(0x00080016)], severity: .limitation)
+            }
         }
         let multiframeVariant = sop.flatMap(DicomSCMultiframeModules.Variant.init(rawValue:))
         let enhancedProfile = sop.flatMap(DicomEnhancedImageModules.Profile.init(rawValue:))
@@ -141,6 +153,7 @@ public enum DicomInstanceValidator {
         case "1.2.840.10008.5.1.4.1.1.7": .secondaryCapture
         case "1.2.840.10008.5.1.4.1.1.1": .cr
         case "1.2.840.10008.5.1.4.1.1.6.1": .ultrasound
+        case DicomVLPhotographicImageModules.sopClassUID: .vlPhotographic
         default: enhancedProfile?.kind ?? (multiframeVariant == nil ? nil : .secondaryCaptureMultiframe)
         }
         let hasPixelData: DicomAttributeRule.Truth = parsed.pixelDataHeaders.contains { $0.path == [.tag(0x7FE00010)] }
@@ -174,6 +187,9 @@ public enum DicomInstanceValidator {
             if !state.stopped, imageKind.isSecondaryCapture {
                 state.merge(DicomSCImageModule.validate(dataSet, calibratedImage: imageConditions.calibratedImage,
                                                        limits: state.attributeLimits))
+            }
+            if !state.stopped, imageKind == .vlPhotographic {
+                state.merge(DicomVLPhotographicImageModules.validate(dataSet, conditions: imageConditions, limits: state.attributeLimits))
             }
             if !state.stopped, imageKind == .cr {
                 state.merge(DicomCRModules.validate(dataSet, calibratedImage: imageConditions.calibratedImage, limits: state.attributeLimits))
@@ -215,7 +231,7 @@ public enum DicomInstanceValidator {
             if !state.stopped, imageKind != .secondaryCaptureMultiframe, !imageKind.usesFunctionalGroups {
                 state.merge(DicomOverlayPlaneModule.validate(dataSet, limits: state.attributeLimits))
             }
-            if !state.stopped, enhancedProfile != .vlWholeSlideMicroscopy, imageKind == .secondaryCapture || imageKind == .ultrasound || multiframeVariant == .trueColor || imageKind == .enhancedCT
+            if !state.stopped, enhancedProfile != .vlWholeSlideMicroscopy, imageKind == .secondaryCapture || imageKind == .vlPhotographic || imageKind == .ultrasound || multiframeVariant == .trueColor || imageKind == .enhancedCT
                 || imageKind == .enhancedMR || imageKind == .segmentation || imageKind == .parametricMap {
                 state.merge(DicomICCProfileModule.validate(dataSet, limits: state.attributeLimits))
             }
@@ -531,9 +547,8 @@ public enum DicomInstanceValidator {
                 return
             }
             guard [DicomTransferSyntax.rleLossless, .deflatedImageFrameCompression,
-                   .encapsulatedUncompressedExplicitVRLittleEndian, .jpegBaseline, .jpegExtended, .jpegLossless,
-                   .jpegLosslessFirstOrder, .jpegLSLossless, .jpegLSNearLossless].contains(syntax)
-                || DicomJ2KFrameValidator.supported.contains(syntax) else {
+                   .encapsulatedUncompressedExplicitVRLittleEndian, .jpegLSLossless, .jpegLSNearLossless].contains(syntax)
+                || DicomJPEGFrameValidator.supported.contains(syntax) || DicomJ2KFrameValidator.supported.contains(syntax) else {
                 record(.codestreamRuleUnavailable, layer: .codestream, path: [.tag(0x7FE00010)], severity: .limitation)
                 record(.valueUnavailable, layer: .pixelsAndGeometry, path: [.tag(0x7FE00010)], severity: .limitation)
                 return

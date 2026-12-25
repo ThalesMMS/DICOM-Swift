@@ -11,6 +11,27 @@ import Foundation
 import simd
 
 extension DCMDecoder {
+    /// Red, Green and Blue Palette Color Lookup Table Data, whole and segmented.
+    private static let paletteDataTags: Set<Int> = [0x00281201, 0x00281202, 0x00281203, 0x00281221, 0x00281222, 0x00281223]
+
+    /// The elements of one US value whose handler reads those 2 bytes and gives a number.
+    private static let singleWordTags: Set<Int> = [
+        DicomTag.samplesPerPixel.rawValue, DicomTag.planarConfiguration.rawValue, DicomTag.rows.rawValue,
+        DicomTag.columns.rawValue, DicomTag.bitsAllocated.rawValue, DicomTag.pixelRepresentation.rawValue
+    ]
+
+    /// Whether an element keeps its source VR and bytes even though a handler supplies a formatted string: contextual
+    /// values, and what a rewrite of `dataSet` could not write from that string. Those are binary values (issue
+    /// #3012), the Palette Color tables, which are binary whatever VR the file gives them or omits and whose handler
+    /// only supplies their size (issue #4364), and a DS, which the writer may refuse to write but as its bytes (issue
+    /// #4417). Pixel Data is never captured.
+    private func keepsSourceBytes(of tag: Int, vr: DicomVR) -> Bool {
+        if DicomContextualVRResolver.needsContext(tag) || DicomPixelValueContext.discriminatorTags.contains(tag) { return true }
+        if Self.paletteDataTags.contains(tag) { return true }
+        if vr == .DS || vr == .implicitRaw, dict.vrCode(forTag: tag) == "DS" { return true }
+        return tag >> 16 != 0x7FE0 && [DicomVR.OB, .OW, .OL, .OF, .OD, .OV].contains(vr)
+    }
+
     /// Reads the next DICOM tag from the data stream and records whether endianness changed.
     ///
     /// Advances `location` via the internal `tagParser`. If the parser's detected endianness differs
@@ -110,7 +131,8 @@ extension DCMDecoder {
         var reader = initialReader
         // Reset some state to sane defaults
         tagMetadataCache.removeAll()
-        activeCharacterSet = .defaultCharacterSet
+        readsWholeDataSet = false
+        activeCharacterSet = assumedCharacterSet ?? .defaultCharacterSet
         isExplicitVRTransferSyntax = true
         bitDepth = 16
         compressedImage = false
@@ -141,6 +163,7 @@ extension DCMDecoder {
         var decodingTags = true
         var fileMetaEndOffset: Int?
         var tagCount = 0
+        var losesElements = false
         let maxTags = 10000  // Safety limit to prevent infinite loops
         func rebuildParserIfNeeded(afterEndiannessChange endiannessChanged: Bool) {
             guard endiannessChanged, let currentReader = self.reader else { return }
@@ -159,6 +182,7 @@ extension DCMDecoder {
                 logger.warning("Exceeded max tags at location \(location)")
                 // Don't set offset here - we're not at pixel data
                 // Let the end of function handle finding pixel data
+                losesElements = true
                 break
             }
 
@@ -172,12 +196,18 @@ extension DCMDecoder {
             let tag = parsedTag.tag
             guard let activeReader = self.reader else { return false }
             reader = activeReader
+            if tagParser?.elementLengthExceedsData == true { losesElements = true }
 
-            // Check for end of data or invalid tag
-            if tag < 0 || location >= dicomData.count {
+            // Check for end of data or invalid tag. A zero-length element that ends the file has its header
+            // complete and is kept (issue #3436).
+            let isEmptyLastElement = tag >= 0 && location == dicomData.count && tagParser?.currentElementLength == 0
+                && tagParser?.currentElementLengthIsUndefined == false && tagParser?.elementLengthExceedsData == false
+                && tag >> 16 != 0xFFFE
+            if tag < 0 || (location >= dicomData.count && !isEmptyLastElement) {
                 if offset == 0 {
                     offset = location
                 }
+                losesElements = true
                 break
             }
             if let parser = tagParser,
@@ -213,13 +243,10 @@ extension DCMDecoder {
                                                                littleEndian: littleEndian)
                     guard Int(declaredLength) <= dicomData.count - location else { return false }
                 }
-                // Keep source VR and bytes for contextual values, and for binary values such as the Palette Color
-                // LUT Data, even when a handler also supplies a formatted string: a rewrite of `dataSet` carries
-                // them (issue #3012). Pixel Data is never captured here.
-                if DicomContextualVRResolver.needsContext(tag) || DicomPixelValueContext.discriminatorTags.contains(tag)
-                    || (tag >> 16 != 0x7FE0 && [.OB, .OW, .OL, .OF, .OD, .OV].contains(parser.currentVR)) {
-                    tagMetadataCache[tag] = .init(tag: tag, offset: location, vr: parser.currentVR,
-                        elementLength: parser.currentElementLength)
+                let valueOffset = location, valueLength = parser.currentElementLength
+                // A US value of another length than 2, such as an empty one, is not what its handler's number says.
+                if keepsSourceBytes(of: tag, vr: parser.currentVR) || valueLength != 2 && Self.singleWordTags.contains(tag) {
+                    tagMetadataCache[tag] = .init(tag: tag, offset: valueOffset, vr: parser.currentVR, elementLength: valueLength)
                 }
                 // Tag has a registered handler - delegate processing
                 let shouldContinue = handler.handle(
@@ -244,6 +271,7 @@ extension DCMDecoder {
                         uid: context.transferSyntaxUID
                     )?.isExplicitVR ?? true
                 } else if tag == DicomTag.specificCharacterSet.rawValue {
+                    if let assumedCharacterSet { context.specificCharacterSet = assumedCharacterSet }
                     activeCharacterSet = context.specificCharacterSet
                     cachedInfo.removeAll()
                 }
@@ -251,13 +279,26 @@ extension DCMDecoder {
                 // Check if handler signaled to stop decoding (e.g., PixelDataTagHandler)
                 if !shouldContinue || context.shouldStopDecoding {
                     decodingTags = false
+                } else {
+                    // The next element starts where this value ends, whatever its handler read of it (issue #4386).
+                    location = valueOffset + valueLength
                 }
                 rebuildParserIfNeeded(afterEndiannessChange: parsedTag.endiannessChanged)
             } else {
                 // Lazy parsing optimization: Store tag metadata for deferred parsing
                 // instead of eagerly parsing all tags to strings. The tag value will
                 // be parsed on first access via info(for:) using parseTagOnDemand().
-                let metadataVR: DicomVR = isSequenceTag(tag, parser: parser) ? .SQ : parser.currentVR
+                // PS3.5 6.2.2: a value of undefined length whose VR the file does not give (Implicit VR, tag outside
+                // the dictionary) or gives as UN is a sequence, and under an explicit UN its items are encoded in
+                // Implicit VR Little Endian, whatever the transfer syntax (issue #3436).
+                let knownSequence = isSequenceTag(tag, parser: parser)
+                let inferredSequence = !knownSequence && parser.currentElementLengthIsUndefined
+                    && (parser.currentVR == .UN || parser.currentVR == .implicitRaw)
+                // The same holds for an element without a VR field in a stream read as explicit, as in a file whose
+                // File Meta names no transfer syntax.
+                let implicitValue = isExplicitVRTransferSyntax && tag >> 16 != 2
+                    && (parser.currentVR == .UN || parser.currentVR == .implicitRaw)
+                let metadataVR: DicomVR = knownSequence || inferredSequence ? .SQ : parser.currentVR
                 let metadataLength: Int
                 if metadataVR == .SQ, parser.currentElementLengthIsUndefined {
                     do {
@@ -271,8 +312,8 @@ extension DCMDecoder {
                             in: dicomData,
                             valueOffset: location,
                             end: dicomData.count,
-                            littleEndian: littleEndian,
-                            explicitVR: isExplicitVRTransferSyntax,
+                            littleEndian: implicitValue || littleEndian,
+                            explicitVR: !implicitValue && isExplicitVRTransferSyntax,
                             valueLengthLimit: valueLengthLimit
                         )
                         metadataLength = bounds.valueLength
@@ -280,7 +321,8 @@ extension DCMDecoder {
                             tag: tag,
                             offset: location,
                             vr: metadataVR,
-                            elementLength: metadataLength
+                            elementLength: metadataLength,
+                            valueIsImplicitVRLittleEndian: implicitValue
                         )
                         if !parsedTag.wasInSequence { tagMetadataCache[tag] = metadata }
                         location = bounds.endOffset
@@ -291,9 +333,20 @@ extension DCMDecoder {
                         throw CancellationError()
                     } catch {
                         try Task.checkCancellation()
+                        if inferredSequence {
+                            // Not a sequence after all: kept without a value and walked flat, as before.
+                            losesElements = true
+                            if !parsedTag.wasInSequence {
+                                tagMetadataCache[tag] = TagMetadata(tag: tag, offset: location, vr: parser.currentVR,
+                                                                    elementLength: 0)
+                            }
+                            rebuildParserIfNeeded(afterEndiannessChange: parsedTag.endiannessChanged)
+                            continue
+                        }
                         logger.warning(
                             "Failed to scan undefined-length sequence \(String(format: "%08X", tag)): \(error)"
                         )
+                        losesElements = true
                         break
                     }
                 } else {
@@ -303,7 +356,8 @@ extension DCMDecoder {
                     tag: tag,
                     offset: location,
                     vr: metadataVR,
-                    elementLength: metadataLength
+                    elementLength: metadataLength,
+                    valueIsImplicitVRLittleEndian: metadataVR == .SQ && implicitValue
                 )
                 // A sequence nested in one the walk entered flat is skipped whole, and is not a top-level element
                 // (issue #3362).
@@ -313,6 +367,8 @@ extension DCMDecoder {
                 rebuildParserIfNeeded(afterEndiannessChange: parsedTag.endiannessChanged)
             }
         }
+
+        readsWholeDataSet = !losesElements && location <= dicomData.count
 
         // Copy context values back to decoder properties
         width = context.width
@@ -396,6 +452,7 @@ extension DCMDecoder {
 
         // Ensure we have a valid pixel data offset.
         if offset == 0 {
+            if !requiresImage { return true }
             let sopClassUID = info(for: .sopClassUID)
                 .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0")))
             let modality = info(for: .modality)
@@ -481,8 +538,11 @@ extension DCMDecoder {
             return true
         }
         if littleEndian, available == packedBytes || available == packedBytes + packedBytes % 2 {
-            var unpacked = Data(capacity: offset + wordBytes)
-            unpacked.append(dicomData.prefix(offset))
+            // The value takes the length of its words, and the elements after it stay in the data (issue #4338).
+            guard let wordLength = UInt32(exactly: wordBytes) else { return true }
+            var unpacked = Data(capacity: dicomData.count - available + wordBytes)
+            unpacked.append(dicomData.prefix(offset - 4))
+            withUnsafeBytes(of: wordLength.littleEndian) { unpacked.append(contentsOf: $0) }
             dicomData.withUnsafeBytes { (source: UnsafeRawBufferPointer) in
                 for sample in 0..<samples {
                     // Two samples share three bytes: the first takes the low nibble of the middle byte.
@@ -495,6 +555,7 @@ extension DCMDecoder {
                     unpacked.append(UInt8(value >> 8))
                 }
             }
+            unpacked.append(dicomData.dropFirst(offset + available))
             dicomData = unpacked
             let unpackedReader = DCMBinaryReader(data: dicomData, littleEndian: littleEndian)
             reader = unpackedReader

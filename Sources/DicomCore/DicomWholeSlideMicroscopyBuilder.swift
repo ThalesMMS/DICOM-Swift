@@ -14,6 +14,8 @@ public enum DicomWholeSlideMicroscopyBuilder {
     public static let sopClassUID = "1.2.840.10008.5.1.4.1.1.77.1.6"
     public enum BuildError: Error, Equatable, Sendable {
         case invalidInput, invalidSource, unsupportedPixelLayout, incompleteRegion, pixelBytesChanged
+        /// The frames to copy would take `required` bytes of memory while the object is written.
+        case workingMemoryLimit(required: Int)
     }
     private typealias C = DicomRegistrationCoding
     private typealias Options = DicomWholeSlideMicroscopyBuildOptions
@@ -125,7 +127,7 @@ public enum DicomWholeSlideMicroscopyBuilder {
         }
         var data = DicomDataSet(elements: elements)
         if let derivation = o.derivation { data = hierarchy(data, derivation) }
-        return try pixels(data, frames: o.frames, syntax: o.transferSyntax, extended: o.extendedOffsetTable)
+        return try pixels(data, frames: FrameSource(o.frames), syntax: o.transferSyntax, extended: o.extendedOffsetTable)
     }
 
     public static func part10Data(from options: DicomWholeSlideMicroscopyBuildOptions) throws -> Data {
@@ -133,11 +135,16 @@ public enum DicomWholeSlideMicroscopyBuilder {
     }
 
     /// Re-emits the same frames with a new SOP Instance UID and optional non-pixel changes.
-    /// The closure may not alter the tile organization or pixel interpretation.
-    public static func rewrappedContainer(from source: Data, changes: (inout DicomDataSet) throws -> Void) throws -> Data {
+    /// The closure may not alter the tile organization or pixel interpretation, and its data set has no Pixel Data.
+    ///
+    /// The frames are read from `source` one at a time, so a mapped file is not copied. The object in memory and its
+    /// encoding take twice the bytes of the frames: above `maximumWorkingBytes` no frame is read and
+    /// `BuildError.workingMemoryLimit` is thrown.
+    public static func rewrappedContainer(from source: Data, maximumWorkingBytes: Int = .max,
+                                          changes: (inout DicomDataSet) throws -> Void) throws -> Data {
         let decoder = try DCMDecoder(data: source)
         guard decoder.wholeSlideMicroscopyMetadata != nil, let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) else { throw BuildError.invalidSource }
-        var data = decoder.dataSet
+        var data = decoder.dataSetWithoutPixelData
         let original = data
         try changes(&data)
         let protected = [0x00080016, 0x00080008, 0x00280002, 0x00280004, 0x00280006, 0x00280008, 0x00280010, 0x00280011,
@@ -146,18 +153,29 @@ public enum DicomWholeSlideMicroscopyBuilder {
             0x7FE00010, 0x7FE00001, 0x7FE00002]
         guard protected.allSatisfy({ data[$0] == original[$0] }),
               data.string(for: 0x00080018) != original.string(for: 0x00080018) else { throw BuildError.invalidInput }
-        let frames = try frameBytes(decoder)
+        let frames = try FrameSource(decoder)
+        try frames.checkWorkingBytes(maximumWorkingBytes)
         data = try pixels(data, frames: frames, syntax: syntax, extended: original.contains(0x7FE00001))
         let output = try DicomDataSetWriter.part10Data(from: data, options: .init(transferSyntax: syntax))
-        guard try frameBytes(DCMDecoder(data: output)) == frames else { throw BuildError.pixelBytesChanged }
+        guard try FrameSource(DCMDecoder(data: output)).holdsTheFrames(of: frames) else { throw BuildError.pixelBytesChanged }
         return output
     }
 
     /// Expands a zero-based half-open pixel rectangle outward to tiles, clipped at the matrix edge.
     /// A complete, unconcatenated TILED_FULL source is required; all paths and planes are copied.
+    ///
+    /// Only the frames of the region are read from `source`; `maximumWorkingBytes` is as in `rewrappedContainer`.
     public static func tileAlignedRegion(from source: Data, columns: Range<Int>, rows: Range<Int>,
-                                         sopInstanceUID: String, seriesInstanceUID: String) throws -> Data {
+                                         sopInstanceUID: String, seriesInstanceUID: String,
+                                         maximumWorkingBytes: Int = .max) throws -> Data {
         let decoder = try DCMDecoder(data: source)
+        return try tileAlignedRegion(of: decoder, frames: FrameSource(decoder), columns: columns, rows: rows,
+            sopInstanceUID: sopInstanceUID, seriesInstanceUID: seriesInstanceUID, maximumWorkingBytes: maximumWorkingBytes)
+    }
+
+    static func tileAlignedRegion(of decoder: DCMDecoder, frames: FrameSource, columns: Range<Int>, rows: Range<Int>,
+                                  sopInstanceUID: String, seriesInstanceUID: String,
+                                  maximumWorkingBytes: Int = .max) throws -> Data {
         guard let model = decoder.wholeSlideMicroscopyMetadata, model.dimensionOrganizationType == .tiledFull,
               model.imageType.flavor == .volume, model.concatenation == nil,
               let transform = model.slideCoordinateTransform, !columns.isEmpty, !rows.isEmpty,
@@ -172,9 +190,10 @@ public enum DicomWholeSlideMicroscopyBuilder {
         let expected = try product([(right - left - 1) / model.tileWidth + 1, (bottom - top - 1) / model.tileHeight + 1,
                                     model.totalPixelMatrixFocalPlanes ?? 1, model.opticalPaths.count])
         guard selected.count == expected else { throw BuildError.incompleteRegion }
-        let sourceFrames = try frameBytes(decoder)
-        let copied = selected.map { sourceFrames[$0.frameIndex] }
-        var data = decoder.dataSet
+        let copied = frames.selecting(selected.map(\.frameIndex))
+        try copied.checkWorkingBytes(maximumWorkingBytes)
+        let sourceData = decoder.dataSetWithoutPixelData
+        var data = sourceData
         let point = transform.slidePoint(forMatrixColumn: Double(left + 1), row: Double(top + 1))
         let type = ["DERIVED", "PRIMARY", "VOLUME", "NONE"]
         data = data.setting(C.text(0x00080018, .UI, sopInstanceUID)).setting(C.text(0x0020000E, .UI, seriesInstanceUID))
@@ -186,7 +205,7 @@ public enum DicomWholeSlideMicroscopyBuilder {
             .setting(C.text(0x00280008, .IS, String(copied.count)))
             .removing(0x52009230).removing(0x00209222).removing(0x00080019)
         let derivation = Options.Derivation(sourceSOPInstanceUID: model.sopInstanceUID,
-            sourceStudyInstanceUID: decoder.dataSet.string(for: 0x0020000D) ?? "", sourceSeriesInstanceUID: model.seriesUID,
+            sourceStudyInstanceUID: sourceData.string(for: 0x0020000D) ?? "", sourceSeriesInstanceUID: model.seriesUID,
             sourceFrames: selected.map { $0.frameIndex + 1 },
             code: .init(codeValue: "113085", codingSchemeDesignator: "DCM", codeMeaning: "Spatial resampling"))
         // CID 7203 permits the standard spatial resampling code for an extracted spatial region;
@@ -196,47 +215,101 @@ public enum DicomWholeSlideMicroscopyBuilder {
         shared = shared.setting(C.sequence(0x00400710, [.init(elements: [.init(tag: 0x00089007, vr: .CS, value: .strings(type))])]))
             .setting(try derivationElement(regionDerivation))
         data = hierarchy(data.setting(C.sequence(0x52009229, [shared])), regionDerivation)
-        data = try pixels(data, frames: copied, syntax: syntax, extended: decoder.dataSet.contains(0x7FE00001))
+        data = try pixels(data, frames: copied, syntax: syntax, extended: sourceData.contains(0x7FE00001))
         let output = try DicomDataSetWriter.part10Data(from: data, options: .init(transferSyntax: syntax))
-        guard try frameBytes(DCMDecoder(data: output)) == copied else { throw BuildError.pixelBytesChanged }
+        guard try FrameSource(DCMDecoder(data: output)).holdsTheFrames(of: copied) else { throw BuildError.pixelBytesChanged }
         return output
     }
 
     static func frameBytes(_ decoder: DCMDecoder) throws -> [Data] {
-        guard let model = decoder.wholeSlideMicroscopyMetadata else { throw BuildError.invalidSource }
-        if decoder.encapsulatedPixelDataDescriptor != nil {
-            let reader = try decoder.makeEncapsulatedPixelFrameReader()
-            try reader.validateDeclaredFrameCount()
-            return try (0..<model.frameCount).map { try reader.frameData(at: $0) }
+        let frames = try FrameSource(decoder)
+        return try (0..<frames.count).map { try frames.data($0) }
+    }
+
+    /// The frames of an object, read one at a time: those of a slide may not fit in memory together.
+    struct FrameSource {
+        let count: Int
+        let byteCount: (Int) throws -> Int
+        var data: (Int) throws -> Data
+
+        init(_ frames: [Data]) {
+            count = frames.count
+            byteCount = { frames[$0].count }
+            data = { frames[$0] }
         }
-        return try (0..<model.frameCount).map {
-            guard let frame = decoder.getFrame($0) else { throw BuildError.invalidSource }; return frame.data
+
+        init(_ decoder: DCMDecoder) throws {
+            guard let model = decoder.wholeSlideMicroscopyMetadata else { throw BuildError.invalidSource }
+            count = model.frameCount
+            if decoder.encapsulatedPixelDataDescriptor != nil {
+                let reader = try decoder.makeEncapsulatedPixelFrameReader()
+                try reader.validateDeclaredFrameCount()
+                byteCount = { index in
+                    guard let fragments = reader.descriptor.fragmentIndexes(forFrame: index) else { throw BuildError.invalidSource }
+                    return fragments.reduce(0) { $0 + reader.descriptor.fragments[$1].length }
+                }
+                data = { try reader.frameData(at: $0) }
+            } else {
+                // The last frame answers for all: a count the Pixel Data does not hold is refused before any copy.
+                guard decoder.getFrame(count - 1) != nil else { throw BuildError.invalidSource }
+                let size = try DicomWholeSlideMicroscopyBuilder.product([model.tileWidth, model.tileHeight,
+                    model.samplesPerPixel ?? 0, (model.bitsAllocated ?? 0) / 8])
+                byteCount = { _ in size }
+                data = { index in
+                    guard let frame = decoder.getFrame(index) else { throw BuildError.invalidSource }
+                    return frame.data
+                }
+            }
+        }
+
+        private init(count: Int, byteCount: @escaping (Int) throws -> Int, data: @escaping (Int) throws -> Data) {
+            self.count = count
+            self.byteCount = byteCount
+            self.data = data
+        }
+
+        func selecting(_ indices: [Int]) -> FrameSource {
+            let source = self
+            return FrameSource(count: indices.count, byteCount: { try source.byteCount(indices[$0]) },
+                               data: { try source.data(indices[$0]) })
+        }
+
+        /// Pixel Data and the encoded object hold the frames once each.
+        func checkWorkingBytes(_ limit: Int) throws {
+            let required = try (0..<count).reduce(0) { try $0 + byteCount($1) } * 2
+            guard required <= limit else { throw BuildError.workingMemoryLimit(required: required) }
+        }
+
+        func holdsTheFrames(of other: FrameSource) throws -> Bool {
+            guard count == other.count else { return false }
+            return try (0..<count).allSatisfy { try data($0) == other.data($0) }
         }
     }
 
-    static func pixels(_ data: DicomDataSet, frames: [Data], syntax: DicomTransferSyntax, extended: Bool) throws -> DicomDataSet {
-        guard !frames.isEmpty else { throw BuildError.invalidInput }
+    static func pixels(_ data: DicomDataSet, frames: FrameSource, syntax: DicomTransferSyntax, extended: Bool) throws -> DicomDataSet {
+        guard frames.count > 0 else { throw BuildError.invalidInput }
+        let lengths = try (0..<frames.count).map { try frames.byteCount($0) }
         var result = data.removing(0x7FE00001).removing(0x7FE00002).removing(0x7FE00010)
         let bytes: Data
         if syntax == .explicitVRLittleEndian {
             let size = try product([data.int(for: 0x00280010) ?? 0, data.int(for: 0x00280011) ?? 0,
                                     data.int(for: 0x00280002) ?? 0, (data.int(for: 0x00280100) ?? 0) / 8])
-            guard frames.allSatisfy({ $0.count == size }) else { throw BuildError.invalidInput }
-            bytes = frames.reduce(into: Data()) { $0.append($1) }
+            guard lengths.allSatisfy({ $0 == size }) else { throw BuildError.invalidInput }
+            bytes = try (0..<frames.count).reduce(into: Data(capacity: size * frames.count)) { $0.append(try frames.data($1)) }
         } else {
             guard syntax.writeSupport.status == .encapsulatedPassThrough,
-                  frames.allSatisfy({ !$0.isEmpty && $0.count.isMultiple(of: 2) && $0.count <= Int(UInt32.max) })
+                  lengths.allSatisfy({ $0 > 0 && $0.isMultiple(of: 2) && $0 <= Int(UInt32.max) })
             else { throw BuildError.unsupportedPixelLayout }
             var offsets: [UInt64] = [], offset: UInt64 = 0
-            for frame in frames { offsets.append(offset); offset += UInt64(frame.count) + 8 }
+            for length in lengths { offsets.append(offset); offset += UInt64(length) + 8 }
             let useExtended = extended || offset > UInt64(UInt32.max)
-            var payload = Data()
+            var payload = Data(capacity: Int(offset) + 4 * frames.count + 16)
             appendItem(useExtended ? Data() : offsets.reduce(into: Data()) { appendLE(UInt32($1), to: &$0) }, to: &payload)
-            for frame in frames { appendItem(frame, to: &payload) }
+            for index in 0..<frames.count { appendItem(try frames.data(index), to: &payload) }
             payload.append(contentsOf: [0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0])
             if useExtended {
                 result = result.setting(.init(tag: 0x7FE00001, vr: .OV, value: .bytes(offsets.reduce(into: Data()) { appendLE($1, to: &$0) })))
-                    .setting(.init(tag: 0x7FE00002, vr: .OV, value: .bytes(frames.reduce(into: Data()) { appendLE(UInt64($1.count), to: &$0) })))
+                    .setting(.init(tag: 0x7FE00002, vr: .OV, value: .bytes(lengths.reduce(into: Data()) { appendLE(UInt64($1), to: &$0) })))
             }
             bytes = payload
         }

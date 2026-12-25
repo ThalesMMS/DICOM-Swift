@@ -57,18 +57,20 @@ public struct DicomMediaAttachmentType2Attributes: Equatable, Sendable {
         self.manufacturer = manufacturer
     }
 
-    /// Copies the Type 2 patient and study values from a decoded source instance.
+    /// Copies the Type 2 patient and study values from a decoded source instance. What a new object cannot hold is left
+    /// empty, never shortened: a Patient's Sex other than M, F and O, an identifier longer than its attribute and a
+    /// date that is not one. An older date (`1998.01.02`) is converted, and only a name is shortened.
     public init(from decoder: DCMDecoder, manufacturer: String) {
         self.init(
-            patientName: decoder.info(for: .patientName),
-            patientID: decoder.info(for: .patientID),
-            patientBirthDate: decoder.info(for: 0x0010_0030),
-            patientSex: decoder.info(for: .patientSex),
-            studyDate: decoder.info(for: .studyDate),
-            studyTime: decoder.info(for: .studyTime),
-            referringPhysicianName: decoder.info(for: .referringPhysicianName),
-            studyID: decoder.info(for: .studyID),
-            accessionNumber: decoder.info(for: .accessionNumber),
+            patientName: DicomInheritedIdentification.personName(decoder.info(for: .patientName)),
+            patientID: DicomInheritedIdentification.longIdentifier(decoder.info(for: .patientID)),
+            patientBirthDate: DicomInheritedIdentification.date(decoder.info(for: 0x0010_0030)),
+            patientSex: PatientSex.writableValue(from: decoder.info(for: .patientSex)),
+            studyDate: DicomInheritedIdentification.date(decoder.info(for: .studyDate)),
+            studyTime: DicomInheritedIdentification.time(decoder.info(for: .studyTime)),
+            referringPhysicianName: DicomInheritedIdentification.personName(decoder.info(for: .referringPhysicianName)),
+            studyID: DicomInheritedIdentification.shortIdentifier(decoder.info(for: .studyID)),
+            accessionNumber: DicomInheritedIdentification.shortIdentifier(decoder.info(for: .accessionNumber)),
             manufacturer: manufacturer
         )
     }

@@ -506,6 +506,49 @@ final class DicomParametricMapTests: XCTestCase {
         }
     }
 
+    func test_frames_read_one_at_a_time_equal_the_frames_of_the_whole_map() throws {
+        let values: [Double] = [1, .nan, 3, 4, 11, 6]
+        for doublePrecision in [false, true] {
+            var elements = baseElements(rows: 1, columns: 2, bitsAllocated: doublePrecision ? 64 : 32, frames: 3)
+            elements.append(sequence(.realWorldValueMappingSequence, [ratioMap(doubleFirst: 0, doubleLast: 10)]))
+            elements.append(DicomDataElement(
+                tag: doublePrecision ? DicomTag.doubleFloatPixelData.rawValue : DicomTag.floatPixelData.rawValue,
+                vr: doublePrecision ? .OD : .OF, value: .floats(values)
+            ))
+            let decoder = try open(dataSet: DicomDataSet(elements: elements))
+            let map = try decoder.decodeParametricMap()
+
+            var visited: [DicomParametricMapFrame] = []
+            try decoder.forEachParametricMapFrame { visited.append($0) }
+            let single = try map.frames.indices.compactMap { try decoder.decodeParametricMapFrame(at: $0) }
+
+            for frames in [visited, single] {
+                XCTAssertEqual(frames.map(\.index), [0, 1, 2])
+                XCTAssertEqual(frames.map(\.pixelValidity), map.frames.map(\.pixelValidity))
+                XCTAssertEqual(frames.map(\.units), map.frames.map(\.units))
+                // NaN is not equal to itself, so the exact values are compared as bits.
+                XCTAssertEqual(
+                    frames.map { ($0.physicalValues ?? []).map(\.bitPattern) },
+                    map.frames.map { ($0.physicalValues ?? []).map(\.bitPattern) }
+                )
+            }
+            XCTAssertEqual(single[2].physicalValue(atPixelIndex: 1), 13)
+            XCTAssertNil(try decoder.decodeParametricMapFrame(at: 3))
+        }
+    }
+
+    func test_frames_read_one_at_a_time_end_with_the_refusal_of_the_whole_map() throws {
+        let decoder = try open(dataSet: floatMapDataSet(scalarValues: [.nan, .infinity], rows: 1, columns: 2))
+        var visited = 0
+        XCTAssertThrowsError(try decoder.forEachParametricMapFrame { _ in visited += 1 }) { error in
+            guard case .allPixelsInvalid(let counts)? = (error as? DicomParametricMapDecodeError)?.reason else {
+                return XCTFail("\(error)")
+            }
+            XCTAssertEqual(counts.totalCount, 2)
+        }
+        XCTAssertEqual(visited, 1)
+    }
+
     func test_validity_counts_merge_and_diagnostics_carry_no_phi() {
         let first = DicomParametricMapValidityCounts(validity: [.valid, .notANumber, .padding])
         let second = DicomParametricMapValidityCounts(validity: [.valid, .valid, .padding])
@@ -521,6 +564,73 @@ final class DicomParametricMapTests: XCTestCase {
     }
 
     // MARK: - Fixture helpers (issue #1875)
+
+    // MARK: - Encapsulated Pixel Data (Isis-DICOM-Viewer #4315)
+
+    private func integerMapData(signed: Bool) throws -> Data {
+        // Noise in every frame, so that a run-length copy is not shorter than the samples.
+        let rows = 16, columns = 16, frames = 3
+        var state: UInt32 = 7
+        let stored = (0..<rows * columns * frames).map { index -> UInt16 in
+            guard index % 11 != 0 else { return signed ? UInt16(bitPattern: -32768) : 65_535 }
+            state = state &* 1_664_525 &+ 1_013_904_223
+            return UInt16(truncatingIfNeeded: state >> 16)
+        }
+        var elements = baseElements(rows: rows, columns: columns, bitsAllocated: 16, frames: frames)
+        elements += [
+            us(.bitsStored, 16), us(.highBit, 15), us(.pixelRepresentation, signed ? 1 : 0),
+            signed
+                ? DicomDataElement(tag: DicomTag.pixelPaddingValue.rawValue, vr: .SS, value: .signedIntegers([-32768]))
+                : us(.pixelPaddingValue, 65_535),
+            sequence(.realWorldValueMappingSequence, [ratioMap(doubleFirst: -30_000, doubleLast: 60_000)]),
+            bytes(.pixelData, vr: .OW, uint16Data(stored))
+        ]
+        return try DicomDataSetWriter.part10Data(
+            from: DicomDataSet(elements: elements),
+            options: DicomPart10WriterOptions(mediaStorageSOPClassUID: DicomParametricMap.storageSOPClassUID)
+        )
+    }
+
+    func test_encapsulatedIntegerMap_hasTheValuesOfItsNativeTwin() async throws {
+        for signed in [false, true] {
+            let native = try integerMapData(signed: signed)
+            let expected = try DCMDecoder(data: native).decodeParametricMap()
+            XCTAssertEqual(expected.frames.count, 3)
+            XCTAssertGreaterThan(expected.validityCounts.validCount, 0)
+            XCTAssertGreaterThan(expected.validityCounts.invalidCount, 0)
+            for syntax in [DicomTransferSyntax.rleLossless, .jpegLSLossless, .encapsulatedUncompressedExplicitVRLittleEndian] {
+                // JPEG-LS with an intent takes the library's own encoder.
+                let encapsulated = syntax == .jpegLSLossless
+                    ? try await DicomTranscoder().transcode(native, to: syntax, intent: .reversible)
+                    : try DicomTranscoder().transcode(native, to: syntax)
+                let decoder = try DCMDecoder(data: encapsulated)
+                XCTAssertEqual(decoder.info(for: .transferSyntaxUID), syntax.rawValue)
+                let map = try decoder.decodeParametricMap()
+                XCTAssertEqual(map.pixelPadding, expected.pixelPadding, "\(syntax) signed \(signed)")
+                XCTAssertEqual(map.frames.count, expected.frames.count)
+                for (frame, twin) in zip(map.frames, expected.frames) {
+                    let name = "\(syntax) signed \(signed) frame \(twin.index)"
+                    XCTAssertEqual(frame.scalarValues, twin.scalarValues, name)
+                    XCTAssertEqual(frame.pixelValidity, twin.pixelValidity, name)
+                    XCTAssertEqual(frame.units, twin.units, name)
+                    XCTAssertEqual(frame.physicalValues?.map(\.bitPattern), twin.physicalValues?.map(\.bitPattern), name)
+                }
+            }
+        }
+    }
+
+    func test_encapsulatedIntegerMap_withAFrameThatCannotBeDecoded_isRefused() throws {
+        var data = try DicomTranscoder().transcode(integerMapData(signed: false), to: .rleLossless)
+        XCTAssertNoThrow(try DCMDecoder(data: data).decodeParametricMap())
+        // The number of segments of the last frame's RLE header: two segments, the first at byte 64. The header has room for 15.
+        let header = Data([2, 0, 0, 0, 64, 0, 0, 0])
+        let last = try XCTUnwrap(data.range(of: header, options: .backwards))
+        data.replaceSubrange(last.lowerBound..<last.lowerBound + 1, with: [16])
+
+        XCTAssertThrowsError(try DCMDecoder(data: data).decodeParametricMap()) {
+            XCTAssertEqual(($0 as? DicomParametricMapDecodeError)?.reason, .unreadablePixelPayload)
+        }
+    }
 
     private var ratioUnits: DicomCodedConcept {
         DicomCodedConcept(codeValue: "{ratio}", codingSchemeDesignator: "UCUM", codeMeaning: "ratio")

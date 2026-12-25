@@ -232,6 +232,22 @@ final class CLIParityLibraryTests: XCTestCase {
         }
     }
 
+    func test_structuredReportRenderer_nonFiniteNumber_doesNotLoseTheJSONReport() throws {
+        for (value, expected) in [(Double.nan, "nan"), (.infinity, "inf"), (-.infinity, "-inf")] {
+            let document = DicomSRDocument(
+                sopClassUID: DicomSRDocument.enhancedSRStorageSOPClassUID,
+                sopInstanceUID: "2.25.2365100",
+                root: .init(valueType: "CONTAINER", children: [
+                    .init(valueType: "NUM", numericValue: value), .init(valueType: "TEXT", textValue: "Stable"),
+                ])
+            )
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: try DicomStructuredReportRenderer.jsonData(document)) as? [String: Any])
+            let children = try XCTUnwrap((json["root"] as? [String: Any])?["children"] as? [[String: Any]])
+            XCTAssertEqual(children[0]["numeric"] as? String, expected)
+            XCTAssertEqual(children[1]["text"] as? String, "Stable")
+        }
+    }
+
     // MARK: study organizer
 
     func test_contactSheet_nonPositiveColumns_throwBeforeRendering() {

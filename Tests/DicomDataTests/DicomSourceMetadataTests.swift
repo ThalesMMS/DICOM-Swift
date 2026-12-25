@@ -51,6 +51,83 @@ final class DicomSourceMetadataTests: XCTestCase {
         XCTAssertLessThan(metrics.receivedBytes, 200)
     }
 
+    /// Issue #4418: a display read leaves the large values no frame needs in the source, says where they are, and reads
+    /// everything else as the full read does.
+    func test_displayRead_omitsOnlyTheLargeValuesNoFrameNeeds() async throws {
+        let large = Data(repeating: 0x5A, count: 2 * 1024 * 1024)
+        func encoded(_ elements: [DicomDataElement]) throws -> Data { try DicomDataSetWriter.dataSetData(from: .init(elements: elements)) }
+        /// (0029,`element`) SQ of undefined length with one item of undefined length around `value`.
+        func undefinedSequence(_ element: UInt8, _ value: Data) throws -> Data {
+            var data = Data([0x29, 0, element, 0x10, 0x53, 0x51, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF])
+            data.append(contentsOf: [0xFE, 0xFF, 0, 0xE0, 0xFF, 0xFF, 0xFF, 0xFF])
+            data.append(try encoded([.init(tag: 0x0009_1001, vr: .OB, value: .bytes(value))]))
+            data.append(contentsOf: [0xFE, 0xFF, 0x0D, 0xE0, 0, 0, 0, 0])
+            data.append(contentsOf: [0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0])
+            return data
+        }
+        var dataSet = try encoded([
+            .init(tag: DicomTag.seriesDescription.rawValue, vr: .LO, value: .strings(["DISPLAY"])),
+            .init(tag: 0x0009_0010, vr: .LO, value: .strings(["ISIX TEST"])),
+            .init(tag: 0x0009_1001, vr: .OB, value: .bytes(Data([1, 2]))),
+            .init(tag: 0x0009_1002, vr: .UN, value: .bytes(large)),
+            .init(tag: 0x0028_1201, vr: .OW, value: .bytes(large)),
+            .init(tag: 0x0028_2000, vr: .OB, value: .bytes(large)),
+            .init(tag: 0x0029_0010, vr: .LO, value: .strings(["ISIX TEST"]))
+        ])
+        dataSet.append(try undefinedSequence(1, Data([3, 4])))
+        dataSet.append(try undefinedSequence(2, large))
+        dataSet.append(try encoded([
+            .init(tag: 0x0042_0011, vr: .OB, value: .bytes(large)),
+            .init(tag: 0x6000_3000, vr: .OW, value: .bytes(large)),
+            .init(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(Data([9, 9]))),
+            .init(tag: 0x7FE1_0010, vr: .LO, value: .strings(["ISIX TEST"])),
+            .init(tag: 0x7FE1_1001, vr: .OB, value: .bytes(large)),
+            .init(tag: 0xFFFC_FFFC, vr: .OB, value: .bytes(Data([1, 2])))
+        ]))
+        let part10 = try DicomDataSetWriter.part10Data(fromEncodedDataSet: dataSet, transferSyntax: .explicitVRLittleEndian,
+                                                      mediaStorageSOPClassUID: "1.2.840.10008.5.1.4.1.1.7",
+                                                      mediaStorageSOPInstanceUID: "2.25.4418001")
+        let omitted = [0x0009_1002, 0x0029_1002, 0x0042_0011, 0x7FE1_1001]
+        for (label, source) in [("memory", DicomByteSource(data: part10)), ("remote", try Self.remote(part10))] {
+            let full = try await DicomSourceMetadata.readPart10(from: source)
+            let display = try await DicomSourceMetadata.readPart10ForDisplay(from: source)
+            XCTAssertTrue(full.omittedElements.isEmpty, label)
+            XCTAssertEqual(display.omittedElements.map(\.tag), omitted, label)
+            var expected = full.dataSet
+            for tag in omitted { expected.remove(tag) }
+            XCTAssertEqual(display.dataSet, expected, label)
+            XCTAssertEqual(display.pixelDataRange, full.pixelDataRange, label)
+            XCTAssertLessThan(display.metadataCopiedBytes, 3 * large.count + 4096, label)
+            for element in display.omittedElements where element.vr != .SQ {
+                XCTAssertEqual(part10[element.valueRange], large, "\(label) \(String(element.tag, radix: 16))")
+            }
+        }
+    }
+
+    func test_displayRead_beyondItsCeiling_isRefused() async throws {
+        let part10 = try DicomDataSetWriter.part10Data(from: .init(elements: [
+            .init(tag: DicomTag.sopClassUID.rawValue, vr: .UI, value: .strings(["1.2.840.10008.5.1.4.1.1.7"])),
+            .init(tag: DicomTag.sopInstanceUID.rawValue, vr: .UI, value: .strings(["2.25.4418002"])),
+            .init(tag: 0x0028_2000, vr: .OB, value: .bytes(Data(count: 2 * 1024 * 1024)))
+        ]))
+        do {
+            _ = try await DicomSourceMetadata.readPart10ForDisplay(from: DicomByteSource(data: part10),
+                                                                   maximumMetadataBytes: 1024 * 1024)
+            XCTFail("Metadata ceiling ignored")
+        } catch {
+            XCTAssertEqual(error as? DicomSourceMetadata.Failure, .metadataLimit)
+        }
+    }
+
+    /// A range-capable remote source over `data`: it serves no block, so its scan reads element by element.
+    private static func remote(_ data: Data) throws -> DicomByteSource {
+        try DicomByteSource(remote: DicomByteRangeTransport { request in
+            let range = request.range
+            return .init(status: 206, contentRange: "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(data.count)",
+                         entityTag: "\"display\"", body: data.subdata(in: range))
+        }, count: data.count, entityTag: "\"display\"")
+    }
+
     func test_undefinedSequencesAndEncapsulation_preserveMetadataAndSkipEveryFragment() async throws {
         var encoded = Data([0x08, 0, 0x15, 0x11, 0x53, 0x51, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF])
         encoded.append(contentsOf: [0xFE, 0xFF, 0, 0xE0, 0xFF, 0xFF, 0xFF, 0xFF])
@@ -86,6 +163,32 @@ final class DicomSourceMetadataTests: XCTestCase {
             XCTFail("Item budget ignored")
         } catch {
             XCTAssertEqual(error as? DicomDataSetParseError, .maximumItemCountExceeded(limit: 1))
+        }
+    }
+
+    /// Issue #4752: the scan counted items and delimiters as elements, so it refused a data set the parser reads.
+    func test_elementBudget_isCountedAsTheDataSetParserCountsIt() async throws {
+        let item = Data([0xFE, 0xFF, 0, 0xE0, 0xFF, 0xFF, 0xFF, 0xFF])
+            + (try DicomDataSetWriter.dataSetData(from: .init(elements: [
+                .init(tag: DicomTag.seriesDescription.rawValue, vr: .LO, value: .strings(["TILE"]))
+            ])))
+            + Data([0xFE, 0xFF, 0x0D, 0xE0, 0, 0, 0, 0])
+        var encoded = Data([0x08, 0, 0x15, 0x11, 0x53, 0x51, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF])
+        for _ in 0..<20 { encoded.append(item) }
+        encoded.append(contentsOf: [0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0])
+        let part10 = try DicomDataSetWriter.part10Data(fromEncodedDataSet: encoded, transferSyntax: .explicitVRLittleEndian,
+                                                      mediaStorageSOPClassUID: "1.2.840.10008.5.1.4.1.1.77.1.6",
+                                                      mediaStorageSOPInstanceUID: "2.25.4752001")
+        // The sequence and one element in each of its items.
+        let exact = DicomDataSetParseLimits(maximumSequenceDepth: 1, maximumElementCount: 21, maximumItemCount: 20)
+        let metadata = try await DicomSourceMetadata.readPart10(from: DicomByteSource(data: part10), limits: exact)
+        XCTAssertEqual(metadata.dataSet, try DicomDataSetParser.dataSet(from: encoded, limits: exact))
+        do {
+            _ = try await DicomSourceMetadata.readPart10(from: DicomByteSource(data: part10),
+                limits: .init(maximumSequenceDepth: 1, maximumElementCount: 20, maximumItemCount: 20))
+            XCTFail("Element budget ignored")
+        } catch {
+            XCTAssertEqual(error as? DicomDataSetParseError, .maximumElementCountExceeded(limit: 20))
         }
     }
 

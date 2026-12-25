@@ -270,6 +270,9 @@ public struct J2KMCTConfiguration: Sendable {
 /// This configuration controls how multi-component transforms are applied
 /// during encoding, including adaptive selection, per-tile configuration,
 /// and integration with other Part 2 features.
+///
+/// The encoder writes the marker segments of an array-based transformation of an image in one tile. It refuses the
+/// others with ``J2KError/notImplemented(_:)``.
 public struct J2KMCTEncodingConfiguration: Sendable, Equatable {
     /// MCT mode
     public enum Mode: Sendable, Equatable {

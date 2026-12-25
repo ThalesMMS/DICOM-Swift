@@ -30,6 +30,8 @@ public enum DicomCompositeImageModules {
         /// Waveforms (A.34): General Series with the IOD's modality, no image modules. Encapsulated documents
         /// (A.45): Encapsulated Document Series replaces General Series.
         case waveform, encapsulatedDocument
+        /// VL Photographic Image (A.32.4): a single frame with the VL Image module and no image plane.
+        case vlPhotographic
 
         public var isEnhanced: Bool { self == .enhancedCT || self == .enhancedMR || self == .enhancedXA }
         /// IODs whose frames are described by Multi-frame Functional Groups rather than root image modules.

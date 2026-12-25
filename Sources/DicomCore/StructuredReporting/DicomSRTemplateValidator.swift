@@ -13,22 +13,22 @@ import Foundation
 public enum DicomSRTemplateValidator {
     public static func validate(
         _ document: DicomSRDocument, template: String? = nil,
-        supportMatrix: DicomSRSupportMatrix = .standard
+        supportMatrix: DicomSRSupportMatrix = .standard, terminology: DicomTerminology = .standard
     ) -> DicomSRTemplateValidationResult {
-        let engine = Engine(document: document, supportMatrix: supportMatrix)
+        let engine = Engine(document: document, supportMatrix: supportMatrix, terminology: terminology)
         let identifier = template ?? document.templateIdentifier
         guard let identifier, let definition = DicomSRTemplateRegistry.definition(for: identifier) else {
             engine.emit(.templateUnknown, tid: identifier ?? "", row: "", path: [])
             return engine.result
         }
-        return validate(document, definition: definition, supportMatrix: supportMatrix)
+        return validate(document, definition: definition, supportMatrix: supportMatrix, terminology: terminology)
     }
 
     public static func validate(
         _ document: DicomSRDocument, definition: DicomSRTemplateDefinition,
-        supportMatrix: DicomSRSupportMatrix = .standard
+        supportMatrix: DicomSRSupportMatrix = .standard, terminology: DicomTerminology = .standard
     ) -> DicomSRTemplateValidationResult {
-        let engine = Engine(document: document, supportMatrix: supportMatrix)
+        let engine = Engine(document: document, supportMatrix: supportMatrix, terminology: terminology)
         let containsRoot = definition.rows.first?.valueType == .value("CONTAINER")
         let items: [(DicomSRContentItem, [Int])]
         if !containsRoot && document.root.valueType == "CONTAINER" {
@@ -95,10 +95,12 @@ public enum DicomSRTemplateValidator {
     private final class Engine {
         let document: DicomSRDocument
         let supportMatrix: DicomSRSupportMatrix
+        let terminology: DicomTerminology
         var result = DicomSRTemplateValidationResult()
-        init(document: DicomSRDocument, supportMatrix: DicomSRSupportMatrix) {
+        init(document: DicomSRDocument, supportMatrix: DicomSRSupportMatrix, terminology: DicomTerminology) {
             self.document = document
             self.supportMatrix = supportMatrix
+            self.terminology = terminology
         }
 
         private var work: [(Engine) -> Void] = []
@@ -113,7 +115,7 @@ public enum DicomSRTemplateValidator {
             switch kind {
             case .templateUnknown, .contextGroupNotChecked, .customConditionNotEvaluated:
                 if !result.limitations.contains(diagnostic) { result.limitations.append(diagnostic) }
-            case .definedTermSubstituted, .extraItem: result.informational.append(diagnostic)
+            case .definedTermSubstituted, .extraItem, .contextGroupValueNotListed: result.informational.append(diagnostic)
             default: result.errors.append(diagnostic)
             }
         }
@@ -508,10 +510,11 @@ public enum DicomSRTemplateValidator {
             if case .definedTerm(let code) = c.row.concept, !same(item.conceptName, code) {
                 emit(.definedTermSubstituted, tid: c.definition.identifier, row: c.row.id, path: path)
             }
-            var group: Bool = false
-            if case .contextGroup = c.row.concept { group = true }
-            if case .parameter(let name) = c.row.concept, case .contextGroup = bound(.parameter(name), c.bindings) {
-                group = true
+            // (context group, the code of the item it constrains): the concept name, or the value of the row.
+            var groups: [(String, DicomCodedConcept?)] = []
+            if case .contextGroup(let cid) = c.row.concept { groups.append((cid, item.conceptName)) }
+            if case .parameter(let name) = c.row.concept, case .contextGroup(let cid) = bound(.parameter(name), c.bindings) {
+                groups.append((cid, item.conceptName))
             }
             switch bound(c.row.valueSet, c.bindings) {
             case .units(let code):
@@ -526,10 +529,19 @@ public enum DicomSRTemplateValidator {
                 if item.valueType == "CODE", !codes.contains(where: { same(item.codeValue, $0) }) {
                     emit(.definedTermSubstituted, tid: c.definition.identifier, row: c.row.id, path: path)
                 }
-            case .contextGroup: group = true
+            case .contextGroup(let cid): groups.append((cid, item.valueType == "NUM" ? item.measurementUnits : item.codeValue))
             default: break
             }
-            if group { emit(.contextGroupNotChecked, tid: c.definition.identifier, row: c.row.id, path: path) }
+            for (cid, code) in groups {
+                // The rows do not say whether a group is baseline or defined, so a value outside it is reported, never refused.
+                guard let code, let listed = Int(cid).flatMap({
+                    terminology.contains(scheme: code.codingSchemeDesignator, value: code.codeValue, inContextGroup: $0)
+                }) else {
+                    emit(.contextGroupNotChecked, tid: c.definition.identifier, row: c.row.id, path: path)
+                    continue
+                }
+                if !listed { emit(.contextGroupValueNotListed, tid: c.definition.identifier, row: c.row.id, path: path) }
+            }
         }
     }
 }

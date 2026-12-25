@@ -44,7 +44,7 @@ public struct DicomRoutingEvaluator: Sendable {
             guard destination.enabled else {
                 return decision(.refused, .destinationDisabled, destinationID: destination.id)
             }
-            guard !rule.requiresPHIAuthorization || subject.phiAuthorized else {
+            guard !rule.requiresPHIAuthorization || (subject.phiAuthorized && destination.phiAuthorized) else {
                 return decision(.refused, .phiNotAuthorized, destinationID: destination.id)
             }
             if case .lossyDerivedAllowed = rule.representation {

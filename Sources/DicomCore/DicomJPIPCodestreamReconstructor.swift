@@ -12,6 +12,8 @@ import Foundation
 public struct DicomJPIPReconstructionInfo: Sendable, Equatable {
     public enum Completeness: String, Sendable { case full, partial }
     public let layersUsed: Int
+    /// The layers of the codestream, from its main header.
+    public let codestreamLayers: Int
     public let resolutionLevelsAvailable: Int
     public let completeness: Completeness
     public let missingBinsCount: Int
@@ -211,7 +213,7 @@ public struct DicomJPIPCodestreamReconstructor: Sendable {
         }
         try append(Data([255, 217]), to: &output)
         let full = complete == expected
-        return (output, DicomJPIPReconstructionInfo(layersUsed: layersUsed,
+        return (output, DicomJPIPReconstructionInfo(layersUsed: layersUsed, codestreamLayers: layout.layers,
             resolutionLevelsAvailable: maxResolution + 1, completeness: full ? .full : .partial,
             missingBinsCount: missing,
             fractionComplete: full ? 1 : min(0.999999, Double(covered) / Double(max(1, knownLength)))))

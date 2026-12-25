@@ -11,15 +11,13 @@ import Foundation
 
 extension DicomTranscoder {
     func writeCarryingDataset(decoder: DCMDecoder, destination: DicomTransferSyntax) throws -> Data {
-        var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: decoder)
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
+        if dataSet.contains(.pixelData) { dataSet.set(try DicomPart10PixelDataPreserver.pixelDataElement(from: decoder)) }
         // Native Pixel Data is carried as the file stored it: between Big and
         // Little Endian its samples change byte order, or every value is read
         // with its bytes swapped (3 becomes 768).
         let source = DicomTransferSyntax(uid: decoder.info(for: .transferSyntaxUID)) ?? .explicitVRLittleEndian
         let swapsByteOrder = (source == .explicitVRBigEndian) != (destination == .explicitVRBigEndian)
-        if swapsByteOrder {
-            dataSet = dataSet.swappingWordValueByteOrder()
-        }
         if !decoder.compressedImage, swapsByteOrder,
            let width = decoder.pixelDataDescriptor.map({ $0.bitsAllocated / 8 }), width > 1,
            let element = dataSet[DicomTag.pixelData], case .bytes(let bytes) = element.value {
@@ -73,7 +71,7 @@ extension DicomTranscoder {
         decoder: DCMDecoder,
         destination: DicomTransferSyntax = .explicitVRLittleEndian
     ) throws -> Data {
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
         dataSet.remove(.extendedOffsetTable)
         dataSet.remove(.extendedOffsetTableLengths)
         dataSet.set(DicomDataElement(
@@ -82,18 +80,98 @@ extension DicomTranscoder {
             value: .bytes(pixelBytes)
         ))
         if samplesPerPixel == 3 {
-            dataSet.set(DicomDataElement(
-                tag: DicomTag.photometricInterpretation.rawValue,
-                vr: .CS,
-                value: .strings(["RGB"])
-            ))
-            dataSet.set(DicomDataElement(
-                tag: DicomTag.planarConfiguration.rawValue,
-                vr: .US,
-                value: .unsignedIntegers([0])
-            ))
+            try Self.applyStoredColourMetadata(to: &dataSet, decoder: decoder)
         }
+        Self.applyStoredSampleAlignment(to: &dataSet, decoder: decoder)
         return try write(dataSet, decoder: decoder, transferSyntax: destination)
+    }
+
+    /// High Bit (0028,0102) of frames written from `DicomDecodedFrame.storedSampleData()`, which moves the stored bits
+    /// of a sample down to bit 0: a reader shifts them again by a High Bit above Bits Stored - 1 (issue #4492). The
+    /// samples of 8-bit colour are not moved, nor are the native bytes that a route copies.
+    static func applyStoredSampleAlignment(to dataSet: inout DicomDataSet, decoder: DCMDecoder) {
+        let bitsAllocated = dataSet.int(for: .bitsAllocated) ?? decoder.bitDepth
+        guard let bitsStored = dataSet.int(for: .bitsStored), bitsStored > 0, let highBit = dataSet.int(for: .highBit),
+              highBit > bitsStored - 1, highBit < bitsAllocated, decoder.samplesPerPixel == 1 || bitsAllocated > 8 else { return }
+        dataSet.set(DicomDataElement(tag: DicomTag.highBit.rawValue, vr: .US, value: .unsignedIntegers([UInt(bitsStored - 1)])))
+    }
+
+    /// The Photometric Interpretation of the three-sample bytes `storedFrameBytes` returns, which every route writes
+    /// over them (issue #3846): RGB, or YBR_FULL when the source decoder delivers the components as coded. Samples no
+    /// typed value describes are refused.
+    static func storedColourPhotometric(decoder: DCMDecoder, destination: DicomTransferSyntax? = nil) throws -> String {
+        guard decoder.compressedImage else { return keepsNativeYBR(decoder: decoder, destination: destination) ? "YBR_FULL" : "RGB" }
+        guard !convertsFragmentColour(decoder: decoder, destination: destination) else { return "RGB" }
+        let photometric: String?
+        do {
+            photometric = try decoder.decodedColourPhotometricInterpretation()
+        } catch let error as TranscodeError {
+            throw error
+        } catch {
+            throw TranscodeError.decodeFailed(
+                sourceUID: decoder.info(for: .transferSyntaxUID),
+                reason: (error as? LocalizedError)?.errorDescription ?? "\(error)"
+            )
+        }
+        guard let photometric, ["RGB", "YBR_FULL"].contains(photometric) else {
+            throw TranscodeError.unsupportedPixelShape(
+                reason: "The decoded samples of \(decoder.photometricInterpretation) frames have no native Photometric Interpretation.")
+        }
+        return photometric
+    }
+
+    /// Whether the frames of a native YBR_FULL or YBR_FULL_422 source are written as the Y, Cb and Cr that its frame
+    /// reader gives, one triplet per pixel (issue #3851). Other native colour goes through the display conversion, and so
+    /// does this one for a JPEG or JPEG XL encoder, which takes RGB samples only.
+    static func keepsNativeYBR(decoder: DCMDecoder, destination: DicomTransferSyntax?) -> Bool {
+        guard !decoder.compressedImage, decoder.samplesPerPixel == 3,
+              DCMDecoder.decodedColour(declared: decoder.photometricInterpretation, encapsulatedSyntax: nil) == "YBR_FULL" else {
+            return false
+        }
+        guard let destination, let family = DicomCodecFamily.family(for: destination) else { return true }
+        return family != .jpeg && family != .jpegXL
+    }
+
+    /// Refuses a native source whose colour no reader interprets, such as YBR_PARTIAL_422: a lossless copy of it could
+    /// not be compared with it.
+    static func requireDefinedNativeColour(decoder: DCMDecoder) throws {
+        guard !decoder.compressedImage else { return }
+        do {
+            try DicomDecodedFrameReader(decoder: decoder).refuseUndefinedNativeColour()
+        } catch {
+            throw TranscodeError.unsupportedPixelShape(reason: (error as? LocalizedError)?.errorDescription ?? "\(error)")
+        }
+    }
+
+    /// Whether the YBR_FULL_422 frames of a deflated or uncompressed fragment go through the display conversion, as
+    /// those of a native object do, for a JPEG or JPEG XL encoder, which takes RGB samples only (issue #4536).
+    static func convertsFragmentColour(decoder: DCMDecoder, destination: DicomTransferSyntax?) -> Bool {
+        guard let destination, let family = DicomCodecFamily.family(for: destination), [.jpeg, .jpegXL].contains(family),
+              decoder.samplesPerPixel == 3,
+              DicomNativeFrameFragmentCodec.handles(DicomTransferSyntax(uid: decoder.info(for: .transferSyntaxUID))) else {
+            return false
+        }
+        return DicomPhotometricInterpretation(decoder.photometricInterpretation) == .ybrFull422
+    }
+
+    /// Declares interleaved three-sample frames with the Photometric Interpretation of their samples.
+    static func applyStoredColourMetadata(to dataSet: inout DicomDataSet, decoder: DCMDecoder,
+                                          destination: DicomTransferSyntax? = nil) throws {
+        dataSet.set(DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS,
+                                     value: .strings([try storedColourPhotometric(decoder: decoder, destination: destination)])))
+        dataSet.set(DicomDataElement(tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .unsignedIntegers([0])))
+    }
+
+    /// Refuses a source whose decoded samples are not RGB, for an encoder that takes nothing else. A lossy encoder may
+    /// get them converted; the conversion does not give the samples back, so a lossless one may not (issue #3851).
+    static func requireRGBSamples(decoder: DCMDecoder, destination: DicomTransferSyntax, intent: DicomEncodingIntent) throws {
+        guard decoder.samplesPerPixel == 3 else { return }
+        if !intent.isLossy { try requireDefinedNativeColour(decoder: decoder) }
+        let photometric = try storedColourPhotometric(decoder: decoder, destination: intent.isLossy ? destination : nil)
+        guard photometric == "RGB" else {
+            throw TranscodeError.unsupportedPixelShape(
+                reason: "\(destination.registryEntry.name) encodes RGB samples; the frames of this source decode to \(photometric).")
+        }
     }
 
     func storedFrameBytes(
@@ -120,9 +198,10 @@ extension DicomTranscoder {
         decoder: DCMDecoder,
         frameIndex: Int,
         source: DicomTransferSyntax,
+        destination: DicomTransferSyntax? = nil,
         environment: [String: String]
     ) async throws -> Data {
-        if !decoder.compressedImage, decoder.samplesPerPixel == 3 {
+        if !decoder.compressedImage, decoder.samplesPerPixel == 3, !Self.keepsNativeYBR(decoder: decoder, destination: destination) {
             do {
                 return try decoder.displayRGBPixelBuffer(frame: frameIndex).rgbData
             } catch is CancellationError {
@@ -137,6 +216,9 @@ extension DicomTranscoder {
         let frame: DicomDecodedFrame
         do {
             frame = try await frameReader.frameExecution(at: frameIndex, environment: environment).frame
+            if Self.convertsFragmentColour(decoder: decoder, destination: destination) {
+                return try decoder.displayRGB8(decodedFrame: frame)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -223,7 +305,9 @@ extension DicomTranscoder {
             methods.append("ISO_18181_1")
         case .htj2k:
             methods.append("ISO_15444_15")
-        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder:
+        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder,
+             .jpegSpectralSelection, .jpegFullProgression,
+             .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic:
             methods.append("ISO_10918_1")
         default:
             methods.append("ISO_15444_1")
@@ -264,7 +348,9 @@ extension DicomTranscoder {
             codecName = "JPEG XL"
         case .htj2k:
             codecName = "HTJ2K"
-        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder:
+        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder,
+             .jpegSpectralSelection, .jpegFullProgression,
+             .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic:
             codecName = "JPEG"
         default:
             codecName = "JPEG 2000"
@@ -358,8 +444,8 @@ extension DicomTranscoder {
     }
 
     /// Little-endian stored-value bytes of a decoded frame (see `DicomDecodedFrame.storedSampleData()`);
-    /// the output dataset keeps Photometric Interpretation and Pixel Representation, so stored values and
-    /// the tags stay consistent.
+    /// the output dataset keeps Pixel Representation and takes the Photometric Interpretation of the samples, so
+    /// stored values and the tags stay consistent.
     private func storedBytes(from frame: DicomDecodedFrame, decoder: DCMDecoder) throws -> Data {
         frame.storedSampleData()
     }

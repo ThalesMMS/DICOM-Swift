@@ -159,6 +159,31 @@ final class DicomSeriesLoaderHelpersTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(spacing), 0.3, accuracy: 0.001)
     }
 
+    /// Issue #4734: the rounding of the three coordinates of an oblique stack adds up along its normal, past the 0.1 mm
+    /// of an axial one.
+    func testComputeZSpacingAcceptsObliquePositionsRoundedToOneDecimal() throws {
+        let loader = DicomSeriesLoader()
+        let normal = simd_normalize(SIMD3<Double>(1, 1, 1))
+        let origin = SIMD3<Double>(-31.26, 12.14, 40.35)
+        let slices = (0..<60).map { index in
+            SliceMeta(
+                url: URL(fileURLWithPath: "/\(index).dcm"),
+                position: ((origin + normal * (Double(index) * 1.25)) * 10).rounded(.toNearestOrAwayFromZero) / 10,
+                instanceNumber: index,
+                projection: nil
+            )
+        }
+
+        let spacing = try loader.computeZSpacing(from: slices, normal: normal)
+        XCTAssertEqual(try XCTUnwrap(spacing), 1.25, accuracy: 0.005)
+
+        for missing in 1..<59 {
+            var incomplete = slices
+            incomplete.remove(at: missing)
+            XCTAssertThrowsError(try loader.computeZSpacing(from: incomplete, normal: normal), "without slice \(missing)")
+        }
+    }
+
     // MARK: - isApproximatelyEqual Tests
 
     func testIsApproximatelyEqualIdenticalVectors() {

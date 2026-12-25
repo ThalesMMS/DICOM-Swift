@@ -24,7 +24,7 @@ actor DicomFallbackWorkExecutor {
 
     private struct Pending {
         let id: UUID
-        let priority: TaskPriority
+        var priority: TaskPriority
         let continuation: CheckedContinuation<Void, any Error>
     }
 
@@ -51,12 +51,16 @@ actor DicomFallbackWorkExecutor {
         }
         guard queue.count < maximumQueued else { throw Failure.queueFull }
         let priority = Task.currentPriority
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                queue.append(Pending(id: id, priority: priority, continuation: continuation))
+        try await withPriorityEscalation {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    queue.append(Pending(id: id, priority: priority, continuation: continuation))
+                }
+            } onCancel: {
+                Task { await self.cancel(id) }
             }
-        } onCancel: {
-            Task { await self.cancel(id) }
+        } onRaise: { raised in
+            Task(priority: raised) { await self.raise(id, to: raised) }
         }
         return id
     }
@@ -92,6 +96,11 @@ actor DicomFallbackWorkExecutor {
         let next = queue.remove(at: selected)
         admitted.insert(next.id)
         next.continuation.resume()
+    }
+
+    private func raise(_ id: UUID, to priority: TaskPriority) {
+        guard let index = queue.firstIndex(where: { $0.id == id }), priority > queue[index].priority else { return }
+        queue[index].priority = priority
     }
 
     private func cancel(_ id: UUID) {

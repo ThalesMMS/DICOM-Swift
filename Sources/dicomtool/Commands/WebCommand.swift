@@ -45,6 +45,10 @@ struct WebCommand: AsyncParsableCommand {
         @Option(name: .customLong("key")) var keys: [String] = []
         @Option(name: .customLong("includefield")) var includeFields: [String] = []
         @Flag var fuzzy = false
+        @Flag(help: "Send emptyvaluematching=true: a key whose value is \"\" matches an empty or absent attribute")
+        var emptyValueMatching = false
+        @Flag(help: "Send multiplevaluematching=true: a key with several values matches an attribute that holds all of them")
+        var multipleValueMatching = false
         @Option var limit: Int?
         @Option var offset: Int?
         @Flag var allPages = false
@@ -63,7 +67,9 @@ struct WebCommand: AsyncParsableCommand {
             }
             let parameters = DicomWebSearchParameters(level: level, studyInstanceUID: study, seriesInstanceUID: series,
                 matches: matches, fuzzyMatching: fuzzy ? true : nil,
-                includeFields: includeFields.isEmpty ? ["all"] : includeFields, limit: limit, offset: offset)
+                includeFields: includeFields.isEmpty ? ["all"] : includeFields, limit: limit, offset: offset,
+                emptyValueMatching: emptyValueMatching ? true : nil,
+                multipleValueMatching: multipleValueMatching ? true : nil)
             _ = try parameters.queryItems()
             return parameters
         }

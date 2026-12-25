@@ -65,6 +65,46 @@ final class ConvertCommandTests: XCTestCase {
         }
     }
 
+    /// Issue #3436: a Part 10 object without Pixel Data converts whatever its SOP Class, here a Color Palette.
+    func test_convert_part10ObjectWithoutPixelData_writesItsDataSet() throws {
+        let palette = directory.appendingPathComponent("palette.dcm"), json = directory.appendingPathComponent("palette.json")
+        try DicomDataSetWriter.part10Data(from: DicomDataSet(elements: [
+            DicomDataElement(tag: DicomTag.sopClassUID.rawValue, vr: .UI, value: .strings(["1.2.840.10008.5.1.4.39.1"])),
+            DicomDataElement(tag: DicomTag.sopInstanceUID.rawValue, vr: .UI, value: .strings(["2.25.34361"])),
+            DicomDataElement(tag: 0x00700080, vr: .CS, value: .strings(["HOT_IRON"]))
+        ])).write(to: palette)
+        XCTAssertThrowsError(try DCMDecoder(contentsOf: palette))
+        var toJSON = try ConvertCommand.parse([palette.path, "--to", "json", "--output", json.path])
+        try toJSON.run()
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: json)) as? [String: Any])
+        XCTAssertEqual((object["00700080"] as? [String: Any])?["Value"] as? [String], ["HOT_IRON"])
+        XCTAssertEqual((object["00080016"] as? [String: Any])?["Value"] as? [String], ["1.2.840.10008.5.1.4.39.1"])
+    }
+
+    /// Issue #3438: a file that ends inside a sequence item is refused with exit 65 instead of being converted
+    /// with the sequence empty; the decoder names the sequence it could not read whole.
+    func test_convert_part10WithTruncatedSequence_isRefusedWithExit65() throws {
+        let item = DicomDataSet(elements: [
+            DicomDataElement(tag: DicomTag.referencedSOPInstanceUID.rawValue, vr: .UI, value: .strings(["2.25.34381"]))
+        ])
+        let whole = try DicomDataSetWriter.part10Data(from: DicomDataSet(elements: [
+            DicomDataElement(tag: DicomTag.sopClassUID.rawValue, vr: .UI, value: .strings(["1.2.840.10008.5.1.4.39.1"])),
+            DicomDataElement(tag: DicomTag.sopInstanceUID.rawValue, vr: .UI, value: .strings(["2.25.34382"])),
+            DicomDataElement(tag: 0x00081140, vr: .SQ, value: .sequence([.init(dataSet: item), .init(dataSet: item)]))
+        ]))
+        XCTAssertEqual(try DCMDecoder(data: whole, requiresImage: false).unreadableSequences, [])
+        let truncated = whole.dropLast(6)
+        let decoder = try DCMDecoder(data: truncated, requiresImage: false)
+        XCTAssertEqual(decoder.unreadableSequences.map(\.tag), [0x00081140])
+        XCTAssertEqual(decoder.dataSet[0x00081140]?.value, .sequence([]))
+
+        let input = directory.appendingPathComponent("truncated.dcm"), output = directory.appendingPathComponent("truncated.json")
+        try truncated.write(to: input)
+        var toJSON = try ConvertCommand.parse([input.path, "--to", "json", "--output", output.path])
+        XCTAssertThrowsError(try toJSON.run()) { XCTAssertEqual($0 as? ExitCode, ExitCode(65)) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    }
+
     /// Issue #3362: a Big Endian source keeps its sample values in the Little Endian Part 10 output, converted
     /// directly or through JSON and XML, whose documents declare the source syntax.
     func test_convert_bigEndianSource_writesLittleEndianPart10WithTheSameSamples() throws {
@@ -100,6 +140,26 @@ final class ConvertCommandTests: XCTestCase {
             XCTAssertEqual(decoder.info(for: .transferSyntaxUID), DicomTransferSyntax.explicitVRLittleEndian.rawValue, input.lastPathComponent)
             XCTAssertEqual(decoder.getPixels16(), samples, "from \(input.lastPathComponent)")
         }
+    }
+
+    /// Issue #3421: DICOM JSON with text outside the default repertoire and no Specific Character Set becomes
+    /// Part 10 that declares ISO_IR 192; the XML output gains no declaration.
+    func test_convert_jsonWithUndeclaredNonASCIIText_writesPart10DeclaringISOIR192() throws {
+        let json = directory.appendingPathComponent("undeclared.json")
+        try Data(#"{"00080016":{"vr":"UI","Value":["1.2.840.10008.5.1.4.1.1.7"]},"00080018":{"vr":"UI","Value":["2.25.34211"]},"00100010":{"vr":"PN","Value":[{"Alphabetic":"João^José"}]}}"#.utf8)
+            .write(to: json)
+        let part10 = directory.appendingPathComponent("undeclared.dcm"), xml = directory.appendingPathComponent("undeclared.xml")
+        var toDICOM = try ConvertCommand.parse([json.path, "--to", "dicom", "--output", part10.path])
+        try toDICOM.run()
+        let stored = try DicomStoreRequest(part10FileAt: part10)
+        let reparsed = try DicomDataSetParser.dataSet(from: stored.dataSetData, transferSyntax: stored.transferSyntax)
+        XCTAssertEqual(reparsed.string(for: .specificCharacterSet), "ISO_IR 192")
+        XCTAssertEqual(reparsed.string(for: .patientName), "João^José")
+        var toXML = try ConvertCommand.parse([json.path, "--to", "xml", "--output", xml.path])
+        try toXML.run()
+        let document = String(decoding: try Data(contentsOf: xml), as: UTF8.self)
+        XCTAssertFalse(document.contains("00080005"))
+        XCTAssertTrue(document.contains("João"))
     }
 
     func test_convert_reportsBulkDataOmissionAndRefusesLossyOutputs() throws {

@@ -65,9 +65,17 @@ struct DcmdirCommand: AsyncParsableCommand {
         static let configuration = CommandConfiguration(commandName: "list", abstract: "Print the record hierarchy of a DICOMDIR with structural diagnostics")
 
         @Argument(help: "DICOMDIR file or file-set root", completion: .file()) var path: String
+        @Flag(name: .long, help: "Print every record as the tree its offsets describe, whatever its type or depth, instead of the PATIENT/STUDY/SERIES view")
+        var tree = false
 
         /// Prints the record hierarchy and each structural diagnostic, and exits with status 1 when the DICOMDIR is not consistent.
         mutating func run() throws {
+            if tree {
+                let read = try DicomDirectoryReader.readRecordTree(from: DcmdirCommand.directoryFile(path))
+                for line in Self.lines(of: read) { print(line) }
+                if !read.isStructurallyConsistent { throw ExitCode(1) }
+                return
+            }
             let read = try DicomDirectoryReader.readWithDiagnostics(from: DcmdirCommand.directoryFile(path))
             print("File-set ID: \(read.directory.fileSetID ?? "")")
             for patient in read.directory.patients {
@@ -84,6 +92,22 @@ struct DcmdirCommand: AsyncParsableCommand {
             }
             for diagnostic in read.diagnostics { print("diagnostic: \(diagnostic.code.rawValue) at \(diagnostic.offset.map(String.init) ?? "-"): \(diagnostic.detail)") }
             if !read.isStructurallyConsistent { throw ExitCode(1) }
+        }
+
+        /// The generic record tree, one line per record indented by its depth: the Directory Record Type, the
+        /// referenced file and SOP Instance when the record has them, and `(not in use)` for an inactive record.
+        static func lines(of read: DicomDirectoryRecordTreeReadResult) -> [String] {
+            var lines = ["File-set ID: \(read.tree.fileSetID ?? "")"]
+            func append(_ node: DicomDirectoryRecordNode, depth: Int) {
+                let fields = [node.recordType, node.referencedFileID.joined(separator: "/"), node.referencedSOPInstanceUID ?? "",
+                              node.isInUse ? "" : "(not in use)"].filter { !$0.isEmpty }
+                lines.append(String(repeating: "  ", count: depth) + fields.joined(separator: " "))
+                for child in node.children { append(child, depth: depth + 1) }
+            }
+            for root in read.tree.roots { append(root, depth: 0) }
+            return lines + read.diagnostics.map {
+                "diagnostic: \($0.code.rawValue) at \($0.offset.map(String.init) ?? "-"): \($0.detail)"
+            }
         }
     }
 

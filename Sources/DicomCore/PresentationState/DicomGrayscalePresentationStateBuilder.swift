@@ -35,7 +35,7 @@ public enum DicomGrayscalePresentationStateBuilder {
                 throw BuildError.invalidRelativeOpacity
             }
         }
-        let now = currentDicomDateTime()
+        let now = DicomLocalDateTime.values()
         let sopInstanceUID = options.sopInstanceUID ?? DicomDataSetWriter.makeUID()
         let studyInstanceUID = options.studyInstanceUID ?? DicomDataSetWriter.makeUID()
         let seriesInstanceUID = options.seriesInstanceUID ?? DicomDataSetWriter.makeUID()
@@ -158,7 +158,7 @@ public enum DicomGrayscalePresentationStateBuilder {
             options: options
         )
         return try DicomDataSetWriter.part10Data(
-            from: dataSet,
+            fromNewObject: dataSet,
             options: DicomPart10WriterOptions(
                 mediaStorageSOPClassUID: storageSOPClassUID(for: options.kind),
                 mediaStorageSOPInstanceUID: dataSet.string(for: .sopInstanceUID)
@@ -540,14 +540,27 @@ public enum DicomGrayscalePresentationStateBuilder {
     }
 
     private static func ds(_ tag: DicomTag, _ values: [Double]) -> DicomDataElement {
-        DicomDataElement(tag: tag.rawValue, vr: .DS, value: .strings(values.map { String($0) }))
+        DicomDataElement(tag: tag.rawValue, vr: .DS, value: .strings(values.map(decimalText)))
+    }
+
+    /// A DS value holds 16 characters (PS3.5 6.2): a rescale slope or a window with more digits is rounded to fit.
+    private static func decimalText(_ value: Double) -> String {
+        let text = String(value)
+        guard value.isFinite, text.utf8.count > 16 else { return text }
+        for precision in stride(from: 16, through: 1, by: -1) {
+            let rounded = String(format: "%.*g", locale: Locale(identifier: "en_US_POSIX"), precision, value)
+            if rounded.utf8.count <= 16 { return rounded }
+        }
+        return text
     }
 
     private static func fl(_ tag: DicomTag, _ values: [Double]) -> DicomDataElement {
         DicomDataElement(tag: tag.rawValue, vr: .FL, value: .floats(values))
     }
 
+    /// VOI LUT Function is left out for LINEAR, which its absence means (PS3.3 C.11.2.1.3).
     private static func appendDisplayWindows(_ windows: [DicomDisplayWindow],
+                                             function: DicomVOILUTFunction,
                                              to elements: inout [DicomDataElement]) {
         guard !windows.isEmpty else { return }
         elements.append(ds(.windowCenter, windows.map(\.settings.center)))
@@ -559,6 +572,9 @@ public enum DicomGrayscalePresentationStateBuilder {
                 vr: .LO,
                 value: .strings(explanations)
             ))
+        }
+        if function != .linear {
+            elements.append(string(.voiLUTFunction, vr: .CS, function.rawValue))
         }
     }
 
@@ -578,7 +594,7 @@ public enum DicomGrayscalePresentationStateBuilder {
             if !profile.voiLUTs.isEmpty {
                 appendVOILUTs(profile.voiLUTs, to: &itemElements)
             } else if !profile.windows.isEmpty {
-                appendDisplayWindows(profile.windows, to: &itemElements)
+                appendDisplayWindows(profile.windows, function: profile.voiLUTFunction, to: &itemElements)
             }
             return itemElements.isEmpty ? nil : DicomDataSet(elements: itemElements)
         }
@@ -796,20 +812,5 @@ public enum DicomGrayscalePresentationStateBuilder {
     ) {
         guard let value else { return }
         elements.append(DicomDataElement(tag: tag.rawValue, vr: .IS, value: .strings([String(value)])))
-    }
-
-    private static func currentDicomDateTime() -> (date: String, time: String) {
-        let date = Date()
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        dateFormatter.dateFormat = "yyyyMMdd"
-
-        let timeFormatter = DateFormatter()
-        timeFormatter.locale = Locale(identifier: "en_US_POSIX")
-        timeFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        timeFormatter.dateFormat = "HHmmss"
-
-        return (dateFormatter.string(from: date), timeFormatter.string(from: date))
     }
 }

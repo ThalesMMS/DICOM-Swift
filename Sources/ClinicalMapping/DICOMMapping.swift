@@ -44,7 +44,22 @@ public enum DICOMClinicalMapper {
     }
 
     static func codeSequence(_ code: ClinicalCode) -> DicomDataSet {
-        DicomDataSet(elements: [element(0x0008_0100, .SH, code.code), element(0x0008_0102, .SH, code.system ?? "99ISIS"), element(0x0008_0104, .LO, code.display ?? code.code)].compactMap { $0 })
+        // The code goes to Code Value, Long Code Value or URN Code Value (PS3.3 8.8), the last without a scheme when none
+        // is known. The scheme is a DICOM designator, of 16 characters at most: FHIR names it by a URI.
+        let scheme = code.system.map(codingScheme)
+        let concept = DicomCodedConcept(codeValue: code.code, codingSchemeDesignator: scheme ?? "99ISIS")
+        let value = concept.codeElements[0]
+        let isURNWithoutScheme = value.tag == 0x0008_0120
+            && (scheme ?? DicomCodedConcept.urnCodingSchemeDesignator) == DicomCodedConcept.urnCodingSchemeDesignator
+        // Code Meaning has 64 characters at most, and a long code can have more.
+        return DicomDataSet(elements: [element(value.tag, value.vr, code.code), isURNWithoutScheme ? nil : element(0x0008_0102, .SH, scheme ?? "99ISIS"),
+                                       element(0x0008_0104, .LO, code.display ?? String(code.code.prefix(64)))].compactMap { $0 })
+    }
+
+    /// The code of a code sequence item, from whichever of the three attributes has it.
+    static func code(from item: DicomDataSet) -> ClinicalCode? {
+        let values = [0x0008_0100, 0x0008_0119, 0x0008_0120].compactMap { tag in item.strings(for: tag).first { !$0.isEmpty } }
+        return values.first.map { ClinicalCode(system: item.strings(for: 0x0008_0102).first, code: $0, display: item.strings(for: 0x0008_0104).first) }
     }
 
     static func personName(_ practitioner: ClinicalPractitioner?) -> String? {
@@ -166,9 +181,7 @@ public enum DICOMClinicalMapper {
         order.fillerOrderNumber = dataset.strings(for: fillerOrderNumber).first.map { AssignedIdentifier(value: $0, authority: issuer(0x0040_2027)) }
         order.requestedProcedureID = item.requestedProcedureID
         order.procedureDescription = item.requestedProcedureDescription
-        if let code = dataset.element(for: requestedProcedureCodeSequence)?.sequenceItems.first?.dataSet {
-            order.procedure = code.strings(for: 0x0008_0100).first.map { ClinicalCode(system: code.strings(for: 0x0008_0102).first, code: $0, display: code.strings(for: 0x0008_0104).first) }
-        }
+        order.procedure = (dataset.element(for: requestedProcedureCodeSequence)?.sequenceItems.first?.dataSet).flatMap(code(from:))
         order.modality = item.modality
         order.scheduledStart = isoDateTime(da: item.scheduledProcedureStepStartDate, tm: item.scheduledProcedureStepStartTime)
         order.scheduledStationAETitle = item.scheduledStationAETitle
@@ -301,17 +314,19 @@ public enum DICOMClinicalMapper {
     static func codingScheme(_ system: String) -> String {
         switch system {
         case "http://loinc.org", "LN": return "LN"
-        case "http://snomed.info/sct", "SCT", "SRT": return "SCT"
+        // Not "SRT", whose codes have another form (P5-08000) and are not SNOMED CT identifiers.
+        case "http://snomed.info/sct", "SCT": return "SCT"
         case "http://unitsofmeasure.org", "UCUM": return "UCUM"
         case "http://dicom.nema.org/resources/ontology/DCM", "DCM": return "DCM"
         default: return system.count <= 16 ? system : "99ISIS"
         }
     }
 
+    /// The URI of a known scheme; any other stays as it is, SRT among them, whose codes are not SNOMED CT identifiers.
     static func system(_ scheme: String?) -> String? {
         switch scheme {
         case "LN": return "http://loinc.org"
-        case "SCT", "SRT": return "http://snomed.info/sct"
+        case "SCT": return "http://snomed.info/sct"
         case "UCUM": return "http://unitsofmeasure.org"
         case "DCM": return "http://dicom.nema.org/resources/ontology/DCM"
         default: return scheme

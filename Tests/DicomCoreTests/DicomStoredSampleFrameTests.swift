@@ -96,20 +96,18 @@ final class DicomStoredSampleFrameTests: XCTestCase {
         let (base, _) = Self.dataSet(syntax: .explicitVRLittleEndian, layout: layout, photometric: "MONOCHROME2",
                                      frames: 1, rows: 8, columns: 7)
         func slice(_ number: Int, extra: [DicomDataElement] = [],
-                   longSliceLocation: Bool = false) async throws -> (DicomStoredSampleFrame, Int) {
+                   inserting raw: (element: Data, next: Data)? = nil) async throws -> (DicomStoredSampleFrame, Int) {
             var dataSet = base
             dataSet.set(.init(tag: DicomTag.sopInstanceUID.rawValue, vr: .UI, value: .strings(["2.25.31117\(number)"])))
             dataSet.set(.init(tag: 0x0020_0013, vr: .IS, value: .strings(["\(number)"])))
             dataSet.set(.init(tag: 0x0020_0032, vr: .DS, value: .strings(["0", "0", "\(number * 2)"])))
             for element in extra { dataSet.set(element) }
             var part10 = try DicomDataSetWriter.part10Data(from: dataSet)
-            if longSliceLocation {
-                // Written by hand, as read from disk: the writer refuses a DS longer than 16 bytes. It goes before
-                // Samples per Pixel (0028,0002), the next element in tag order.
-                let next = try XCTUnwrap(part10.range(of: Data([0x28, 0x00, 0x02, 0x00, 0x55, 0x53])))
-                let value = Data("1.23456789012345678 ".utf8)
-                part10.insert(contentsOf: Data([0x20, 0x00, 0x41, 0x10, 0x44, 0x53, UInt8(value.count), 0]) + value,
-                              at: next.lowerBound)
+            if let raw {
+                // Written by hand, as read from disk: the writer refuses the value. It goes before the header of the
+                // next element in tag order.
+                let next = try XCTUnwrap(part10.range(of: raw.next))
+                part10.insert(contentsOf: raw.element, at: next.lowerBound)
             }
             let session = try await DicomSourceFrameSession.open(source: DicomByteSource(data: part10))
             let stored = try await session.storedSampleFrame(at: 0)
@@ -129,13 +127,27 @@ final class DicomStoredSampleFrameTests: XCTestCase {
         ])
         XCTAssertGreaterThan(rescaled.1, 0)
         XCTAssertEqual(rescaled.0.metadata.rescaleParameters.intercept, -1000)
-        // A Slice Location longer than a DS allows does not encode: this header may write differently from its
-        // neighbours' (the decoded path drops the value), so it is parsed on its own.
-        let long = try await slice(4, longSliceLocation: true)
-        XCTAssertGreaterThan(long.1, 0)
-        let longAgain = try await slice(5, longSliceLocation: true)
-        XCTAssertGreaterThan(longAgain.1, 0)
-        XCTAssertEqual(longAgain.0.metadata, first.0.metadata)
+        // A Slice Location longer than a DS allows is written back with its bytes (issue #4417), so this header writes
+        // the same way as its neighbours'. The next element is Samples per Pixel (0028,0002).
+        let longSliceLocation = (
+            element: Data([0x20, 0x00, 0x41, 0x10, 0x44, 0x53, 20, 0]) + Data("1.23456789012345678 ".utf8),
+            next: Data([0x28, 0x00, 0x02, 0x00, 0x55, 0x53])
+        )
+        let long = try await slice(4, inserting: longSliceLocation)
+        XCTAssertEqual(long.1, 0)
+        XCTAssertEqual(long.0.metadata, first.0.metadata)
+        // An Acquisition Date with a character no DA has does not encode: this header may write differently from its
+        // neighbours' (the decoded path drops the value), so it is parsed on its own. The next element is Instance
+        // Number (0020,0013).
+        let invalidDate = (
+            element: Data([0x08, 0x00, 0x22, 0x00, 0x44, 0x41, 8, 0]) + Data([0x32, 0x30, 0x32, 0x36, 0xC9, 0x31, 0x30, 0x31]),
+            next: Data([0x20, 0x00, 0x13, 0x00, 0x49, 0x53])
+        )
+        let dated = try await slice(5, inserting: invalidDate)
+        XCTAssertGreaterThan(dated.1, 0)
+        let datedAgain = try await slice(6, inserting: invalidDate)
+        XCTAssertGreaterThan(datedAgain.1, 0)
+        XCTAssertEqual(datedAgain.0.metadata, first.0.metadata)
     }
 
     /// Issue #3097: under `ISO_2022_IR_6` no SH/LO encodes; the header drops the declaration and the ASCII Rescale Type

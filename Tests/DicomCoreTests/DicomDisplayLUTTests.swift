@@ -128,6 +128,28 @@ final class DicomDisplayLUTTests: XCTestCase {
         }
     }
 
+    /// Issue #4258: images with one window and different VOI LUT Functions must not share a table.
+    func test_voiLUTFunction_changesTheTableAndItsKey() {
+        let window = DicomDisplayWindow(settings: WindowSettings(center: 2048, width: 1000), explanation: nil,
+                                        source: .dicom(index: 0))
+        let profiles = [DicomVOILUTFunction.linear, .linearExact, .sigmoid].map {
+            DicomDisplayTransformProfile(windows: [window], voiLUTFunction: $0)
+        }
+        for selection in [DicomDisplaySelection.window(index: 0), .customWindow(window.settings), .preset(.lung)] {
+            for profile in profiles {
+                assertExhaustiveParity(profile: profile, selection: selection, bitsStored: 12, isSigned: false)
+            }
+            let keys = profiles.map { DicomDisplayLUTKey(profile: $0, selection: selection, bitsStored: 12, isSigned: false) }
+            XCTAssertNotEqual(keys[0], keys[1])
+            XCTAssertNotEqual(keys[0], keys[2])
+            XCTAssertNotEqual(keys[1], keys[2])
+        }
+        // Below its window, 1548 to 2548, LINEAR is black and SIGMOID still tells the values apart.
+        XCTAssertEqual(profiles[0].displayValue(forStoredPixelValue: 1500), 0)
+        XCTAssertEqual(profiles[2].displayValue(forStoredPixelValue: 1500), 25)
+        XCTAssertEqual(profiles[2].displayValue(forStoredPixelValue: 2048), 127)
+    }
+
     func test_exhaustiveParity_windowedSignedAndUnsignedAcrossBitDepths() {
         for bitsStored in [8, 10, 12, 16] {
             for isSigned in [false, true] {

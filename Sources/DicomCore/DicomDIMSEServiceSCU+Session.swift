@@ -10,6 +10,22 @@
 
 import Foundation
 
+extension DicomPDV {
+    /// The length, message control header and context ID of a PDV item.
+    static let headerLength = 6
+    /// The longest P-DATA-TF sent to a peer that sets no limit or a very large one. Each PDU is copied twice and has
+    /// one write timeout, which a whole multi-frame object would exceed on a slow connection.
+    static let maximumSentPDULength = 256 * 1_024
+
+    /// The most data one fragment carries to a peer whose Maximum Length is `peerMaximumPDULength`, where 0 means no
+    /// limit (PS3.8 D.1); nil when that leaves no room for any.
+    static func maximumFragmentLength(peerMaximumPDULength: UInt32) -> Int? {
+        let limit = peerMaximumPDULength == 0
+            ? maximumSentPDULength : min(maximumSentPDULength, Int(peerMaximumPDULength))
+        return limit > headerLength ? limit - headerLength : nil
+    }
+}
+
 extension DicomDIMSEServiceSCU {
     /// The print refusals a retry cannot change (issues #1690, #1908): the
     /// same peer will negotiate, grant and refuse the same way, and each
@@ -47,8 +63,22 @@ extension DicomDIMSEServiceSCU {
         return false
     }
 
+    /// Whether the operation met an association that the peer had already ended while the pool kept it idle: it was
+    /// lost before any answer. A timeout is not one, since the peer may still be working on the request.
+    private static func metEndedIdleAssociation(_ transport: DicomDIMSEReplayTrackingTransport, error: Error) -> Bool {
+        guard (transport.underlying as? DicomDIMSEAssociationLease)?.usedIdleAssociation == true,
+              !transport.answerWasReceived else { return false }
+        switch error as? DicomNetworkError {
+        case .networkTimeout?: return false
+        case .unsupportedPDU(.releaseRequest)?: return true
+        default: return isNetworkFailure(error)
+        }
+    }
+
     /// Runs `body` on a new transport under the retry policy and circuit breaker, auditing every attempt.
     /// Local request failures pass through; a failure after a non-replayable request becomes `outcomeUncertain`.
+    /// An idempotent operation whose idle association the peer had ended runs once more on a new one, outside the retry
+    /// policy and without a failure in the circuit breaker.
     func performWithResilience<Result>(
         operation: DicomDIMSEOperation,
         progress: ((DicomDIMSEProgress) -> Void)?,
@@ -59,8 +89,10 @@ extension DicomDIMSEServiceSCU {
 
         let retryPolicy = configuration.retryPolicy
         var lastError: Error?
+        var reusesIdleAssociation = true
+        var attempt = 1
 
-        for attempt in 1...retryPolicy.maxAttempts {
+        while attempt <= retryPolicy.maxAttempts {
             if let circuitBreaker, !circuitBreaker.allowRequest() {
                 let error = DicomNetworkError.circuitBreakerOpen(operation.rawValue)
                 recordAudit(operation: operation,
@@ -73,9 +105,13 @@ extension DicomDIMSEServiceSCU {
             recordAudit(operation: operation,
                         outcome: .started,
                         attempt: attempt)
+            let started = DispatchTime.now()
             var tracker: DicomDIMSEReplayTrackingTransport?
             do {
-                let transport = DicomDIMSEReplayTrackingTransport(try makeTransport())
+                let transport = DicomDIMSEReplayTrackingTransport(
+                    try makeTransport(reusingIdleAssociation: reusesIdleAssociation),
+                    didRead: operationHandle?.recordActivity
+                )
                 tracker = transport
                 var shouldRecycleAssociation = false
                 var transportError: Error?
@@ -99,7 +135,8 @@ extension DicomDIMSEServiceSCU {
                     recordAudit(operation: operation,
                                 outcome: .succeeded,
                                 attempt: attempt,
-                                status: statusCode(from: result))
+                                status: statusCode(from: result),
+                                since: started)
                     return result
                 } catch {
                     transportError = error
@@ -111,11 +148,14 @@ extension DicomDIMSEServiceSCU {
                     throw error
                 }
             } catch {
+                // A connection that did not open leaves its own cancel action behind.
+                operationHandle?.clearCancelAction()
                 if let cancelled = cancellationError(for: error, operation: operation) {
                     recordAudit(operation: operation,
                                 outcome: .failed,
                                 attempt: attempt,
-                                error: cancelled)
+                                error: cancelled,
+                                since: started)
                     throw cancelled
                 }
                 // Definite failures pass through with their cause; "uncertain" is kept
@@ -124,29 +164,39 @@ extension DicomDIMSEServiceSCU {
                     recordAudit(operation: operation,
                                 outcome: .failed,
                                 attempt: attempt,
-                                error: error)
+                                error: error,
+                                since: started)
                     throw error
+                }
+                let safety = DicomDIMSEReplaySafety.classify(operation: operation,
+                                                            requestWasSent: tracker?.requestWasSent ?? false)
+                if reusesIdleAssociation, safety == .idempotent, let tracker,
+                   Self.metEndedIdleAssociation(tracker, error: error) {
+                    reusesIdleAssociation = false
+                    recordAudit(operation: operation, outcome: .retrying, attempt: attempt, error: error, since: started)
+                    continue
                 }
                 circuitBreaker?.recordFailure()
                 lastError = error
-                let safety = DicomDIMSEReplaySafety.classify(operation: operation,
-                                                            requestWasSent: tracker?.requestWasSent ?? false)
                 if !retryPolicy.allowsReplay(safety) {
                     if case DicomNetworkError.dimseStatusFailure = error { throw error }
-                    if error is DicomRetrieveFailure { throw error }
+                    if error is DicomRetrieveFailure || error is DicomPerformedProcedureStepClosedError { throw error }
                     let uncertain = DicomNetworkError.outcomeUncertain(operation.rawValue)
-                    recordAudit(operation: operation, outcome: .failed, attempt: attempt, error: uncertain)
+                    recordAudit(operation: operation, outcome: .failed, attempt: attempt, error: uncertain,
+                                since: started)
                     throw uncertain
                 }
                 let shouldRetry = attempt < retryPolicy.maxAttempts
                 recordAudit(operation: operation,
                             outcome: shouldRetry ? .retrying : .failed,
                             attempt: attempt,
-                            error: error)
+                            error: error,
+                            since: started)
                 if shouldRetry, retryPolicy.retryDelay > 0 {
                     Thread.sleep(forTimeInterval: retryPolicy.retryDelay)
                 }
             }
+            attempt += 1
         }
 
         throw lastError ?? DicomNetworkError.networkUnavailable("DIMSE operation failed without an underlying error.")
@@ -166,18 +216,25 @@ extension DicomDIMSEServiceSCU {
         return nil
     }
 
-    func makeTransport() throws -> DicomAssociationTransport {
+    func makeTransport(reusingIdleAssociation: Bool = true) throws -> DicomAssociationTransport {
         if let associationPool {
-            return associationPool.makeLease(for: configuration) {
-                try makeStandaloneTransport()
+            return associationPool.makeLease(for: configuration,
+                                             reusesIdleAssociation: reusingIdleAssociation) { willOpen in
+                try makeStandaloneTransport(willOpen: willOpen)
             }
         }
-        return try makeStandaloneTransport()
+        // The operation can be cancelled while its connection opens (issue #4312).
+        return try makeStandaloneTransport { transport in
+            operationHandle?.setCancelAction { transport.close() }
+        }
     }
 
-    func makeStandaloneTransport() throws -> DicomAssociationTransport {
+    /// `willOpen` receives the transport before the wait for its connection.
+    func makeStandaloneTransport(
+        willOpen: ((DicomCancellableAssociationTransport) -> Void)? = nil
+    ) throws -> DicomAssociationTransport {
         if let transportFactory {
-            return try transportFactory()
+            return DicomPDUTracingTransport.wrapping(try transportFactory(), observer: pduTraceObserver)
         }
         #if canImport(Network)
         let transport = DicomTCPAssociationTransport(host: configuration.host,
@@ -188,12 +245,14 @@ extension DicomDIMSEServiceSCU {
                                                      associationTimeout: configuration.associationTimeout,
                                                      dimseResponseTimeout: configuration.dimseResponseTimeout,
                                                      releaseTimeout: configuration.releaseTimeout)
+        willOpen?(transport)
         try transport.open()
         if let bytesPerSecond = configuration.bandwidthLimitBytesPerSecond {
-            return DicomBandwidthLimitedTransport(wrapping: transport,
-                                                 bytesPerSecond: bytesPerSecond)
+            return DicomPDUTracingTransport.wrapping(
+                DicomBandwidthLimitedTransport(wrapping: transport, bytesPerSecond: bytesPerSecond),
+                observer: pduTraceObserver)
         }
-        return transport
+        return DicomPDUTracingTransport.wrapping(transport, observer: pduTraceObserver)
         #else
         throw DicomNetworkError.networkUnavailable("Network.framework is not available on this platform.")
         #endif
@@ -223,6 +282,7 @@ extension DicomDIMSEServiceSCU {
                          transferSyntaxes: [DicomTransferSyntax]? = nil,
                          roleSelections: [DicomSCPSCURoleSelection] = [],
                          encapsulatedContextSOPClassUIDs: Set<String> = [],
+                         perSyntaxContextSOPClassUIDs: Set<String> = [],
                          using transport: DicomAssociationTransport,
                          progress: ((DicomDIMSEProgress) -> Void)?) throws -> DicomAssociation {
         try validateSecureUserIdentityTransport()
@@ -235,9 +295,12 @@ extension DicomDIMSEServiceSCU {
             presentationContexts: presentationContexts(
                 for: abstractSyntaxUIDs,
                 transferSyntaxes: transferSyntaxes ?? configuration.transferSyntaxes,
-                encapsulatedContextSOPClassUIDs: encapsulatedContextSOPClassUIDs
+                encapsulatedContextSOPClassUIDs: encapsulatedContextSOPClassUIDs,
+                perSyntaxContextSOPClassUIDs: perSyntaxContextSOPClassUIDs
             ),
             maximumPDULength: configuration.maximumPDULength,
+            implementationClassUID: configuration.implementationIdentity.classUID,
+            implementationVersionName: configuration.implementationIdentity.versionName,
             userIdentity: configuration.userIdentity,
             roleSelections: roleSelections,
             asynchronousOperationsWindow: operation == .getRetrieve || operation == .moveRetrieve
@@ -268,6 +331,8 @@ extension DicomDIMSEServiceSCU {
             callingAETitle: configuration.callingAETitle,
             presentationContexts: presentationContexts,
             maximumPDULength: configuration.maximumPDULength,
+            implementationClassUID: configuration.implementationIdentity.classUID,
+            implementationVersionName: configuration.implementationIdentity.versionName,
             userIdentity: configuration.userIdentity,
             asynchronousOperationsWindow: proposedAsynchronousOperationsWindow,
             extendedNegotiations: configuration.extendedNegotiations
@@ -286,7 +351,8 @@ extension DicomDIMSEServiceSCU {
                      outcome: DicomNetworkAuditEvent.Outcome,
                      attempt: Int,
                      status: UInt16? = nil,
-                     error: Error? = nil) {
+                     error: Error? = nil,
+                     since started: DispatchTime? = nil) {
         auditLogger?.record(DicomNetworkAuditEvent(
             operation: operation,
             outcome: outcome,
@@ -295,7 +361,8 @@ extension DicomDIMSEServiceSCU {
             calledAETitle: configuration.calledAETitle,
             attempt: attempt,
             status: status,
-            errorDescription: error.map { auditDescription(for: $0) }
+            errorDescription: error.map { auditDescription(for: $0) },
+            duration: started?.secondsElapsed
         ))
     }
 
@@ -359,7 +426,7 @@ extension DicomDIMSEServiceSCU {
             return "Transfer syntax mismatch."
         case .unexpectedDIMSECommand:
             return "Unexpected DIMSE command."
-        case .dimseStatusFailure(let status):
+        case .dimseStatusFailure(let status, _):
             return String(format: "DIMSE status failure 0x%04X.", status)
         case .networkTimeout(let operation):
             return "Network timeout while \(operation)."
@@ -375,12 +442,18 @@ extension DicomDIMSEServiceSCU {
             return "User identity requires TLS."
         case .returnedStorageNotNegotiated:
             return "No returned-storage capability negotiated for C-GET."
+        case .tlsRecordInPlaceOfPDU:
+            return "TLS record received in place of a PDU."
+        case .tlsHandshakeAnsweredInClear:
+            return "TLS handshake answered without TLS."
         case .outcomeUncertain:
             return "DIMSE outcome uncertain; request was not replayed."
         case .storageCommitmentRoleNotNegotiated:
             return "Storage Commitment SCP role was not negotiated."
         case .duplicatePDUParameter:
             return "Association PDU repeats a sub-item."
+        case .associationNotOpened:
+            return "Association not opened."
         case .operationCancelled(let operation):
             return "DIMSE operation cancelled: \(operation)."
         }
@@ -388,13 +461,23 @@ extension DicomDIMSEServiceSCU {
 
     /// One context per abstract syntax. A class in `encapsulatedContextSOPClassUIDs` is proposed twice instead, in
     /// the native syntaxes and then, after every other context, in the encapsulated ones (issue #3218): an acceptor
-    /// picks one syntax per context, so a peer that holds both forms can return each as stored. An association holds
-    /// at most 128 contexts; the second contexts are the first to go.
+    /// picks one syntax per context, so a peer that holds both forms can return each as stored.
+    ///
+    /// A class that is also in `perSyntaxContextSOPClassUIDs` gets one context per encapsulated syntax in place of
+    /// the single encapsulated one (issue #3383), so a peer that holds the class in two compressed syntaxes and
+    /// does not transcode can return both. These are the classes the caller knows the study to hold.
+    ///
+    /// An association holds at most 128 contexts. The first contexts of every class always fit; then come the
+    /// per-syntax contexts, one syntax at a time across the classes, so every class has its preferred compressed
+    /// syntax before any has its second; the single encapsulated contexts of the remaining classes are the first
+    /// to go, those outside `DicomStorageSOPClassUIDs.commonClinicalStorage` before the common ones (issue #3443).
     func presentationContexts(for abstractSyntaxUIDs: [String],
                               transferSyntaxes: [DicomTransferSyntax],
-                              encapsulatedContextSOPClassUIDs: Set<String> = []) -> [DicomPresentationContextRequest] {
+                              encapsulatedContextSOPClassUIDs: Set<String> = [],
+                              perSyntaxContextSOPClassUIDs: Set<String> = []) -> [DicomPresentationContextRequest] {
         var seen: Set<String> = []
         var proposals: [(uid: String, syntaxes: [DicomTransferSyntax])] = []
+        var perSyntaxProposals: [(uid: String, syntaxes: [DicomTransferSyntax])] = []
         var encapsulatedProposals: [(uid: String, syntaxes: [DicomTransferSyntax])] = []
         for uid in abstractSyntaxUIDs where seen.insert(uid).inserted {
             let syntaxes = DicomStorageSOPClassUIDs.transferSyntaxes(transferSyntaxes, forAbstractSyntax: uid)
@@ -402,12 +485,22 @@ extension DicomDIMSEServiceSCU {
             let encapsulated = syntaxes.filter(\.registryEntry.isEncapsulated)
             if encapsulatedContextSOPClassUIDs.contains(uid), !native.isEmpty, !encapsulated.isEmpty {
                 proposals.append((uid, native))
-                encapsulatedProposals.append((uid, encapsulated))
+                if perSyntaxContextSOPClassUIDs.contains(uid) {
+                    perSyntaxProposals.append((uid, encapsulated))
+                } else {
+                    encapsulatedProposals.append((uid, encapsulated))
+                }
             } else {
                 proposals.append((uid, syntaxes))
             }
         }
-        return (proposals + encapsulatedProposals).prefix(128).enumerated().map { index, proposal in
+        let rounds = perSyntaxProposals.map(\.syntaxes.count).max() ?? 0
+        let onePerSyntax = (0..<rounds).flatMap { round in
+            perSyntaxProposals.filter { round < $0.syntaxes.count }.map { ($0.uid, [$0.syntaxes[round]]) }
+        }
+        let common = encapsulatedProposals.filter { DicomStorageSOPClassUIDs.commonClinicalStorage.contains($0.uid) }
+        let uncommon = encapsulatedProposals.filter { !DicomStorageSOPClassUIDs.commonClinicalStorage.contains($0.uid) }
+        return (proposals + onePerSyntax + common + uncommon).prefix(128).enumerated().map { index, proposal in
             DicomPresentationContextRequest(id: UInt8(index * 2 + 1), abstractSyntaxUID: proposal.uid,
                                             transferSyntaxes: proposal.syntaxes)
         }
@@ -531,19 +624,9 @@ extension DicomDIMSEServiceSCU {
                          presentationContextID: UInt8,
                          association: DicomAssociation,
                          transport: DicomAssociationTransport) throws {
-        let pdvOverhead = 6
         let maximumPDULength = association.accept.maximumPDULength
-        let maximumFragmentLength: Int
-        if maximumPDULength == 0 {
-            maximumFragmentLength = max(1, data.count)
-        } else {
-            guard maximumPDULength > pdvOverhead else {
-                throw DicomNetworkError.invalidPDULength(
-                    expected: pdvOverhead + 1,
-                    actual: Int(maximumPDULength)
-                )
-            }
-            maximumFragmentLength = Int(maximumPDULength) - pdvOverhead
+        guard let maximumFragmentLength = DicomPDV.maximumFragmentLength(peerMaximumPDULength: maximumPDULength) else {
+            throw DicomNetworkError.invalidPDULength(expected: DicomPDV.headerLength + 1, actual: Int(maximumPDULength))
         }
 
         if data.isEmpty {
@@ -638,7 +721,7 @@ extension DicomDIMSEServiceSCU {
             throw DicomNetworkError.malformedCommandSet("Response is missing Status (0000,0900).")
         }
         guard DicomDIMSEStatusClass(status: status).isSuccessOrWarning else {
-            throw DicomNetworkError.dimseStatusFailure(status)
+            throw DicomNetworkError.dimseStatusFailure(status, comment: command.errorComment)
         }
     }
 
@@ -672,7 +755,8 @@ extension DicomDIMSEServiceSCU {
                                   remainingSuboperations: command.remainingSuboperations,
                                   completedSuboperations: command.completedSuboperations,
                                   failedSuboperations: command.failedSuboperations,
-                                  warningSuboperations: command.warningSuboperations)
+                                  warningSuboperations: command.warningSuboperations,
+                                  errorComment: command.errorComment)
     }
 
     func sendNormalizedCreate(operation: DicomDIMSEOperation,
@@ -1158,7 +1242,7 @@ final class DicomPrintExchange {
         guard let status = response.status else { throw DicomNetworkError.malformedCommandSet("Missing print status.") }
         records.append(.init(kind: kind, sopClassUID: sop, sopInstanceUID: actualUID, status: status))
         guard DicomDIMSEStatusClass(status: status).isSuccessOrWarning else {
-            throw DicomNetworkError.dimseStatusFailure(status)
+            throw DicomNetworkError.dimseStatusFailure(status, comment: response.errorComment)
         }
         guard !actualUID.isEmpty else { throw DicomPrintManagementError.missingCreatedUID(sop) }
         if kind == .get, sop == DicomNetworkUID.printerSOPClass, let reply {

@@ -18,6 +18,7 @@ struct AuditCommand: AsyncParsableCommand {
         static let configuration = CommandConfiguration(commandName: "emit")
         @Option(name: .long) var syslog: String?
         @Flag(name: .long) var tls = false
+        @Flag(name: .long, help: "Send one message per UDP datagram (RFC 5426) instead of TCP.") var udp = false
         @Option(name: .long) var tlsCa: String?
         @Option(name: .long) var event: String = "dicomInstancesAccessed"
         @Option(name: .long) var studyUid: String?
@@ -45,6 +46,8 @@ struct AuditCommand: AsyncParsableCommand {
         mutating func run() async throws {
             guard tls || tlsCa == nil else { throw ValidationError("--tls-ca requires --tls") }
             guard syslog != nil || !tls else { throw ValidationError("--tls requires --syslog") }
+            guard syslog != nil || !udp else { throw ValidationError("--udp requires --syslog") }
+            guard !(udp && tls) else { throw ValidationError("--udp cannot be combined with --tls") }
             let message = try makeEvent()
             print(DicomAuditMessageXML.serialize(message), terminator: "")
             if let syslog {
@@ -53,7 +56,8 @@ struct AuditCommand: AsyncParsableCommand {
                       parts.path.isEmpty, parts.query == nil, parts.fragment == nil else { throw ValidationError("Expected host:port") }
                 let sink = try DicomAuditSyslogSink(host: host, port: UInt16(port),
                     tls: .init(mode: tls ? .enabled : .disabled, serverName: host,
-                               material: tlsCa.map { .init(trustStorePath: $0) }))
+                               material: tlsCa.map { .init(trustStorePath: $0) }),
+                    transport: udp ? .datagram : .stream)
                 try await sink.record(message)
             }
         }
@@ -64,13 +68,16 @@ struct AuditCommand: AsyncParsableCommand {
         @Option(name: .long) var tlsCertificate: String?
         @Option(name: .long) var tlsKey: String?
         @Option(name: .long) var count: Int = 1
+        @Flag(name: .long, help: "Receive UDP datagrams (RFC 5426) instead of TCP.") var udp = false
         mutating func run() async throws {
             guard count > 0, count <= 10000, (tlsCertificate == nil) == (tlsKey == nil) else {
                 throw ValidationError("Positive --count and paired TLS certificate/key required")
             }
+            guard !(udp && tlsCertificate != nil) else { throw ValidationError("--udp cannot be combined with TLS") }
             let receiver = DicomAuditSyslogReceiver(port: port,
                 tls: .init(mode: tlsCertificate == nil ? .disabled : .enabled,
-                           material: .init(certificatePath: tlsCertificate, privateKeyPath: tlsKey)))
+                           material: .init(certificatePath: tlsCertificate, privateKeyPath: tlsKey)),
+                transport: udp ? .datagram : .stream)
             _ = try await receiver.start(); defer { receiver.stop() }
             var printed = 0
             while printed < count {

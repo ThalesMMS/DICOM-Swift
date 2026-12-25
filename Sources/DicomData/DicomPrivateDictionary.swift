@@ -108,7 +108,7 @@ public struct DicomPrivateDictionary: Sendable {
         return identifier.isEmpty ? nil : identifier
     }
 
-    static func isCreatorTag(_ tag: Int) -> Bool {
+    package static func isCreatorTag(_ tag: Int) -> Bool {
         let group = (tag >> 16) & 0xFFFF
         return group >= 9 && group != 0xFFFF && !group.isMultiple(of: 2) && (0x10...0xFF).contains(tag & 0xFFFF)
     }

@@ -12,7 +12,7 @@ import Foundation
 public enum DicomCDANarrativeExtractor {
     public static let maximumDocumentBytes = 16 * 1_024 * 1_024
 
-    private static func extract(_ data: Data) throws -> DicomCDANarrative {
+    private static func extract(_ data: Data, revisionLabels: DicomCDARevisionLabels) throws -> DicomCDANarrative {
         guard !data.isEmpty else {
             throw DicomCDAContentError.malformedXML
         }
@@ -23,7 +23,7 @@ public enum DicomCDANarrativeExtractor {
             throw DicomCDAContentError.unsafeXML
         }
 
-        let delegate = DicomCDANarrativeDelegate()
+        let delegate = DicomCDANarrativeDelegate(revisionLabels: revisionLabels)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldProcessNamespaces = true
@@ -46,9 +46,13 @@ public enum DicomCDANarrativeExtractor {
     }
 
     /// Narrative extraction, not CDA R2 validation. No resources or external entities are loaded.
-    public static func parse(_ data: Data) -> DicomDocumentContentResult<DicomCDANarrative> {
+    /// Superscripts and subscripts are written with Unicode characters or as `^(...)` and `_(...)`, and text marked as
+    /// deleted or inserted is written in brackets after its label.
+    public static func parse(
+        _ data: Data, revisionLabels: DicomCDARevisionLabels = .init()
+    ) -> DicomDocumentContentResult<DicomCDANarrative> {
         let limitations = ["Narrative extraction, not CDA R2 validation.", "Embedded media, links, styles and non-narrative entries are not interpreted."]
-        do { return .init(value: try extract(data), limitations: limitations) }
+        do { return .init(value: try extract(data, revisionLabels: revisionLabels), limitations: limitations) }
         catch { return .init(value: nil, diagnostics: [.init(code: String(describing: error), reason: error.localizedDescription)], limitations: limitations) }
     }
 

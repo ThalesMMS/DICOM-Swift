@@ -335,6 +335,10 @@ public struct DicomSRDocument: Equatable, Sendable {
     public static let mammographyCADSRStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.50"
     public static let chestCADSRStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.65"
     public static let colonCADSRStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.69"
+    public static let xRayRadiationDoseSRStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.67"
+    public static let radiopharmaceuticalRadiationDoseSRStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.68"
+    public static let patientRadiationDoseSRStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.73"
+    public static let enhancedXRayRadiationDoseSRStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.76"
 
     public static let structuredReportSOPClassUIDs: Set<String> = [
         basicTextSRStorageSOPClassUID,
@@ -345,7 +349,11 @@ public struct DicomSRDocument: Equatable, Sendable {
         keyObjectSelectionDocumentStorageSOPClassUID,
         mammographyCADSRStorageSOPClassUID,
         chestCADSRStorageSOPClassUID,
-        colonCADSRStorageSOPClassUID
+        colonCADSRStorageSOPClassUID,
+        xRayRadiationDoseSRStorageSOPClassUID,
+        radiopharmaceuticalRadiationDoseSRStorageSOPClassUID,
+        patientRadiationDoseSRStorageSOPClassUID,
+        enhancedXRayRadiationDoseSRStorageSOPClassUID
     ]
 
     public let sopClassUID: String?
@@ -781,10 +789,7 @@ public enum DicomStructuredReportBuilder {
     }
 
     static func codedConceptDataSet(_ concept: DicomCodedConcept) -> DicomDataSet {
-        var elements = [
-            string(.codeValue, vr: .SH, concept.codeValue),
-            string(.codingSchemeDesignator, vr: .SH, concept.codingSchemeDesignator)
-        ]
+        var elements = concept.codeElements
         if let version = concept.codingSchemeVersion {
             elements.append(.init(tag: 0x00080103, vr: .SH, value: .strings([version])))
         }
@@ -1089,16 +1094,16 @@ enum DicomSRParser {
             uidValue: dataSet.string(for: .uid),
             referencedSOPs: referencedSOPs,
             graphicType: dataSet.string(for: .graphicType),
-            graphicData: dataSet.floats(for: .graphicData),
+            graphicData: dataSet.coordinates(for: DicomTag.graphicData.rawValue),
             trackingID: dataSet.string(for: .trackingID),
             trackingUID: dataSet.string(for: .trackingUID),
             children: children,
             frameOfReferenceUID: dataSet.string(for: 0x30060024),
             fiducialUID: dataSet.string(for: 0x0070031A),
             temporalRangeType: dataSet.string(for: 0x0040A130),
-            referencedSamplePositions: dataSet.ints(for: 0x0040A132),
-            referencedTimeOffsets: dataSet.floats(for: 0x0040A138),
-            referencedDateTimes: dataSet.strings(for: 0x0040A13A).compactMap { DicomDateTime($0) },
+            referencedSamplePositions: dataSet.integerCoordinates(for: 0x0040A132),
+            referencedTimeOffsets: dataSet.coordinates(for: 0x0040A138),
+            referencedDateTimes: dataSet.dateTimeCoordinates(for: 0x0040A13A),
             numericValueQualifier: dataSet.sequenceItems(for: 0x0040A301).first.flatMap { DicomCodedConcept(dataSet: $0.dataSet) },
             floatingPointValue: measuredValue?.float(for: 0x0040A161),
             rationalNumeratorValue: measuredValue?.int(for: 0x0040A162),
@@ -1171,21 +1176,7 @@ enum DicomSRParser {
     }
 
     private static func parseItems(in decoder: DCMDecoder, for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = decoder.tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= decoder.dicomData.count else {
-            return []
-        }
-        let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) ?? .explicitVRLittleEndian
-        return (try? DicomSequenceValueParser.parseItems(
-            in: decoder.dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: decoder.littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: decoder.activeCharacterSet
-        )) ?? []
+        decoder.sequenceItemsUnsafe(for: tag)
     }
 }
 

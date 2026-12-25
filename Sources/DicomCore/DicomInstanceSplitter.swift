@@ -105,8 +105,15 @@ public struct DicomInstanceSplitter: Sendable {
         guard rows > 0, columns > 0, [1, 8, 16].contains(bitsAllocated) else { throw SplitError.unsupportedPixelStructure("Rows/Columns/Bits Allocated") }
         guard let syntax = DicomTransferSyntax(uid: decoder.info(for: .transferSyntaxUID)) else { throw SplitError.unsupportedTransferSyntax(decoder.info(for: .transferSyntaxUID)) }
         let sourceSOPInstanceUID = decoder.info(for: .sopInstanceUID)
+        // One identifier is made per frame: a count the Pixel Data cannot hold is refused before that.
+        let storableFrameCount = decoder.storableFrameCount
+        guard frameCount <= storableFrameCount else { throw SplitError.pixelDataSizeMismatch(expected: frameCount, actual: storableFrameCount) }
         let ids = try Self.validated(identifiers ?? Identifiers(seriesInstanceUID: DicomDataSetWriter.makeUID(), sopInstanceUIDs: (0..<frameCount).map { _ in DicomDataSetWriter.makeUID() }),
                                      frameCount: frameCount, source: source)
+        // The provenance of each frame takes the place of the source's own Source Image Sequence.
+        do { try decoder.requireReadableSequences(except: [DicomTag.sourceImageSequence.rawValue]) } catch {
+            throw SplitError.unreadable((error as? LocalizedError)?.errorDescription ?? "\(error)")
+        }
         // Frame payloads: native slices or encapsulated fragments per frame.
         var frames: [Data] = []
         var pixelVR: DicomVR = bitsAllocated > 8 ? .OW : .OB
@@ -128,7 +135,8 @@ public struct DicomInstanceSplitter: Sendable {
             }
             frames = (0..<frameCount).map { Data(bytes[bytes.startIndex + $0 * frameBytes..<bytes.startIndex + ($0 + 1) * frameBytes]) }
         }
-        var template = source
+        // What follows the Pixel Data (signatures, padding, the raw data of the whole clip) is not of one frame.
+        var template = DicomPart10PixelDataPreserver.describingPixelWords(of: decoder, in: decoder.dataSet)
         [DicomTag.numberOfFrames.rawValue, DicomTag.frameIncrementPointer.rawValue, 0x0018_1063, 0x0018_1065, 0x0018_2001, 0x0018_2002,
          0x0018_2003, 0x0018_2004, 0x0018_2005, 0x0018_2006, 0x0028_6010, DicomTag.extendedOffsetTable.rawValue, DicomTag.extendedOffsetTableLengths.rawValue,
          DicomTag.pixelData.rawValue].forEach { template.remove($0) }

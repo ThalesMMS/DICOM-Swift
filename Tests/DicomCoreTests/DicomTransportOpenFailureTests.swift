@@ -77,6 +77,104 @@ final class DicomTransportOpenFailureTests: XCTestCase {
         #endif
     }
 
+    /// Issue #4312: `close()` during `open()` did not wake the caller, who waited out the whole timeout. 192.0.2.1 is
+    /// reserved for documentation, so nothing answers there with or without a network.
+    func test_closeWhileOpening_endsTheWaitAsCancelled() throws {
+        #if canImport(Network)
+        let timeout: TimeInterval = 30
+        for delay in [nil, 0.3] as [TimeInterval?] {
+            let transport = DicomTCPAssociationTransport(host: "192.0.2.1", port: 104, timeout: timeout)
+            if let delay {
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay) { transport.close() }
+            } else {
+                transport.close()
+            }
+            let startedAt = Date()
+            XCTAssertThrowsError(try transport.open()) { error in
+                guard case .operationCancelled? = error as? DicomNetworkError else {
+                    return XCTFail("expected a cancellation, got \(error)")
+                }
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(startedAt), timeout / 3)
+        }
+        #else
+        throw XCTSkip("Network framework is unavailable on this platform.")
+        #endif
+    }
+
+    /// The operation handle reaches the connection before it is open, also without an association pool.
+    func test_cancelledOperation_doesNotWaitForItsConnection() throws {
+        #if canImport(Network)
+        let timeout: TimeInterval = 30
+        let handle = DicomDIMSEOperationHandle()
+        let scu = DicomDIMSEServiceSCU(
+            configuration: DicomDIMSEConnectionConfiguration(host: "192.0.2.1", port: 104, calledAETitle: "PRINT",
+                                                             callingAETitle: "SCU", timeout: timeout),
+            operationHandle: handle
+        )
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { handle.cancel() }
+        let startedAt = Date()
+        XCTAssertThrowsError(try scu.queryPrinter()) { error in
+            guard case .operationCancelled? = error as? DicomNetworkError else {
+                return XCTFail("expected a cancellation, got \(error)")
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(startedAt), timeout / 3)
+        #else
+        throw XCTSkip("Network framework is unavailable on this platform.")
+        #endif
+    }
+
+    /// The same with an association pool, whose lease has no session to close until the association is open.
+    func test_cancelledPooledOperation_doesNotWaitForItsConnection() throws {
+        #if canImport(Network)
+        let timeout: TimeInterval = 30
+        for delay in [0, 0.3] {
+            let handle = DicomDIMSEOperationHandle()
+            let breaker = DicomNetworkCircuitBreaker(policy: .init(failureThreshold: 1))
+            let scu = DicomDIMSEAssociationPool().service(
+                for: DicomDIMSEConnectionConfiguration(host: "192.0.2.1", port: 104, calledAETitle: "ARCHIVE",
+                                                       callingAETitle: "SCU", timeout: timeout),
+                circuitBreaker: breaker, operationHandle: handle
+            )
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { handle.cancel() }
+            let startedAt = Date()
+            XCTAssertThrowsError(try scu.verify()) { error in
+                guard case .operationCancelled? = error as? DicomNetworkError else {
+                    return XCTFail("expected a cancellation, got \(error)")
+                }
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(startedAt), timeout / 3)
+            XCTAssertEqual(breaker.state, .closed)
+        }
+        #else
+        throw XCTSkip("Network framework is unavailable on this platform.")
+        #endif
+    }
+
+    /// The connection is open and the peer does not answer the A-ASSOCIATE-RQ.
+    func test_cancelledPooledOperation_doesNotWaitForTheAnswerToItsAssociation() throws {
+        let transport = UnansweredTransport()
+        defer { transport.close() }
+        let handle = DicomDIMSEOperationHandle()
+        let scu = DicomDIMSEAssociationPool(transportFactory: { _ in transport }).service(
+            for: DicomDIMSEConnectionConfiguration(host: "127.0.0.1", port: 104, calledAETitle: "ARCHIVE",
+                                                   callingAETitle: "SCU", timeout: 30),
+            operationHandle: handle
+        )
+        DispatchQueue.global().async {
+            _ = transport.isWaiting.wait(timeout: .now() + 10)
+            handle.cancel()
+        }
+        let startedAt = Date()
+        XCTAssertThrowsError(try scu.verify()) { error in
+            guard case .operationCancelled? = error as? DicomNetworkError else {
+                return XCTFail("expected a cancellation, got \(error)")
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(startedAt), 10)
+    }
+
     /// The control: the same transport against a port that is listening opens.
     /// Without it, the test above would pass just as well against an `open()`
     /// that failed instantly on everything.
@@ -100,4 +198,22 @@ final class DicomTransportOpenFailureTests: XCTestCase {
         throw XCTSkip("Network framework is unavailable on this platform.")
         #endif
     }
+}
+
+/// Accepts what it is sent and answers nothing: a read lasts until `close()`, or 30 seconds.
+private final class UnansweredTransport: DicomCancellableAssociationTransport, @unchecked Sendable {
+    let isWaiting = DispatchSemaphore(value: 0)
+    private let closed = DispatchSemaphore(value: 0)
+
+    func writePDU(_: Data) throws {}
+
+    func readPDU() throws -> Data {
+        isWaiting.signal()
+        guard closed.wait(timeout: .now() + 30) == .success else {
+            throw DicomNetworkError.networkTimeout("reading PDU")
+        }
+        throw DicomNetworkError.networkUnavailable("Transport closed.")
+    }
+
+    func close() { closed.signal() }
 }

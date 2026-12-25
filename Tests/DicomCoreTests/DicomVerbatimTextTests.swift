@@ -100,6 +100,48 @@ final class DicomVerbatimTextTests: XCTestCase {
         }
     }
 
+    /// Issue #4417: a DS longer than 16 bytes, or one with a decimal comma, goes back as it was read when something
+    /// else changes, also in a tag the header parse handles itself (Pixel Spacing) and inside a sequence. A new value
+    /// is still checked.
+    func test_decimalStringTheWriterRefuses_isWrittenAsReadUntilItChanges() throws {
+        let long = #"0.48828124999999994\0.48828124999999994"#
+        func decimal(_ tag: Int, _ text: String) -> DicomDataElement {
+            let value = DicomDataValue.strings(text.components(separatedBy: #"\"#))
+            return DicomDataElement(tag: tag, vr: .DS, value: value, verbatimText: DicomVerbatimText(bytes: Data(text.utf8), value: value))
+        }
+        let original = try Self.source(characterSet: "ISO_IR 100", accession: Array("ACC1".utf8))
+        var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: original))
+        dataSet.set(decimal(DicomTag.pixelSpacing.rawValue, long))
+        dataSet.set(decimal(0x0018_1100, "250,5 "))
+        dataSet.set(DicomDataElement(tag: 0x0028_9110, vr: .SQ, value: .sequence([
+            DicomSequenceItem(dataSet: DicomDataSet(elements: [decimal(DicomTag.pixelSpacing.rawValue, long)]))
+        ])))
+        let source = try DicomDataSetWriter.part10Data(from: dataSet)
+
+        let comment = DicomDataElement(tag: 0x0032_4000, vr: .LT, value: .strings(["comment"]))
+        for output in [try DicomPart10Rewriter().rewrite(source, replacing: [comment]).fileData,
+                       try DicomAnonymizer().rewrite(source).fileData,
+                       try DicomTranscoder().transcode(source, to: .implicitVRLittleEndian)] {
+            let reread = try DCMDecoder(data: output).dataSet
+            XCTAssertEqual(reread.strings(for: .pixelSpacing), ["0.48828124999999994", "0.48828124999999994"])
+            XCTAssertEqual(reread.strings(for: 0x0018_1100), ["250,5"])
+            XCTAssertEqual(reread.sequenceItems(for: 0x0028_9110).first?[DicomTag.pixelSpacing]?.stringValues,
+                           ["0.48828124999999994", "0.48828124999999994"])
+        }
+        XCTAssertThrowsError(try DicomPart10Rewriter().rewrite(source, replacing: [
+            DicomDataElement(tag: 0x0018_1100, vr: .DS, value: .strings(["250.50000000000000001"]))
+        ]))
+    }
+
+    func test_isWritable_agreesWithTheWriter() {
+        for text in ["", "1", "-1.5e+003", " 12 \\ .5", "5.", "0.48828125\\1", "1234567890123456", "1E-05", "1e290 ", "+3\0"] {
+            XCTAssertTrue(DicomDecimalString.isWritable(Data(text.utf8)), text)
+        }
+        for text in ["12345678901234567", "1,5", ".", "-", "1e", "1e999", "1.2.3", "abc", "1\\0.48828124999999994", "1 2"] {
+            XCTAssertFalse(DicomDecimalString.isWritable(Data(text.utf8)), text)
+        }
+    }
+
     func test_aValidSource_keepsNoVerbatimCopies() throws {
         let source = try Self.source(characterSet: "ISO_IR 100", accession: Array("ACC1".utf8))
         XCTAssertTrue(DicomDataSetWriter.verbatimTextElements(in: try DCMDecoder(data: source).dataSet).isEmpty)

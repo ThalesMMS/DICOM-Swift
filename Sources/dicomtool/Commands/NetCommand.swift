@@ -271,7 +271,10 @@ struct NetCommand: AsyncParsableCommand {
             if let file {
                 let url = URL(fileURLWithPath: file)
                 if url.pathExtension.lowercased() == "json" {
-                    let sets = try DicomJSONCodec.decode(Data(contentsOf: url))
+                    // The attributes go out in a DIMSE data set, which cannot carry undeclared non-ASCII text.
+                    var options = DicomJSONCodec.DecodingOptions()
+                    options.declaresUnicodeCharacterSet = true
+                    let sets = try DicomJSONCodec.decode(Data(contentsOf: url), options: options)
                     guard sets.count == 1 else { throw ValidationError("Provide one JSON dataset") }
                     return sets[0].dataSet
                 }

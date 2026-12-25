@@ -49,7 +49,7 @@ public enum DicomJ2KCodestreamInspector {
             } else if length == 0 {
                 length = data.endIndex - cursor
             }
-            guard length >= payloadStart - cursor, cursor + length <= data.endIndex else { throw Failure.invalidStream }
+            guard length >= payloadStart - cursor, length <= data.endIndex - cursor else { throw Failure.invalidStream }
             let payload = data[payloadStart..<(cursor + length)]
             switch type {
             case "ftyp":
@@ -83,6 +83,8 @@ public enum DicomJ2KCodestreamInspector {
         public let stageCount: Int
         public let arrayBasedCollections: Int
         public let waveletBasedCollections: Int
+        /// Wavelet-based collections whose kernel is neither the 9-7 nor the 5-3 filter of Part 1 (an ATK kernel).
+        public let arbitraryKernelCollections: Int
         public let reversibleCollections: Int
         public let decorrelationArrays: Int
         public let dependencyArrays: Int
@@ -161,7 +163,7 @@ public enum DicomJ2KCodestreamInspector {
             var capabilities = 0, width = 0, height = 0, components: [Component] = []
             var cod: (progression: Int, layers: Int, mct: Bool, reversible: Bool, levels: Int, ht: Bool)?
             var quantization: Int?, cap = false, tlm = false, tileCount = 0
-            var mctValue = 0, stages = 0, arrayCollections = 0, waveletCollections = 0, reversibleCollections = 0
+            var mctValue = 0, stages = 0, arrayCollections = 0, waveletCollections = 0, arbitraryKernelCollections = 0, reversibleCollections = 0
             var decorrelationArrays = 0, dependencyArrays = 0, offsetArrays = 0, annexJMarkers = 0
             var outputComponents: [Component]?
             var componentTransforms: [Int: Bool] = [:], componentQuantization: [Int: Int] = [:]
@@ -249,8 +251,10 @@ public enum DicomJ2KCodestreamInspector {
                     let end = cursor + 2 + length
                     for _ in 0..<word(start + 5) {
                         guard offset + 3 <= end else { throw Failure.invalidStream }
-                        // Xmcci (T.801 Table A.36): 0 array-based dependency, 1 array-based decorrelation, 2/3 wavelet-based.
+                        // Xmcci (T.801 Table A.36): 0 array-based dependency, 1 array-based decorrelation, 3 wavelet-based;
+                        // 2 is reserved.
                         let kind = Int(bytes[offset]) & 0x3
+                        guard kind != 2 else { throw Failure.invalidStream }
                         let inputCount = word(offset + 1)
                         let inputWidth = inputCount & 0x8000 != 0 ? 2 : 1
                         offset += 3 + (inputCount & 0x7FFF) * inputWidth
@@ -261,8 +265,18 @@ public enum DicomJ2KCodestreamInspector {
                         guard offset + 3 <= end else { throw Failure.invalidStream }
                         let tmcc = Int(bytes[offset]) << 16 | word(offset + 1)
                         offset += 3
-                        if kind <= 1 { arrayCollections += 1 } else { waveletCollections += 1 }
-                        if (tmcc >> 16) & 1 == 1 { reversibleCollections += 1 }
+                        if kind <= 1 {
+                            arrayCollections += 1
+                            if (tmcc >> 16) & 1 == 1 { reversibleCollections += 1 }
+                        } else {
+                            // A wavelet-based collection ends with Omcci (4); its Tmcci names the kernel in bits 0–7
+                            // (0 the irreversible 9-7, 1 the reversible 5-3, 2 and above an ATK kernel).
+                            guard offset + 4 <= end else { throw Failure.invalidStream }
+                            offset += 4
+                            waveletCollections += 1
+                            if tmcc & 0xFF == 1 { reversibleCollections += 1 }
+                            if tmcc & 0xFF > 1 { arbitraryKernelCollections += 1 }
+                        }
                     }
                 case 0x77:
                     // MCO.
@@ -380,7 +394,7 @@ public enum DicomJ2KCodestreamInspector {
             guard nextParts.count == tileCount, declaredParts.allSatisfy({ nextParts[$0.key, default: 0] >= $0.value }) else { throw Failure.invalidStream }
             let annexJ: AnnexJ? = annexJMarkers == 0 ? nil : AnnexJ(
                 componentCount: components.count, stageCount: stages, arrayBasedCollections: arrayCollections,
-                waveletBasedCollections: waveletCollections, reversibleCollections: reversibleCollections,
+                waveletBasedCollections: waveletCollections, arbitraryKernelCollections: arbitraryKernelCollections, reversibleCollections: reversibleCollections,
                 decorrelationArrays: decorrelationArrays, dependencyArrays: dependencyArrays, offsetArrays: offsetArrays,
                 outputComponents: outputComponents, usesLegacyIsisMarkerCodes: legacyAnnexJ)
             return .init(capabilities: capabilities, width: width, height: height, components: components, progressionOrder: cod.progression,

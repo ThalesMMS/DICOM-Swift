@@ -144,10 +144,10 @@ final class DicomRecallCoordinatorTests: XCTestCase {
         let first = fixture.coordinator(store: store, quotas: .init(maxConcurrentTransfers: 1))
         let task = Task { try await first.recall(items: items, from: "source", to: "destination") }
         try await eventually { await store.keys == ["a", "b"] }
-        let saved = try XCTUnwrap(fixture.journal.pending().first)
-        XCTAssertEqual(saved.items.map(\.state), [.verified, .inFlight])
         task.cancel()
         await storageError(.cancelled) { _ = try await task.value }
+        let saved = try XCTUnwrap(fixture.journal.pending().first)
+        XCTAssertEqual(saved.items.map(\.state), [.verified, .inFlight])
         await store.release("b")
         try await eventually { await store.active == 0 }
         let stage = fixture.journalURL.appendingPathComponent("staging/orphan")
@@ -168,6 +168,72 @@ final class DicomRecallCoordinatorTests: XCTestCase {
         let restoredPlacement = try await second.placement(after: results[0].items[0])
         XCTAssertEqual(restoredPlacement.state, .available)
         XCTAssertTrue(try fixture.journal.pending().isEmpty)
+    }
+
+    /// The manifest names every image, so writing it for each one cost the square of their number.
+    func test_manifestIsNotSavedForEachItem() async throws {
+        let fixture = try PlacementFixture()
+        defer { fixture.clean() }
+        let items = try (0..<200).map { try fixture.item("object\($0)", bytes: Data("object \($0)".utf8)) }
+        let journalFiles = ReadCountingFileSystem()
+        let journal = DicomTransferJournal(directory: fixture.journalURL, fileSystem: journalFiles)
+        let coordinator = DicomRecallCoordinator(providers: [
+            "source": DicomLocalDiskProvider(id: "source", root: fixture.source),
+            "destination": DicomLocalDiskProvider(id: "destination", root: fixture.destination)
+        ], journal: journal)
+
+        let result = try await coordinator.recall(items: items, from: "source", to: "destination")
+
+        XCTAssertEqual(result.totals.verifiedItems, items.count)
+        XCTAssertEqual(try journal.load(transferID: result.transferID), result)
+        XCTAssertLessThan(journalFiles.writeCount, items.count / 4)
+    }
+
+    /// The process ended with a manifest behind the disk, in the format of the versions that saved it for each item.
+    func test_resumeOfAManifestBehindTheDisk_cleansPartialsAndCopiesNothingTwice() async throws {
+        let fixture = try PlacementFixture()
+        defer { fixture.clean() }
+        var items = try ["verified", "started", "finished", "waiting"].map { try fixture.item($0) }
+        items[0].state = .verified
+        items[1].state = .inFlight
+        for name in ["verified", "finished"] {
+            try FileManager.default.copyItem(at: fixture.source.appendingPathComponent(name),
+                                             to: fixture.destination.appendingPathComponent(name))
+        }
+        for name in ["started", "waiting"] {
+            try Data("interrupted".utf8).write(to: fixture.destination.appendingPathComponent(name + ".partial"))
+        }
+        let manifest = DicomTransferManifest(sourceProviderID: "source", destinationProviderID: "destination", items: items)
+        try fixture.fileSystem.createDirectory(fixture.journalURL)
+        try manifest.encode().write(to: fixture.journalURL.appendingPathComponent(manifest.transferID + ".json"))
+        let store = GatedObjectStore(root: fixture.source)
+
+        let results = try await fixture.coordinator(store: store).resume()
+
+        XCTAssertEqual(results.map(\.transferID), [manifest.transferID])
+        XCTAssertEqual(results.first?.items.map(\.state), [.verified, .verified, .verified, .verified])
+        let copied = await store.keys
+        XCTAssertEqual(copied.sorted(), ["started", "waiting"])
+        XCTAssertEqual(try fixture.fileSystem.contentsOf(fixture.destination).map(\.lastPathComponent).sorted(),
+                       ["finished", "started", "verified", "waiting"])
+    }
+
+    /// Another transfer can be writing the same object from another provider.
+    func test_resumeOfANewManifest_keepsThePartialFileOfAnotherTransfer() async throws {
+        let fixture = try PlacementFixture()
+        defer { fixture.clean() }
+        try fixture.journal.save(.init(sourceProviderID: "source", destinationProviderID: "destination",
+                                       items: [try fixture.item("shared"), try fixture.item("own")]))
+        let partial = fixture.destination.appendingPathComponent("shared.partial")
+        try Data("being written".utf8).write(to: partial)
+        let coordinator = fixture.coordinator(store: DicomDirectoryObjectStore(root: fixture.source))
+
+        let results = try await coordinator.resume(isInterrupted: false)
+
+        XCTAssertEqual(try Data(contentsOf: partial), Data("being written".utf8))
+        let states = try XCTUnwrap(results.first?.items.map(\.state))
+        XCTAssertEqual(states.last, .verified)
+        guard case .failed? = states.first else { return XCTFail("\(states)") }
     }
 
     func test_corruptionFailsWithSourceUntouched() async throws {

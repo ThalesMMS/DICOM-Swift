@@ -31,6 +31,7 @@ extension DicomTranscoder {
                     + "the source has \(descriptor.bitsAllocated) bits allocated and \(descriptor.samplesPerPixel) samples per pixel."
             )
         }
+        try Self.requireDefinedNativeColour(decoder: decoder)
         return descriptor
     }
 
@@ -71,7 +72,7 @@ extension DicomTranscoder {
         var fragments: [Data] = []
         for index in 0..<frameCount {
             let storedBytes: Data
-            if !decoder.compressedImage, decoder.samplesPerPixel == 3 {
+            if !decoder.compressedImage, decoder.samplesPerPixel == 3, !Self.keepsNativeYBR(decoder: decoder, destination: .rleLossless) {
                 storedBytes = try decoder.displayRGBPixelBuffer(frame: index).rgbData
             } else {
                 storedBytes = try storedFrameBytes(frameReader: frameReader, decoder: decoder, frameIndex: index)
@@ -94,13 +95,13 @@ extension DicomTranscoder {
 
     private func writeRLE(decoder: DCMDecoder, descriptor: DicomCompressedFrameDescriptor, fragments: [Data]) throws -> Data {
         let encapsulation = try Self.encapsulate(fragments: fragments)
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: .rleLossless)
         Self.replaceEncapsulatedPixelData(in: &dataSet, with: encapsulation)
         if descriptor.samplesPerPixel == 3 {
             // Segments are one byte plane per sample; the decoded interleave is what Planar Configuration 0 declares.
-            dataSet.set(DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings(["RGB"])))
-            dataSet.set(DicomDataElement(tag: DicomTag.planarConfiguration.rawValue, vr: .US, value: .unsignedIntegers([0])))
+            try Self.applyStoredColourMetadata(to: &dataSet, decoder: decoder)
         }
+        Self.applyStoredSampleAlignment(to: &dataSet, decoder: decoder)
         return try write(dataSet, decoder: decoder, transferSyntax: .rleLossless)
     }
 }

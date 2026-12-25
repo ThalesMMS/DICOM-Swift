@@ -47,7 +47,7 @@ public enum DicomSCMultiframeModules {
             case .jpeg2000, .jpeg2000Part2, .htj2k: return compression.isLossy ? ["YBR_ICT"] : ["YBR_RCT"]
             case .mpeg2, .h264, .hevc: return ["YBR_PARTIAL_420"]
             case .jpegLS: return compression.isLossy ? nil : ["RGB"]
-            case .jpip, .jpegXL: return nil
+            case .jpip, .jpegXL, .jpegProgressive, .jpegArithmetic, .jpegLosslessArithmetic, .jpegHierarchical: return nil
             }
         }
     }

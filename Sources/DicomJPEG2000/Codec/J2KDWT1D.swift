@@ -303,9 +303,8 @@ public struct J2KDWT1D: Sendable {
             return lowpass
         }
 
-        // For typical dyadic decomposition, lowpass and highpass should have equal
-        // or nearly equal lengths (differ by at most 1)
-        guard abs(lowpass.count - highpass.count) <= 1 else {
+        // The signal starts with a lowpass sample, so the lowpass band is the one that may be a sample longer.
+        guard (0...1).contains(lowpass.count - highpass.count) else {
             throw J2KError.invalidParameter(
                 "Incompatible subband sizes: lowpass=\(lowpass.count), highpass=\(highpass.count)"
             )
@@ -571,14 +570,21 @@ extension J2KDWT1D {
     ///   - lowpass: Lowpass coefficients.
     ///   - highpass: Highpass coefficients.
     ///   - boundaryExtension: How to handle signal boundaries.
+    ///   - origin: Coordinate of the first sample of the signal. At an odd one the highpass band starts first and may
+    ///     hold one sample more than the lowpass band (T.800 F.3.6, issue #3848).
     /// - Returns: Reconstructed signal.
     /// - Throws: ``J2KError/invalidParameter(_:)`` if subbands have incompatible sizes.
     public static func inverseTransform97(
         lowpass: [Double],
         highpass: [Double],
-        boundaryExtension: BoundaryExtension = .symmetric
+        boundaryExtension: BoundaryExtension = .symmetric,
+        origin: Int = 0
     ) throws -> [Double] {
+        // 1 when the signal starts with a highpass sample.
+        let parity = origin & 1
         guard !lowpass.isEmpty else {
+            // T.800 F.3.6: a single sample at an odd coordinate is a highpass one, X = Y / 2.
+            if parity == 1, highpass.count == 1 { return [highpass[0] / 2] }
             throw J2KError.invalidParameter("Lowpass subband cannot be empty")
         }
         // Edge tiles may have dimension=1, producing empty highpass
@@ -586,7 +592,8 @@ extension J2KDWT1D {
             return lowpass
         }
 
-        guard abs(lowpass.count - highpass.count) <= 1 else {
+        // The band that holds the first sample is the one that may be longer.
+        guard (0...1).contains(parity == 0 ? lowpass.count - highpass.count : highpass.count - lowpass.count) else {
             throw J2KError.invalidParameter(
                 "Incompatible subband sizes: lowpass=\(lowpass.count), highpass=\(highpass.count)"
             )
@@ -614,44 +621,42 @@ extension J2KDWT1D {
             odd[i] /= k
         }
 
-        // Undo update 2
-        for i in 0..<lowpassSize {
-            let left = getExtendedValue(odd, index: i - 1, extension: boundaryExtension)
-            let right = i < highpassSize ? odd[i] : getExtendedValue(odd, index: i, extension: boundaryExtension)
-            even[i] -= delta * (left + right)
-        }
-
-        // Undo predict 2
-        for i in 0..<highpassSize {
-            let left = even[i]
-            let right = getExtendedValue(even, index: i + 1, extension: boundaryExtension)
-            odd[i] -= gamma * (left + right)
-        }
-
-        // Undo update 1
-        for i in 0..<lowpassSize {
-            let left = getExtendedValue(odd, index: i - 1, extension: boundaryExtension)
-            let right = i < highpassSize ? odd[i] : getExtendedValue(odd, index: i, extension: boundaryExtension)
-            even[i] -= beta * (left + right)
-        }
-
-        // Undo predict 1
-        for i in 0..<highpassSize {
-            let left = even[i]
-            let right = getExtendedValue(even, index: i + 1, extension: boundaryExtension)
-            odd[i] -= alpha * (left + right)
-        }
+        // Undo update 2, predict 2, update 1 and predict 1
+        undoLifting(&even, by: odd, factor: delta, rightNeighbour: parity, extension: boundaryExtension)
+        undoLifting(&odd, by: even, factor: gamma, rightNeighbour: 1 - parity, extension: boundaryExtension)
+        undoLifting(&even, by: odd, factor: beta, rightNeighbour: parity, extension: boundaryExtension)
+        undoLifting(&odd, by: even, factor: alpha, rightNeighbour: 1 - parity, extension: boundaryExtension)
 
         // Merge
         var result = [Double](repeating: 0, count: n)
         for i in 0..<lowpassSize {
-            result[i * 2] = even[i]
+            result[i * 2 + parity] = even[i]
         }
         for i in 0..<highpassSize {
-            result[i * 2 + 1] = odd[i]
+            result[i * 2 + 1 - parity] = odd[i]
         }
 
         return result
+    }
+
+    /// Undoes one lifting step: every sample of `band` loses `factor` times the sum of its two neighbours, which are
+    /// samples of the other band.
+    ///
+    /// - Parameter rightNeighbour: Index in `other` of the right neighbour of the first sample. The band the signal
+    ///   starts with has 0, its left neighbour being before the signal; the other band has 1.
+    private static func undoLifting(
+        _ band: inout [Double],
+        by other: [Double],
+        factor: Double,
+        rightNeighbour: Int,
+        extension boundaryExtension: BoundaryExtension
+    ) {
+        var left = getExtendedValue(other, index: rightNeighbour - 1, extension: boundaryExtension)
+        for i in 0..<band.count {
+            let right = getExtendedValue(other, index: i + rightNeighbour, extension: boundaryExtension)
+            band[i] -= factor * (left + right)
+            left = right
+        }
     }
 
     /// Gets a value from a Double array with boundary extension.
@@ -785,7 +790,8 @@ extension J2KDWT1D {
             throw J2KError.invalidParameter("Subbands cannot be empty")
         }
 
-        guard abs(lowpass.count - highpass.count) <= 1 else {
+        // The signal starts with a lowpass sample, so the lowpass band is the one that may be a sample longer.
+        guard (0...1).contains(lowpass.count - highpass.count) else {
             throw J2KError.invalidParameter(
                 "Incompatible subband sizes: lowpass=\(lowpass.count), highpass=\(highpass.count)"
             )

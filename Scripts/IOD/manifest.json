@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "dicomEdition": "2026e",
+  "generator": "Scripts/IOD/generate_iod_tables.py",
+  "docbook": [
+    {
+      "file": "part03.xml",
+      "sha256": "7aaaaab92b9038802a02297c16b0db259c3bc04d1470424c8b398063698c4866",
+      "edition": "PS3.3 2026e"
+    },
+    {
+      "file": "part04.xml",
+      "sha256": "f878f8031d7001dd17ee57e06ce878e130ad3925074d7edb65d512b79041a940",
+      "edition": "PS3.4 2026e"
+    }
+  ],
+  "output": {
+    "path": "Sources/DicomData/Resources/DicomIODTable.json",
+    "sha256": "7b8157d332408b519a033a3fd2fe41be51a3a485bcab6f387be358142edffc1a"
+  }
+}

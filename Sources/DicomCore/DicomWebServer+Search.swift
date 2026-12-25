@@ -13,7 +13,8 @@ import Foundation
 /// QIDO-RS attributes: any standard data element keyword or eight-digit hexadecimal tag from the dictionary.
 enum DicomWebSearchAttributes {
     /// Query parameters with a meaning of their own; every other name is an attribute.
-    static let reservedNames: Set<String> = ["limit", "offset", "includefield", "fuzzymatching"]
+    static let reservedNames: Set<String> = ["limit", "offset", "includefield", "fuzzymatching", "emptyvaluematching",
+                                             "multiplevaluematching"]
     /// Value representations whose matching key may list several values: one of them has to match.
     static let listVRs: Set<DicomVR> = [.CS, .UI]
     /// Value representations that attribute value matching cannot compare.
@@ -59,13 +60,20 @@ extension DicomWebServer {
             if !ignored.contains(item.name) { ignored.append(item.name) }
             return true
         }
+        // With `multiplevaluematching=true` a key of a value representation of PS3.4 C.2.2.2.8 lists the values the
+        // attribute has to hold, all of them.
+        let multipleValueMatching = items.contains { $0.name == "multiplevaluematching" && $0.value == "true" }
+        func takesList(_ vr: DicomVR) -> Bool {
+            DicomWebSearchAttributes.listVRs.contains(vr)
+                || (multipleValueMatching && DicomQueryMatcher.multipleValueVRs.contains(vr))
+        }
         // A key that lists several values, as `CT,MR`, may also come as the same key repeated. The repetitions are
         // read as that list where a list is matched, code strings and UIDs; any other repeated key is refused.
         var merged: [URLQueryItem] = []
         for item in items {
             guard !DicomWebSearchAttributes.reservedNames.contains(item.name),
                   let index = merged.firstIndex(where: { $0.name == item.name }) else { merged.append(item); continue }
-            guard let vr = DicomWebSearchAttributes.vr(item.name), DicomWebSearchAttributes.listVRs.contains(vr) else {
+            guard let vr = DicomWebSearchAttributes.vr(item.name), takesList(vr) else {
                 throw DicomWebServerFailure(400, "A matching key is repeated. Only code string and UID keys take "
                     + "several values, given as a comma-separated list or as the key repeated.")
             }
@@ -74,10 +82,18 @@ extension DicomWebServer {
         var parameters = try DicomWebSearchParameters.parse(queryItems: merged, level: level, studyInstanceUID: study,
                                                             seriesInstanceUID: series,
                                                             vrForAttribute: DicomWebSearchAttributes.vr)
-        // Commas cannot occur in a code string, so a comma separates values there, as it does for UIDs.
-        parameters.matches = parameters.matches.map { match in
-            guard match.vr == .CS, match.values.count == 1, match.values[0].contains(",") else { return match }
-            return .init(match.attribute, vr: match.vr, values: match.values[0].components(separatedBy: ","))
+        // Commas cannot occur in a code string, so a comma separates values there, as it does for UIDs. Under
+        // Multiple Value Matching it separates the values of the other keys that take a list too.
+        parameters.matches = try parameters.matches.map { match in
+            guard match.vr != .UI, takesList(match.vr), match.values.count == 1, match.values[0].contains(",") else {
+                return match
+            }
+            let values = match.values[0].components(separatedBy: ",")
+            guard !multipleValueMatching || values.allSatisfy({ !$0.contains("*") && !$0.contains("?") }) else {
+                throw DicomWebServerFailure(400, "A matching key with several values takes no wildcard under "
+                    + "multiplevaluematching.")
+            }
+            return .init(match.attribute, vr: match.vr, values: values)
         }
         parameters.includeFields.removeAll { field in
             guard field != "all", DicomWebSearchAttributes.tag(field) == nil else { return false }
@@ -98,7 +114,8 @@ extension DicomWebServer {
         }
         let page = try await searchPage(parameters)
         var selected = page.sets
-        let remaining = page.hasMore ? 1 : 0
+        // The cache tells a page with a known count of further results from one that only knows there are more.
+        let remaining = page.hasMore ? page.remaining ?? -1 : 0
         if !parameters.includeFields.contains("all") {
             var tags: Set<Int> = [0x00080005, 0x00080020, 0x00080030, 0x00080050, 0x00080061,
                                   0x00080090, 0x00100010, 0x00100020, 0x00100030, 0x00100040,
@@ -117,7 +134,10 @@ extension DicomWebServer {
         // whichever representation was negotiated.
         if selected.isEmpty { response = .init(statusCode: 204, body: Data()) }
         var warnings: [String] = []
-        if page.hasMore { warnings.append("There are additional results that can be requested") }
+        if page.hasMore {
+            // PS3.18 8.3.4.4 words the warning with the count; it is left out when the scan stopped before the end.
+            warnings.append("There are \(page.remaining.map { "\($0) " } ?? "")additional results that can be requested")
+        }
         if parameters.fuzzyMatching == true {
             warnings.append("The fuzzymatching parameter is not supported. Only literal matching has been performed.")
         }
@@ -133,9 +153,12 @@ extension DicomWebServer {
         return response
     }
 
-    private func searchPage(_ parameters: DicomWebSearchParameters) async throws -> (sets: [DicomDataSet], hasMore: Bool) {
+    /// `remaining` counts the authorized results after the page. It is known only when the provider page that filled
+    /// the limit was also the provider's last; no further provider page is read to count.
+    private func searchPage(_ parameters: DicomWebSearchParameters) async throws
+        -> (sets: [DicomDataSet], hasMore: Bool, remaining: Int?) {
         let limit = max(0, min(parameters.limit ?? configuration.maximumSearchResults, configuration.maximumSearchResults))
-        guard limit > 0 else { return ([], false) }
+        guard limit > 0 else { return ([], false, nil) }
         let budget = configuration.maximumSearchCandidates
         var offset = max(0, parameters.offset ?? 0)
         let exhausted = DicomWebServerFailure(413, "Search exceeds the configured evaluation limit. Refine the query.")
@@ -160,6 +183,8 @@ extension DicomWebServer {
                 throw DicomWebServerFailure(503, "Search provider exceeded the requested page limit.")
             }
             scanned += candidates.count
+            let isLastProviderPage = candidates.count < pageSize
+            var remaining = 0
             for set in candidates {
                 try Task.checkCancellation()
                 if let access {
@@ -168,10 +193,16 @@ extension DicomWebServer {
                     } else if access.authorizer != nil { continue }
                 }
                 if offset > 0 { offset -= 1; continue }
-                if selected.count == limit { return (selected, true) }
+                if selected.count == limit {
+                    // One result past the limit proves there are more; the rest of the page is only read to count.
+                    guard isLastProviderPage else { return (selected, true, nil) }
+                    remaining += 1
+                    continue
+                }
                 selected.append(set)
             }
-            if candidates.count < pageSize { return (selected, false) }
+            if remaining > 0 { return (selected, true, remaining) }
+            if isLastProviderPage { return (selected, false, nil) }
         }
         throw exhausted
     }

@@ -72,6 +72,116 @@ final class DicomEnhancedMultiframeFunctionalGroupsTests: XCTestCase {
         XCTAssertNil(decoder.enhancedFrameGeometry(at: 0))
     }
 
+    func test_declaredFramesBeyondThePixelData_areNotResolvedWithoutAnItemOfTheirOwn() throws {
+        let fixture = Self.enhancedStorageFixtures[0]
+        for declared in ["4", "3000000000", "999999999999"] {
+            var dataSet = enhancedDataSet(fixture: fixture)
+            dataSet.set(string(.numberOfFrames, vr: .IS, declared))
+            let withItems = try XCTUnwrap(open(dataSet: dataSet, fixture: fixture).enhancedMultiframeFunctionalGroups)
+            XCTAssertEqual(withItems.declaredFrameCount, Int(declared))
+            XCTAssertEqual(withItems.perFrame.count, 3)
+            XCTAssertEqual(withItems.frames.map(\.index), [0, 1, 2])
+            XCTAssertEqual(withItems.geometry(forFrame: 1)?.imagePositionPatient, SIMD3<Double>(0, 0, 1.5))
+
+            // The Pixel Data holds three 16-bit frames of one pixel.
+            dataSet.remove(.perFrameFunctionalGroupsSequence)
+            let sharedOnly = try XCTUnwrap(open(dataSet: dataSet, fixture: fixture).enhancedMultiframeFunctionalGroups)
+            XCTAssertEqual(sharedOnly.declaredFrameCount, Int(declared))
+            XCTAssertEqual(sharedOnly.frameCount, 3)
+
+            // Of the two encapsulated fragments, each holds one frame.
+            dataSet.set(bytes(.pixelData, vr: .OB, Data([
+                0xFE, 0xFF, 0x00, 0xE0, 0, 0, 0, 0, 0xFE, 0xFF, 0x00, 0xE0, 2, 0, 0, 0, 1, 1,
+                0xFE, 0xFF, 0x00, 0xE0, 2, 0, 0, 0, 2, 2, 0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0
+            ])))
+            let encapsulated = try open(dataSet: dataSet, transferSyntax: .rleLossless, fixture: fixture)
+            XCTAssertEqual(encapsulated.enhancedMultiframeFunctionalGroups?.frameCount, 2)
+        }
+    }
+
+    func test_storedFramesWithoutItemsOfTheirOwn_takeTheSharedGroups() throws {
+        let fixture = Self.enhancedStorageFixtures[0]
+        var dataSet = enhancedDataSet(fixture: fixture)
+        dataSet.remove(.perFrameFunctionalGroupsSequence)
+        let groups = try XCTUnwrap(open(dataSet: dataSet, fixture: fixture).enhancedMultiframeFunctionalGroups)
+
+        XCTAssertEqual(groups.frames.map(\.index), [0, 1, 2])
+        XCTAssertTrue(groups.frames.allSatisfy {
+            $0.functionalGroups.pixelMeasures?.pixelSpacing == SIMD2<Double>(0.5, 0.75)
+        })
+    }
+
+    /// Issue #4486: an Enhanced XA has them in macros of its own, and a frame's win over the shared ones.
+    func test_imagerSpacingAndDisplayShutter_ofAFrame_comeFromItsGroupsThenTheSharedOnesThenTheImage() throws {
+        let fixture = EnhancedStorageFixture(modality: "XA", sopClassUID: "1.2.840.10008.5.1.4.1.1.12.1.1")
+        func macros(radius: Int?, spacing: [String]?) -> DicomDataSet {
+            var elements: [DicomDataElement] = []
+            if let radius {
+                elements.append(.init(tag: 0x0018_9472, vr: .SQ, value: .sequence([.init(dataSet: .init(elements: shutter(radius)))])))
+            }
+            if let spacing {
+                elements.append(.init(tag: 0x0028_9443, vr: .SQ, value: .sequence([.init(dataSet: .init(elements: [
+                    .init(tag: 0x0018_1164, vr: .DS, value: .strings(spacing))
+                ]))])))
+            }
+            return DicomDataSet(elements: elements)
+        }
+        func shutter(_ radius: Int) -> [DicomDataElement] {
+            [
+                string(.shutterShape, vr: .CS, "CIRCULAR"),
+                .init(tag: DicomTag.centerOfCircularShutter.rawValue, vr: .IS, value: .strings(["1", "2"])),
+                string(.radiusOfCircularShutter, vr: .IS, String(radius)),
+                us(.shutterPresentationValue, radius)
+            ]
+        }
+        let perFrame = sequence(.perFrameFunctionalGroupsSequence, [
+            macros(radius: nil, spacing: nil), macros(radius: 7, spacing: ["0.3", "0.4"]), macros(radius: nil, spacing: nil)
+        ])
+        let shared = sequence(.sharedFunctionalGroupsSequence, [macros(radius: 5, spacing: ["0.1", "0.2"])])
+        let image: [DicomDataElement] = shutter(9) + [.init(tag: 0x0018_1164, vr: .DS, value: .strings(["0.5", "0.6"]))]
+        let cases: [(elements: [DicomDataElement], radii: [Int?], spacings: [[Double]])] = [
+            ([shared, perFrame] + image, [5, 7, 5], [[0.1, 0.2], [0.3, 0.4], [0.1, 0.2]]),
+            ([perFrame] + image, [9, 7, 9], [[0.5, 0.6], [0.3, 0.4], [0.5, 0.6]]),
+            ([perFrame], [nil, 7, nil], [[], [0.3, 0.4], []]),
+            (image, [9, 9, 9], [[0.5, 0.6], [0.5, 0.6], [0.5, 0.6]])
+        ]
+        for (index, value) in cases.enumerated() {
+            for syntax in [DicomTransferSyntax.explicitVRLittleEndian, .implicitVRLittleEndian] {
+                let decoder = try open(
+                    dataSet: baseImageDataSet(elements: value.elements, fixture: fixture), transferSyntax: syntax, fixture: fixture
+                )
+                let dataSet = decoder.dataSetWithoutPixelData
+                for frame in 0..<3 {
+                    let (shutters, presentationValue) = decoder.displayShutter(forFrame: frame, in: dataSet)
+                    let expected: [DicomPresentationShutter] = value.radii[frame].map {
+                        [DicomPresentationShutter.circular(center: SIMD2<Int32>(1, 2), radius: Int32($0))]
+                    } ?? []
+                    XCTAssertEqual(shutters, expected, "case \(index), frame \(frame)")
+                    XCTAssertEqual(presentationValue, value.radii[frame], "case \(index), frame \(frame)")
+                    let metadata = try DicomDecodedFrameReader(decoder: decoder).metadata(forFrame: frame)
+                    XCTAssertEqual(metadata.imagerPixelSpacing, value.spacings[frame], "case \(index), frame \(frame)")
+                }
+            }
+        }
+    }
+
+    /// Issue #4388: functional groups written as UN give the same geometry.
+    func test_functionalGroupsWrittenAsUN_giveTheSameGeometry() throws {
+        let fixture = Self.enhancedStorageFixtures[0]
+        let tags: Set<Int> = [DicomTag.sharedFunctionalGroupsSequence.rawValue, DicomTag.perFrameFunctionalGroupsSequence.rawValue]
+        let expected = try open(dataSet: enhancedDataSet(fixture: fixture), fixture: fixture)
+        for undefinedLength in [false, true] {
+            let opaque = try enhancedDataSet(fixture: fixture).givingSequencesAsUN(tags, undefinedLength: undefinedLength)
+            XCTAssertEqual(opaque.elements.filter { $0.vr == .UN }.count, 2)
+            let decoder = try open(dataSet: opaque, fixture: fixture)
+            try assertEnhancedFunctionalGroups(on: decoder, referencedSOPClassUID: fixture.sopClassUID)
+            for frame in 0..<3 {
+                XCTAssertNotNil(decoder.enhancedFrameGeometry(at: frame))
+                XCTAssertEqual(decoder.enhancedFrameGeometry(at: frame), expected.enhancedFrameGeometry(at: frame))
+            }
+        }
+    }
+
     private func assertEnhancedFunctionalGroups(
         on decoder: DCMDecoder,
         referencedSOPClassUID: String

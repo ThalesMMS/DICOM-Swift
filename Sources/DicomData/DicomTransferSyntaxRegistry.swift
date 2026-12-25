@@ -16,6 +16,14 @@ public enum DicomTransferSyntaxCodec: String, Equatable, Sendable {
     case rle
     case jpegBaseline
     case jpegExtended
+    /// Retired progressive DCT processes with Huffman coding (Spectral Selection and Full Progression).
+    case jpegProgressive
+    /// Retired DCT processes with arithmetic coding (Extended, Spectral Selection and Full Progression; SOF9, SOF10).
+    case jpegArithmetic
+    /// Retired lossless process with arithmetic coding (SOF11): registered, not decoded.
+    case jpegLosslessArithmetic
+    /// Retired hierarchical processes (differential frames): registered, not decoded.
+    case jpegHierarchical
     case jpegLossless
     case jpegLS
     case jpeg2000
@@ -605,8 +613,11 @@ private extension DicomCompressedPixelSupport {
         switch entry.codec {
         case .deflate:
             return .outOfScope
-        case .jpegLossless, .rle, .jpegExtended, .deflatedFrames:
+        case .jpegLossless, .rle, .jpegExtended, .jpegProgressive, .jpegArithmetic, .jpegLosslessArithmetic, .deflatedFrames:
             return .decoded
+        case .jpegHierarchical:
+            // Issue #3394: known syntaxes without a decoder, refused with their own message.
+            return .unsupported
         case .jpegBaseline, .jpegLS, .jpeg2000:
             return .delegated
         case .jpeg2000Part2:
@@ -631,19 +642,35 @@ private extension DicomCompressedPixelSupport {
             return "Dataset deflate is handled by DicomDeflatedDataSetCodec; "
                 + "it is not a compressed pixel codec."
         case .jpegLossless:
-            return "Decoded natively by JPEGLosslessDecoder, including restart "
-                + "intervals and 8-bit interleaved RGB frames; other color shapes "
-                + "are rejected with stable diagnostics."
+            return "Decoded natively by JPEGLosslessDecoder: 2- to 16-bit grayscale, RGB up to 16 bits and 8-bit "
+                + "YBR_FULL and YBR_FULL_422, in one interleaved scan or one scan per component, with restart "
+                + "intervals; other color shapes are rejected with stable diagnostics."
         case .rle:
             return "Decoded natively by DicomRLELosslessDecoder."
         case .deflatedFrames:
             return "Each fragment is inflated by DicomDeflatedFrameCodec to exactly the native frame length "
                 + "and read as native pixels; the codec is byte oriented, so any Bits Allocated is carried."
         case .jpegBaseline:
-            return "Delegated to ImageIO for platform-supported 8-bit JPEG Baseline frames."
+            return "8-bit grayscale and colour frames are decoded by the own DicomJPEG backend, exact against "
+                + "libjpeg-turbo; ImageIO is the fallback when that backend is disabled (DICOM_JPEGSWIFT_MODE=disabled)."
         case .jpegExtended:
-            return "12-bit grayscale frames are decoded natively by JPEGExtendedDecoder "
-                + "without precision loss; <=8-bit frames stay delegated to ImageIO."
+            return "8- and 12-bit grayscale and colour frames are decoded by the own DicomJPEG backend, exact against "
+                + "libjpeg-turbo (12-bit colour as 16-bit RGB); with that backend disabled (DICOM_JPEGSWIFT_MODE=disabled) "
+                + "12-bit grayscale falls back to JPEGExtendedDecoder and 8-bit frames to ImageIO."
+        case .jpegProgressive:
+            return "Retired progressive DCT syntax: SOF2 Huffman frames (8- and 12-bit grayscale, 8-bit colour) are "
+                + "decoded by the own DicomJPEG backend; the syntax is never written."
+        case .jpegArithmetic:
+            return "Retired arithmetic-coded DCT syntax: SOF9 and SOF10 frames (8- and 12-bit grayscale and colour) are "
+                + "decoded by the own DicomJPEG backend, exact against libjpeg-turbo; the syntax is never written."
+        case .jpegLosslessArithmetic:
+            return "Retired lossless JPEG with arithmetic coding: SOF11 frames (2- to 16-bit grayscale, RGB up to 16 bits "
+                + "and 8-bit YBR_FULL, predictors 1 to 7, restart intervals) are decoded by the own DicomJPEG decoder, "
+                + "exact against the ISO/IEC 10918-1 reference codec; the syntax is never written."
+        case .jpegHierarchical:
+            return "Unsupported: retired hierarchical JPEG (DHP, EXP and differential frames, SOF5 to SOF7 and SOF13 to "
+                + "SOF15) has no decoder. The processes are refused by decision: no known DICOM writer or archive "
+                + "produces them, so a multi-frame pyramid decoder would be carried without a clinical object to read."
         case .jpegLS:
             return "Delegated to the preflighted CharLS runtime when "
                 + "DicomCodecRuntimePreflight reports it available."
@@ -651,8 +678,8 @@ private extension DicomCompressedPixelSupport {
             return "Delegated to the preflighted OpenJPEG runtime up to 16-bit "
                 + "grayscale; ImageIO fallback is limited to 8-bit frames."
         case .jpeg2000Part2:
-            return "Own DicomJPEG2000 Annex J array-based multi-component codec (frames as components, one fragment per "
-                + "collection), qualified against Kakadu 8.4.1 in both directions; wavelet-based collections are refused typed."
+            return "Own DicomJPEG2000 Annex J multi-component codec (frames as components, one fragment per collection), its "
+                + "array-based transformations qualified against Kakadu 8.4.1 in both directions; " + "wavelet-based collections (5-3 and 9-7 kernels) decoded and checked against stored Kakadu 8.4.1 codestreams."
         case .jpip:
             return "Metadata and Pixel Data Provider URL are parsed; "
                 + "progressive frame data is streamed through caller-provided transport."
@@ -703,14 +730,112 @@ private extension DicomTransferSyntaxRegistry {
             name: "JPEG Baseline (Process 1)",
             codec: .jpegBaseline,
             compression: .lossy,
-            decoderSupport: .bestEffort("Explicit ImageIO backend is limited to platform-supported single-frame 8-bit payloads.")
+            decoderSupport: .bestEffort("8-bit payloads decode through the own DicomJPEG backend; the ImageIO fallback is limited to platform-supported single-frame 8-bit payloads.")
         ),
         compressed(
             .jpegExtended,
             name: "JPEG Extended (Process 2 and 4)",
             codec: .jpegExtended,
             compression: .lossy,
-            decoderSupport: .bestEffort("12-bit grayscale payloads decode natively with preserved precision; <=8-bit payloads use the platform ImageIO backend.")
+            decoderSupport: .bestEffort("8- and 12-bit payloads decode through the own DicomJPEG backend with preserved precision; the fallback is the native 12-bit grayscale decoder and ImageIO for <=8-bit payloads.")
+        ),
+        compressed(
+            .jpegSpectralSelection,
+            name: "JPEG Spectral Selection, Non-Hierarchical (Process 6 and 8) (Retired)",
+            codec: .jpegProgressive,
+            compression: .lossy,
+            decoderSupport: .supported
+        ),
+        compressed(
+            .jpegFullProgression,
+            name: "JPEG Full Progression, Non-Hierarchical (Process 10 and 12) (Retired)",
+            codec: .jpegProgressive,
+            compression: .lossy,
+            decoderSupport: .supported
+        ),
+        compressed(
+            .jpegExtendedArithmetic,
+            name: "JPEG Extended, Non-Hierarchical (Process 3 and 5) (Retired)",
+            codec: .jpegArithmetic,
+            compression: .lossy,
+            decoderSupport: .supported
+        ),
+        compressed(
+            .jpegSpectralSelectionArithmetic,
+            name: "JPEG Spectral Selection, Non-Hierarchical (Process 7 and 9) (Retired)",
+            codec: .jpegArithmetic,
+            compression: .lossy,
+            decoderSupport: .supported
+        ),
+        compressed(
+            .jpegFullProgressionArithmetic,
+            name: "JPEG Full Progression, Non-Hierarchical (Process 11 and 13) (Retired)",
+            codec: .jpegArithmetic,
+            compression: .lossy,
+            decoderSupport: .supported
+        ),
+        compressed(
+            .jpegLosslessArithmetic,
+            name: "JPEG Lossless, Non-Hierarchical (Process 15) (Retired)",
+            codec: .jpegLosslessArithmetic,
+            compression: .lossless,
+            decoderSupport: .supported
+        ),
+        compressed(
+            .jpegExtendedHierarchical,
+            name: "JPEG Extended, Hierarchical (Process 16 and 18) (Retired)",
+            codec: .jpegHierarchical,
+            compression: .lossy,
+            decoderSupport: .unavailable("Hierarchical JPEG (differential frames, SOF5 to SOF7 and SOF13 to SOF15) has no decoder.")
+        ),
+        compressed(
+            .jpegExtendedHierarchicalArithmetic,
+            name: "JPEG Extended, Hierarchical (Process 17 and 19) (Retired)",
+            codec: .jpegHierarchical,
+            compression: .lossy,
+            decoderSupport: .unavailable("Hierarchical JPEG (differential frames, SOF5 to SOF7 and SOF13 to SOF15) has no decoder.")
+        ),
+        compressed(
+            .jpegSpectralSelectionHierarchical,
+            name: "JPEG Spectral Selection, Hierarchical (Process 20 and 22) (Retired)",
+            codec: .jpegHierarchical,
+            compression: .lossy,
+            decoderSupport: .unavailable("Hierarchical JPEG (differential frames, SOF5 to SOF7 and SOF13 to SOF15) has no decoder.")
+        ),
+        compressed(
+            .jpegSpectralSelectionHierarchicalArithmetic,
+            name: "JPEG Spectral Selection, Hierarchical (Process 21 and 23) (Retired)",
+            codec: .jpegHierarchical,
+            compression: .lossy,
+            decoderSupport: .unavailable("Hierarchical JPEG (differential frames, SOF5 to SOF7 and SOF13 to SOF15) has no decoder.")
+        ),
+        compressed(
+            .jpegFullProgressionHierarchical,
+            name: "JPEG Full Progression, Hierarchical (Process 24 and 26) (Retired)",
+            codec: .jpegHierarchical,
+            compression: .lossy,
+            decoderSupport: .unavailable("Hierarchical JPEG (differential frames, SOF5 to SOF7 and SOF13 to SOF15) has no decoder.")
+        ),
+        compressed(
+            .jpegFullProgressionHierarchicalArithmetic,
+            name: "JPEG Full Progression, Hierarchical (Process 25 and 27) (Retired)",
+            codec: .jpegHierarchical,
+            compression: .lossy,
+            decoderSupport: .unavailable("Hierarchical JPEG (differential frames, SOF5 to SOF7 and SOF13 to SOF15) has no decoder.")
+        ),
+        compressed(
+            .jpegLosslessHierarchical,
+            name: "JPEG Lossless, Hierarchical (Process 28) (Retired)",
+            codec: .jpegHierarchical,
+            compression: .lossless,
+            decoderSupport: .unavailable("Hierarchical JPEG (differential frames, SOF5 to SOF7 and SOF13 to SOF15) has no decoder.")
+        ),
+        compressed(
+            .jpegLosslessHierarchicalArithmetic,
+            name: "JPEG Lossless, Hierarchical (Process 29) (Retired)",
+            codec: .jpegHierarchical,
+            compression: .lossless,
+            decoderSupport: .unavailable("Hierarchical JPEG (differential frames, SOF5 to SOF7 and SOF13 to SOF15) has no decoder.")
         ),
         compressed(
             .jpegLossless,
@@ -763,7 +888,7 @@ private extension DicomTransferSyntaxRegistry {
             name: "JPEG 2000 Part 2 Multi-component Image Compression (Lossless Only)",
             codec: .jpeg2000Part2,
             compression: .lossless,
-            decoderSupport: .bestEffort("Own DicomJPEG2000 Annex J decoder (frames as components): reversible dependency and SERM transformations, exact against Kakadu 8.4.1; wavelet-based collections are refused typed."),
+            decoderSupport: .bestEffort("Own DicomJPEG2000 Annex J decoder (frames as components): reversible dependency and SERM transformations, exact against Kakadu 8.4.1; reversible wavelet-based collections (5-3 and 9-7 kernels) decoded and checked against stored Kakadu 8.4.1 codestreams."),
             encoderSupport: .bestEffort("Own DicomJPEG2000 Annex J encoder: reversible dependency transformation across collections of up to 64 frames, one fragment per collection, decoded exactly by Kakadu 8.4.1, through the async DicomTranscoder route.")
         ),
         compressed(
@@ -771,7 +896,7 @@ private extension DicomTransferSyntaxRegistry {
             name: "JPEG 2000 Part 2 Multi-component Image Compression",
             codec: .jpeg2000Part2,
             compression: .lossy,
-            decoderSupport: .bestEffort("Own DicomJPEG2000 Annex J decoder (frames as components): dependency, SERM and decorrelation-matrix transformations, checked against Kakadu 8.4.1; wavelet-based collections are refused typed."),
+            decoderSupport: .bestEffort("Own DicomJPEG2000 Annex J decoder (frames as components): dependency, SERM and decorrelation-matrix transformations, checked against Kakadu 8.4.1; wavelet-based collections (5-3 and 9-7 kernels) decoded and checked against stored Kakadu 8.4.1 codestreams."),
             encoderSupport: .bestEffort("Own DicomJPEG2000 Annex J encoder across collections of frames: reversible dependency transformation, or an irreversible decorrelation matrix with an explicit irreversible intent, decoded by Kakadu 8.4.1, through the async DicomTranscoder route.")
         ),
         referenced(

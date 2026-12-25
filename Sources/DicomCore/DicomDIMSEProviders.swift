@@ -70,6 +70,7 @@ public struct DicomRetrievableInstance: Sendable {
     public var resource: DicomResourceRef?
     public var sopClassUID: String
     public var sopInstanceUID: String
+    /// Empty for an instance whose stored object cannot be read: it counts as a failed sub-operation.
     public var transferSyntaxes: [DicomTransferSyntax]
     /// Returns DIMSE dataset bytes (without a Part 10 header) in the requested available syntax.
     public var byteSource: @Sendable (DicomTransferSyntax) async throws -> Data
@@ -93,11 +94,23 @@ public struct DicomMoveDestination: Sendable {
     public var host: String
     public var port: UInt16
     public var tls: DicomTLSConfiguration
+    /// Sent in every association to the destination; it needs TLS.
+    public var userIdentity: DicomUserIdentity?
 
-    public init(host: String, port: UInt16, tls: DicomTLSConfiguration = .disabled) {
+    public init(host: String, port: UInt16, tls: DicomTLSConfiguration = .disabled,
+                userIdentity: DicomUserIdentity? = nil) {
         self.host = host
         self.port = port
         self.tls = tls
+        self.userIdentity = userIdentity
+    }
+
+    func connectionConfiguration(calledAETitle: String, callingAETitle: String, timeout: TimeInterval,
+                                 implementationIdentity: DicomImplementationIdentity) -> DicomDIMSEConnectionConfiguration {
+        var configuration = DicomDIMSEConnectionConfiguration(host: host, port: port, calledAETitle: calledAETitle,
+            callingAETitle: callingAETitle, timeout: timeout, tls: tls, userIdentity: userIdentity)
+        configuration.implementationIdentity = implementationIdentity
+        return configuration
     }
 }
 
@@ -162,11 +175,15 @@ public protocol DicomStorageCommitmentProviding: Sendable {
     func shouldDeliverReport(transactionUID: String) async throws -> Bool
     /// Durable hosts reload a pending report here after process restart.
     func pendingReport(transactionUID: String) async throws -> DicomStorageCommitmentResult?
+    /// Whether a referenced instance was received and its import into the host's catalog has not ended. The server
+    /// holds the report meanwhile, so the host must bound the wait.
+    func awaitsImport(transactionUID: String) async throws -> Bool
 }
 
 public extension DicomStorageCommitmentProviding {
     var evidenceProvider: (any DicomCommitmentEvidenceProviding)? { nil }
     func shouldDeliverReport(transactionUID: String) async throws -> Bool { true }
+    func awaitsImport(transactionUID: String) async throws -> Bool { false }
 
     func prepare(transactionUID: String, references: [DicomStorageCommitmentReference],
                  context: DicomStorageCommitmentRequestContext) async throws {}

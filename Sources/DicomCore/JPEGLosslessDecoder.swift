@@ -5,7 +5,7 @@
 //  JPEG Lossless decompression for DICOM images. This module implements decoding for JPEG Lossless
 //  transfer syntaxes (1.2.840.10008.1.2.4.57 and 1.2.840.10008.1.2.4.70) using predictive coding
 //  with Huffman entropy coding. Supports Process 14 predictors, conformant DRI/RSTn intervals, and
-//  single interleaved scans.
+//  colour frames coded as one interleaved scan or as one scan per component.
 //
 //  The decoder parses JPEG headers (SOI, SOF3, DHT, DRI, SOS), constructs Huffman decoding tables,
 //  and reconstructs pixels using spatial prediction.
@@ -18,6 +18,7 @@
 //  Thales Matheus Mendonça Santos — June 2026
 //
 
+import DicomJPEG
 import Foundation
 
 // MARK: - JPEG Lossless Decoder
@@ -36,6 +37,7 @@ import Foundation
 /// Supports DICOM Transfer Syntaxes:
 /// - 1.2.840.10008.1.2.4.57: JPEG Lossless, Non-Hierarchical (Process 14)
 /// - 1.2.840.10008.1.2.4.70: JPEG Lossless, First-Order Prediction (Process 14, SV1)
+/// - 1.2.840.10008.1.2.4.58: JPEG Lossless, Non-Hierarchical (Process 15, arithmetic coding; retired)
 internal final class JPEGLosslessDecoder {
 
     // MARK: - Properties
@@ -68,15 +70,22 @@ internal final class JPEGLosslessDecoder {
 
     // MARK: - Public Decoding Interface
 
-    /// Decodes JPEG Lossless compressed pixel data
-    /// - Parameter data: Raw JPEG Lossless bitstream starting with SOI marker
-    /// - Returns: Decoded pixel buffer with metadata
-    /// Decodes a JPEG Lossless Process 14 Huffman scan into reconstructed image pixels.
+    /// Decodes a JPEG Lossless frame into reconstructed image pixels: Process 14 Huffman scans (SOF3) here, Process 15
+    /// arithmetic scans (SOF11) through `JLILosslessArithmeticDecoder`.
     /// - Parameters:
     ///   - data: The JPEG byte stream containing markers and entropy-coded scan data as stored in a DICOM PixelData element.
     /// - Returns: A `JPEGLosslessDecodeResult` containing the reconstructed pixel buffer, `width`, `height`, and `bitDepth`.
     /// - Throws: `DICOMError.invalidDICOMFormat` when required JPEG markers (SOF3 or SOS) are missing or the JPEG structure is invalid, or other errors thrown during marker parsing, frame validation, or entropy/predictive decoding.
     internal func decode(data: Data) throws -> JPEGLosslessDecodeResult {
+        // Issue #3394: an arithmetic-coded frame (SOF11, Process 15) has its own entropy decoder in DicomJPEG.
+        if JLILosslessArithmeticDecoder.isLosslessArithmetic(data) {
+            let frame: JLILosslessArithmeticDecoder.Frame
+            do { frame = try JLILosslessArithmeticDecoder().decode([UInt8](data)) } catch {
+                throw DICOMError.invalidDICOMFormat(reason: "JPEG Lossless arithmetic (SOF11) stream: \(error)")
+            }
+            return JPEGLosslessDecodeResult(pixels: frame.samples, width: frame.width, height: frame.height,
+                                            bitDepth: frame.precision, componentCount: frame.componentCount)
+        }
         let startTime = CFAbsoluteTimeGetCurrent()
 
         // Reset state
@@ -102,16 +111,28 @@ internal final class JPEGLosslessDecoder {
 
         // Decode pixels
         let pixels: [UInt16]
+        // Issue #3395: a colour frame may code each component in a scan of its own.
+        let componentScans = sof3.numberOfComponents > 1 && sos.numberOfComponents == 1
         do {
-            pixels = try decodePixels(data: data, sof3: sof3, sos: sos, compressedDataStart: compressedDataStart)
+            pixels = try componentScans
+                ? decodeComponentScans(data: data, sof3: sof3, firstScan: sos)
+                : decodePixels(data: data, sof3: sof3, sos: sos, compressedDataStart: compressedDataStart)
         } catch {
             // Issue #3053: a 16-bit stream that fails where a table codes SSSS 16 may come from the Cornell encoder,
             // which writes 16 bits after that code. GDCM retries such a stream with that reading; so does this
             // decoder. A conformant stream decodes on the first pass, so its samples never take this path.
             let codesCategory16 = huffmanTables.values.contains { $0.tableClass == 0 && $0.symbolValues.contains(16) }
             guard sof3.precision == 16, codesCategory16 else { throw error }
-            pixels = try decodePixels(data: data, sof3: sof3, sos: sos, compressedDataStart: compressedDataStart,
-                                      cornellCategory16: true)
+            if componentScans {
+                // The scans redefine the tables and the restart interval as they go: read again from the first one.
+                huffmanTables.removeAll()
+                restartInterval = 0
+                try parseMarkers(data: data)
+                pixels = try decodeComponentScans(data: data, sof3: sof3, firstScan: sos, cornellCategory16: true)
+            } else {
+                pixels = try decodePixels(data: data, sof3: sof3, sos: sos, compressedDataStart: compressedDataStart,
+                                          cornellCategory16: true)
+            }
             logger?.warning("JPEG Lossless stream decoded with the Cornell reading of SSSS 16 (16 extra bits)")
         }
 

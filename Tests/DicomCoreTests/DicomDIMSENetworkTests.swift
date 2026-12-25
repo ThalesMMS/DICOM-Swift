@@ -59,6 +59,33 @@ final class DicomDIMSENetworkTests: XCTestCase {
         XCTAssertEqual(roundTrip.presentationContexts, request.presentationContexts)
     }
 
+    /// Issue #4167: some peers fill the 16 bytes of an AE Title with NUL instead of spaces.
+    func test_aeTitlesPaddedWithNUL_areDecodedWithoutThePadding() throws {
+        let request = DicomAssociationRequest(
+            calledAETitle: "ISIX", callingAETitle: "CT SALA",
+            presentationContexts: [.init(id: 1, abstractSyntaxUID: DicomNetworkUID.verificationSOPClass,
+                                         transferSyntaxes: [.implicitVRLittleEndian])]
+        )
+        let accept = DicomAssociationAccept(
+            calledAETitle: "ISIX", callingAETitle: "CT SALA",
+            presentationContexts: [.init(id: 1, result: .acceptance,
+                                         transferSyntaxUID: DicomTransferSyntax.implicitVRLittleEndian.rawValue)]
+        )
+        for pdu in [DicomPDU.associationRequest(request), .associationAccept(accept)] {
+            let spaced = try DicomPDUCodec.encode(pdu)
+            for data in [spaced, spaced.paddingAETitlesWithNUL()] {
+                switch try DicomPDUCodec.decode(data) {
+                case .associationRequest(let decoded):
+                    XCTAssertEqual([decoded.calledAETitle, decoded.callingAETitle], ["ISIX", "CT SALA"])
+                case .associationAccept(let decoded):
+                    XCTAssertEqual([decoded.calledAETitle, decoded.callingAETitle], ["ISIX", "CT SALA"])
+                default:
+                    XCTFail("unexpected PDU")
+                }
+            }
+        }
+    }
+
     func testAssociationRequestRoundTripPreservesUserIdentity() throws {
         let identity = DicomUserIdentity.usernameAndPasscode(
             "operator",
@@ -268,6 +295,33 @@ final class DicomDIMSENetworkTests: XCTestCase {
         }
     }
 
+    /// Issue #4168: the same reason value means another thing under each source (PS3.8 Table 9-21).
+    func test_associationReject_readsResultSourceAndReasonTogether() {
+        let cases: [(DicomAssociationReject, busy: Bool, description: String)] = [
+            (.init(result: .rejectedTransient, source: .serviceProviderPresentation, reason: .providerLocalLimitExceeded),
+             true, "localLimitExceeded"),
+            (.init(result: .rejectedPermanent, source: .serviceProviderPresentation, reason: .providerLocalLimitExceeded),
+             true, "localLimitExceeded"),
+            (.init(result: .rejectedPermanent, source: .serviceProviderPresentation, reason: .noReason),
+             true, "temporaryCongestion"),
+            (.init(result: .rejectedTransient, source: .serviceProviderACSE, reason: .providerLocalLimitExceeded),
+             true, "localLimitExceeded"),
+            (.init(result: .rejectedTransient, source: .serviceUser, reason: .noReason), true, "noReason"),
+            (.init(result: .rejectedPermanent, source: .serviceProviderACSE, reason: .applicationContextNotSupported),
+             false, "protocolVersionNotSupported"),
+            (.init(result: .rejectedPermanent, source: .serviceUser, reason: .applicationContextNotSupported),
+             false, "applicationContextNotSupported"),
+            (.init(result: .rejectedPermanent, source: .serviceUser, reason: .calledAENotRecognized),
+             false, "calledAENotRecognized"),
+            (.init(result: .rejectedTransient, source: .serviceUser, reason: .callingAENotRecognized),
+             false, "callingAENotRecognized")
+        ]
+        for (reject, busy, description) in cases {
+            XCTAssertEqual(reject.isBusy, busy, "\(reject)")
+            XCTAssertEqual(reject.reasonDescription, description, "\(reject)")
+        }
+    }
+
     func testSCUReportsAssociationAbort() throws {
         let abort = DicomAbort(source: .serviceProvider, reason: .unexpectedPDU)
         let transport = StaticResponseTransport(response: try DicomPDUCodec.encode(.abort(abort)))
@@ -423,5 +477,19 @@ extension DicomDIMSENetworkTests {
         }
         XCTAssertEqual(registry.outstandingCount, 0)
         XCTAssertEqual(registry.state(for: 4), .final)
+    }
+}
+
+extension Data {
+    /// An encoded A-ASSOCIATE-RQ or -AC whose AE Titles, in bytes 11 to 42, end in NUL instead of spaces.
+    func paddingAETitlesWithNUL() -> Data {
+        var data = self
+        for field in [10..<26, 26..<42] {
+            for index in field.reversed() {
+                guard data[index] == 0x20 else { break }
+                data[index] = 0
+            }
+        }
+        return data
     }
 }

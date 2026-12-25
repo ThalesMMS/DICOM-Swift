@@ -78,6 +78,9 @@ public struct DicomReformattedImageRequest: Sendable {
     /// Said after the reformat's own description in Derivation Description
     /// (0008,2111): how the source geometry was taken, when it matters.
     public var derivationNote: String?
+    /// Whether a MONOCHROME1 source gives a MONOCHROME1 image. False writes MONOCHROME2, for samples shown with their
+    /// highest value white whatever the source says.
+    public var keepsSourcePolarity: Bool
 
     public init(template: DicomDataSet, sopInstanceUID: String, seriesInstanceUID: String,
                 frameOfReferenceUID: String?, seriesNumber: Int, instanceNumber: Int, seriesDescription: String,
@@ -86,7 +89,8 @@ public struct DicomReformattedImageRequest: Sendable {
                 sliceThickness: Double, spacingBetweenSlices: Double?, projection: Projection,
                 samples: [Float], sampleKind: SampleKind, units: String? = nil,
                 windowCenter: Double?, windowWidth: Double?,
-                sourceInstances: [SourceInstance], createdAt: Date, derivationNote: String? = nil) {
+                sourceInstances: [SourceInstance], createdAt: Date, derivationNote: String? = nil,
+                keepsSourcePolarity: Bool = true) {
         self.template = template
         self.sopInstanceUID = sopInstanceUID
         self.seriesInstanceUID = seriesInstanceUID
@@ -111,6 +115,7 @@ public struct DicomReformattedImageRequest: Sendable {
         self.sourceInstances = sourceInstances
         self.createdAt = createdAt
         self.derivationNote = derivationNote
+        self.keepsSourcePolarity = keepsSourcePolarity
     }
 }
 
@@ -124,7 +129,7 @@ public enum DicomReformattedImageError: Error, Equatable, LocalizedError, Sendab
         case .unsupportedSourceSOPClass(let uid):
             "A reformat can be written from CT, MR and PET image series; this series is \(uid.isEmpty ? "of an unknown class" : uid)."
         case .invalidGeometry:
-            "The reformat's geometry is not usable: sizes, spacing and directions must be finite and positive."
+            "The reformat's geometry is not usable: sizes and spacing must be finite and positive, and the directions of the rows and columns unit vectors at right angles."
         case .sampleCountMismatch(let expected, let actual):
             "The reformat has \(actual) samples where \(expected) were expected."
         }
@@ -136,6 +141,8 @@ public struct DicomReformattedImage: Sendable {
     public let sopClassUID: String
     public let rescaleSlope: Double
     public let rescaleIntercept: Double
+    /// MONOCHROME1 or MONOCHROME2, as written.
+    public let photometricInterpretation: String
 }
 
 public enum DicomReformattedImageBuilder {
@@ -144,14 +151,17 @@ public enum DicomReformattedImageBuilder {
     public static let petImageStorage = "1.2.840.10008.5.1.4.1.1.128"
     public static let supportedSOPClassUIDs: Set<String> = [ctImageStorage, mrImageStorage, petImageStorage]
 
-    /// The source instance's data set, read for use as a template. Pixel Data is not kept.
-    public static func template(fromPart10 data: Data) throws -> DicomDataSet {
+    /// The source instance's data set, read for use as a template. Pixel Data is not kept. `fallbackCharacterSet` is the
+    /// one of `DicomDataSetParser.dataSet(from:startingAt:)`.
+    public static func template(fromPart10 data: Data,
+                                fallbackCharacterSet: DicomSpecificCharacterSet? = nil) throws -> DicomDataSet {
         let meta = try DicomPart10FileMetaParser.parse(data)
         guard let uid = meta.transferSyntaxUID, let syntax = DicomTransferSyntax(uid: uid) else {
             throw DicomReformattedImageError.unsupportedSourceSOPClass("")
         }
         let body = Data(data[(data.startIndex + meta.dataSetOffset)...])
-        return try DicomDataSetParser.dataSet(from: body, transferSyntax: syntax)
+        return try DicomDataSetParser.dataSet(from: body, startingAt: 0, transferSyntax: syntax,
+                                              fallbackCharacterSet: fallbackCharacterSet)
     }
 
     public static func image(_ request: DicomReformattedImageRequest) throws -> DicomReformattedImage {
@@ -165,7 +175,7 @@ public enum DicomReformattedImageBuilder {
               request.pixelSpacing.isFinite, request.pixelSpacing > 0,
               request.sliceThickness.isFinite, request.sliceThickness > 0,
               request.imagePosition.count == 3, request.rowDirection.count == 3, request.columnDirection.count == 3,
-              vectors.allSatisfy(\.isFinite) else {
+              vectors.allSatisfy(\.isFinite), areOrthonormal(request.rowDirection, request.columnDirection) else {
             throw DicomReformattedImageError.invalidGeometry
         }
         guard request.samples.count == request.columns * request.rows else {
@@ -237,7 +247,11 @@ public enum DicomReformattedImageBuilder {
         set(0x0020_1041, .DS, [decimalText(zip(normal, request.imagePosition).reduce(0) { $0 + $1.0 * $1.1 })])
 
         set(0x0028_0002, unsigned: 1)
-        set(0x0028_0004, .CS, ["MONOCHROME2"])
+        // The samples are the source's values, so its polarity goes with them.
+        let isMonochrome1 = request.keepsSourcePolarity && request.template.string(for: 0x0028_0004)?
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters)).uppercased() == "MONOCHROME1"
+        let photometricInterpretation = isMonochrome1 ? "MONOCHROME1" : "MONOCHROME2"
+        set(0x0028_0004, .CS, [photometricInterpretation])
         set(0x0028_0010, unsigned: request.rows)
         set(0x0028_0011, unsigned: request.columns)
         set(0x0028_0030, .DS, [decimalText(request.pixelSpacing), decimalText(request.pixelSpacing)])
@@ -262,13 +276,27 @@ public enum DicomReformattedImageBuilder {
         }
         dataSet.set(.init(tag: 0x7FE0_0010, vr: .OW, value: .bytes(encoded.bytes)))
 
-        let data = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(
+        let options = DicomPart10WriterOptions(
             transferSyntax: .explicitVRLittleEndian,
             mediaStorageSOPClassUID: sopClassUID,
             mediaStorageSOPInstanceUID: request.sopInstanceUID
-        ))
+        )
+        let declaredTerms = dataSet.strings(for: 0x0008_0005)
+        let declared = DicomSpecificCharacterSet(definedTerms: declaredTerms)
+        let newText = dataSet.strings(for: 0x0008_103E) + dataSet.strings(for: 0x0008_2111)
+        let data: Data
+        if newText.allSatisfy({ (try? declared.encodeValidated($0)) != nil }) {
+            // The source's own text goes back as it was read, even when no set was declared for it.
+            data = try DicomDataSetWriter.part10Data(from: dataSet, options: options)
+        } else {
+            // The whole object takes a set that holds the new text: the one it needs when the source declares none, or
+            // UTF-8 in place of the declared one. The source's text is then encoded from the characters it was read as.
+            if declaredTerms.contains(where: { !$0.isEmpty }) { set(0x0008_0005, .CS, ["ISO_IR 192"]) }
+            data = try DicomDataSetWriter.part10Data(fromNewObject: dataSet, options: options)
+        }
         return DicomReformattedImage(data: data, sopClassUID: sopClassUID,
-                                     rescaleSlope: encoded.slope, rescaleIntercept: encoded.intercept)
+                                     rescaleSlope: encoded.slope, rescaleIntercept: encoded.intercept,
+                                     photometricInterpretation: photometricInterpretation)
     }
 
     // MARK: - Template
@@ -296,8 +324,20 @@ public enum DicomReformattedImageBuilder {
         0x0008_103E, 0x0008_1140, 0x0008_2111, 0x0008_2112, 0x0008_9215, 0x0008_1115, 0x0008_114A,
         0x0018_0050, 0x0018_0088,
         0x0020_000E, 0x0020_0011, 0x0020_0013, 0x0020_0020, 0x0020_0032, 0x0020_0037, 0x0020_1041, 0x0020_4000,
-        0x0020_9056, 0x0020_9057, 0x0020_1002
+        0x0020_9056, 0x0020_9057, 0x0020_1002,
+        // Real World Value Mapping describes the source's stored values; the reformat stores modality values.
+        0x0040_9096
     ]
+
+    /// Reformats written before kept the source's Real World Value Mapping over stored values that already are the
+    /// mapped ones, and reading it scaled them twice (issue #3925). They are told from others by the description.
+    static func hasMappingOfItsSource(_ dataSet: DicomDataSet) -> Bool {
+        dataSet[0x0040_9096] != nil
+            && Array(dataSet.strings(for: 0x0008_0008).prefix(3)) == ["DERIVED", "SECONDARY", "REFORMATTED"]
+            && dataSet.string(for: 0x0008_2111)?.hasPrefix(derivationPrefix) == true
+    }
+
+    private static let derivationPrefix = "Multiplanar reformat of the source series, "
 
     // MARK: - Pixels
 
@@ -347,7 +387,7 @@ public enum DicomReformattedImageBuilder {
     // MARK: - Text
 
     private static func derivationDescription(_ request: DicomReformattedImageRequest) -> String {
-        var text = "Multiplanar reformat of the source series, \(decimalText(request.sliceThickness)) mm"
+        var text = derivationPrefix + "\(decimalText(request.sliceThickness)) mm"
         switch request.projection {
         case .none: text += " plane"
         case .mean: text += " slab, mean"
@@ -370,6 +410,12 @@ public enum DicomReformattedImageBuilder {
             .init(tag: 0x0008_0102, vr: .SH, value: .strings([scheme])),
             .init(tag: 0x0008_0104, vr: .LO, value: .strings([meaning]))
         ]))
+    }
+
+    /// What Image Orientation (0020,0037) requires (PS3.3 C.7.6.2.1.1), but for the rounding of the directions.
+    private static func areOrthonormal(_ row: [Double], _ column: [Double]) -> Bool {
+        func dot(_ lhs: [Double], _ rhs: [Double]) -> Double { zip(lhs, rhs).reduce(0) { $0 + $1.0 * $1.1 } }
+        return abs(dot(row, row) - 1) <= 1e-4 && abs(dot(column, column) - 1) <= 1e-4 && abs(dot(row, column)) <= 1e-4
     }
 
     private static func cross(_ lhs: [Double], _ rhs: [Double]) -> [Double] {

@@ -74,6 +74,54 @@ final class DicomStudyPackageWriterTests: StudyPackageTestCase {
         XCTAssertEqual(try reader.manifest.encode(), try DicomStudyPackageManifest.decode(reader.manifest.encode()).encode())
         XCTAssertEqual(try reader.manifest.manifestSHA256.count, 64)
     }
+    /// A structure set or report may leave Patient ID out, or write the name otherwise.
+    func test_DICOMDIR_hasOnePatientRecordWithNameForEachStudy() throws {
+        let sources = [
+            try patientSource(1, study: "2.25.1", series: "2.25.11", name: "Test^Package", patientID: "TEST"),
+            try patientSource(2, study: "2.25.1", series: "2.25.12", name: "Test^Package^^", patientID: ""),
+            try patientSource(3, study: "2.25.2", series: "2.25.21", name: "", patientID: "")
+        ]
+        let result = try DicomStudyPackageWriter().write(members: sources.enumerated().map {
+            .init(sourceURL: $0.element, relativePath: "IMAGES/I\($0.offset)")
+        }, to: root.appendingPathComponent("study.zip"), producer: "tests", includeDICOMDIR: true)
+
+        let reader = try DicomStudyPackageReader(url: result.packageURL)
+        let patients = try DicomDirectoryReader.read(data: reader.data(for: "DICOMDIR")).patients
+        XCTAssertEqual(patients.map(\.patientID), ["TEST", "2.25.2"], "without an ID, the study's UID names the patient")
+        XCTAssertEqual(patients.first?.patientName, "Test^Package")
+        XCTAssertEqual(patients.map { $0.studies.map(\.studyInstanceUID) }, [["2.25.1"], ["2.25.2"]])
+        XCTAssertEqual(patients.first?.studies.first?.series.map(\.seriesInstanceUID), ["2.25.11", "2.25.12"])
+        XCTAssertEqual(patients.first?.studies.first?.series.map(\.modality), ["OT", "OT"])
+    }
+
+    /// The other File-sets refuse such a study. The package keeps the files of a study as they are.
+    func test_DICOMDIR_ofImagesThatContradictOneAnother_isWritten() throws {
+        let sources = [
+            try patientSource(1, study: "2.25.1", series: "2.25.11", name: "Test^One", patientID: "A"),
+            try patientSource(2, study: "2.25.1", series: "2.25.11", name: "Test^Two", patientID: "B")
+        ]
+        let result = try DicomStudyPackageWriter().write(members: sources.enumerated().map {
+            .init(sourceURL: $0.element, relativePath: "IMAGES/I\($0.offset)")
+        }, to: root.appendingPathComponent("study.zip"), producer: "tests", includeDICOMDIR: true)
+        let directory = try DicomDirectoryReader.read(
+            data: DicomStudyPackageReader(url: result.packageURL).data(for: "DICOMDIR"))
+        XCTAssertEqual(directory.patients.map(\.patientID), ["A"])
+        XCTAssertEqual(directory.patients.first?.patientName, "Test^One")
+        XCTAssertEqual(directory.patients.flatMap(\.studies).flatMap(\.series).flatMap(\.images).count, 2)
+    }
+
+    private func patientSource(_ instance: Int, study: String, series: String, name: String,
+                               patientID: String) throws -> URL {
+        let dataSet = DicomSecondaryCaptureBuilder.dataSet(
+            pixelData: try .rgb8(columns: 2, rows: 2, data: Data(repeating: UInt8(instance), count: 12)),
+            options: .init(sopInstanceUID: "2.25.9\(instance)", studyInstanceUID: study, seriesInstanceUID: series,
+                           patientName: name, patientID: patientID, seriesNumber: 1, instanceNumber: instance),
+            requiredType2Attributes: .init())
+        let url = root.appendingPathComponent("PATIENT\(instance)")
+        try DicomDataSetWriter.part10Data(from: dataSet).write(to: url)
+        return url
+    }
+
     func test_cancellation_removesStaging() throws {
         let file = try source()
         let destination = root.appendingPathComponent("cancel.zip")

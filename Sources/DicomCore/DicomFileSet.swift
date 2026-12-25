@@ -27,8 +27,25 @@ public enum DicomFileSet {
         public let keyTags: [Int]
     }
 
+    /// The Storage SOP Classes of an IMAGE record: those of PS3.3 whose instances are images, RT Dose aside, which has
+    /// a record of its own.
     private static let imageSOPClassUIDs: Set<String> = Set([
-        "1", "2", "2.1", "2.2", "4", "4.1", "4.4", "7", "7.1", "7.2", "7.3", "7.4", "12.1.1", "30", "66.4", "66.7"
+        "1", "1.1", "1.1.1", "1.2", "1.2.1", "1.3", "1.3.1", // CR, DX, mammography, intra-oral
+        "2", "2.1", "2.2", "2.3", "2.4", "2.5", // CT
+        "3", "3.1", "6", "6.1", "6.2", "6.3", // ultrasound, the retired classes included, and photoacoustic
+        "4", "4.1", "4.3", "4.4", // MR
+        "5", "20", // nuclear medicine, the retired class included
+        "7", "7.1", "7.2", "7.3", "7.4", // secondary capture
+        "12.1", "12.1.1", "12.2", "12.2.1", "12.3", // XA and RF, the retired biplane class included
+        "13.1.1", "13.1.2", "13.1.3", "13.1.4", "13.1.5", // 3D X-ray, tomosynthesis and breast projection
+        "14.1", "14.2", // intravascular OCT
+        "30", "66.4", "66.7", "66.8", // parametric map and segmentations
+        "77.1.1", "77.1.1.1", "77.1.2", "77.1.2.1", "77.1.3", "77.1.4", "77.1.4.1", // visible light and its video
+        "77.1.5.1", "77.1.5.2", "77.1.5.4", "77.1.5.5", "77.1.5.6", "77.1.5.7", "77.1.5.8", // ophthalmic
+        "77.1.6", "77.1.7", "77.1.8", "77.1.9", // microscopy and dermoscopy
+        "81.1", "82.1", // ophthalmic thickness and corneal topography maps
+        "128", "128.1", "130", // PET
+        "481.1", "481.23", "481.24" // RT image
     ].map { "1.2.840.10008.5.1.4.1.1." + $0 })
 
     /// Explicit SOP Class subset for which directory record selection keys are implemented.
@@ -85,6 +102,9 @@ public enum DicomFileSet {
     }
 
     /// A leaf record for a Part 10 instance (File ID assigned by the caller).
+    ///
+    /// Instance Number is nil when the instance has none, which most image and RT objects may (Type 2 or 3), while
+    /// the record needs it (Type 1): `numberingInstances(in:)` gives one once the series is known.
     public static func leafRecord(for dataSet: DicomDataSet, fileMeta: DicomPart10FileMetaParser.FileMeta, fileID: [String]) throws -> DicomDirectoryImage {
         guard let sopClass = fileMeta.mediaStorageSOPClassUID ?? dataSet.string(for: .sopClassUID),
               let profile = recordProfile(forSOPClassUID: sopClass) else {
@@ -111,9 +131,31 @@ public enum DicomFileSet {
             recordType: profile.recordType,
             keys: keys
         )
-        let issues = missingRecordKeys(record, profile: profile)
+        let issues = missingRecordKeys(record, profile: profile, requiresInstanceNumber: false)
         guard issues.isEmpty else { throw Error.inconsistentFileSet(issues) }
         return record
+    }
+
+    /// `directory` with an Instance Number in every leaf record: a leaf without one takes the first number free in
+    /// its series. The number is only the record's; the file it names stays as it is.
+    static func numberingInstances(in directory: DicomDirectory) -> DicomDirectory {
+        var directory = directory
+        for patient in directory.patients.indices {
+            for study in directory.patients[patient].studies.indices {
+                for series in directory.patients[patient].studies[study].series.indices {
+                    var images = directory.patients[patient].studies[study].series[series].images
+                    guard images.contains(where: { $0.instanceNumber == nil }) else { continue }
+                    let used = Set(images.compactMap(\.instanceNumber))
+                    var number = 0
+                    for index in images.indices where images[index].instanceNumber == nil {
+                        repeat { number += 1 } while used.contains(number)
+                        images[index].instanceNumber = number
+                    }
+                    directory.patients[patient].studies[study].series[series].images = images
+                }
+            }
+        }
+        return directory
     }
 
     private static func identityMismatches(in dataSet: DicomDataSet, fileMeta: DicomPart10FileMetaParser.FileMeta, fileID: [String]) -> [Issue] {
@@ -162,9 +204,10 @@ public enum DicomFileSet {
     }
 
     /// PS3.3 F.5 key requirements; Type 2 keys must exist but may have no value.
-    private static func missingRecordKeys(_ record: DicomDirectoryImage, profile: RecordProfile) -> [Issue] {
+    private static func missingRecordKeys(_ record: DicomDirectoryImage, profile: RecordProfile,
+                                          requiresInstanceNumber: Bool = true) -> [Issue] {
         let dataSet = DicomDataSet(elements: record.keys)
-        var missing: [Int] = record.instanceNumber == nil ? [0x00200013] : []
+        var missing: [Int] = requiresInstanceNumber && record.instanceNumber == nil ? [0x00200013] : []
         for tag in profile.keyTags {
             if tag == 0x30040006 { continue } // Dose Comment is Type 3.
             if tag == 0x0040A030, dataSet.string(for: 0x0040A493)?.trimmingCharacters(in: .whitespaces) != "VERIFIED" { continue }
@@ -371,8 +414,8 @@ public enum DicomFileSet {
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
         var committed = false
         defer { if !committed { try? fileManager.removeItem(at: staging) } }
-        let entries = try await stage(files: files, into: staging, existing: [], fileManager: fileManager)
-        let directory = assemble(entries: entries, fileSetID: fileSetID)
+        let entries = try await stage(files: files, into: staging, existing: DicomDirectory(patients: []), fileManager: fileManager)
+        let directory = makeDirectory(of: entries.map(\.contents), fileSetID: fileSetID)
         try DicomDirectoryWriter.write(directory, to: staging.appendingPathComponent("DICOMDIR"))
         let report = try validate(directoryFileURL: staging.appendingPathComponent("DICOMDIR"), fileManager: fileManager)
         guard report.isConsistent else { throw Error.inconsistentFileSet(report.issues) }
@@ -380,7 +423,7 @@ public enum DicomFileSet {
         try fileManager.moveItem(at: staging, to: destination)
         committed = true
         return BuildResult(rootURL: destination, directoryFileURL: destination.appendingPathComponent("DICOMDIR"),
-                           instanceCount: entries.count, recordTypes: Dictionary(entries.map { ($0.record.recordType, 1) }, uniquingKeysWith: +))
+                           instanceCount: entries.count, recordTypes: Dictionary(entries.map { ($0.contents.record.recordType, 1) }, uniquingKeysWith: +))
     }
 
     /// Adds instances to an existing file-set: files are staged beside the root, the DICOMDIR is rewritten in a
@@ -391,20 +434,20 @@ public enum DicomFileSet {
         let existingReport = try validate(directoryFileURL: directoryFileURL, fileManager: fileManager)
         guard existingReport.isConsistent else { throw Error.inconsistentFileSet(existingReport.issues) }
         let existing = existingReport.directory
-        let existingLeaves = existing.patients.flatMap { $0.studies.flatMap { $0.series.flatMap(\.images) } }
         let staging = root.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
         // The staging directory holds nothing after publication (files moved, DICOMDIR swapped) and is always removed.
         defer { try? fileManager.removeItem(at: staging) }
-        let entries = try await stage(files: files, into: staging, existing: existingLeaves, fileManager: fileManager)
+        let entries = try await stage(files: files, into: staging, existing: existing, fileManager: fileManager)
         var merged = existing
-        for entry in entries { merged = inserting(entry, into: merged) }
+        for entry in entries { insert(entry.contents, into: &merged) }
+        merged = numberingInstances(in: merged)
         let temporaryDirectory = staging.appendingPathComponent("DICOMDIR")
         try DicomDirectoryWriter.write(merged, to: temporaryDirectory)
         var destinations: [URL] = []
         var stagedFiles: [String: URL] = [:]
         for entry in entries {
-            let final = try DicomDirectoryPathResolver.resolve(entry.record.referencedFileID, relativeTo: root)
+            let final = try DicomDirectoryPathResolver.resolve(entry.contents.record.referencedFileID, relativeTo: root)
             guard isContained(final, in: root) else { throw Error.destinationOutsideParent(final.path) }
             guard !fileManager.fileExists(atPath: final.path) else { throw Error.destinationExists(final.path) }
             destinations.append(final)
@@ -434,7 +477,7 @@ public enum DicomFileSet {
             throw error
         }
         return BuildResult(rootURL: root, directoryFileURL: directoryFileURL, instanceCount: report.referencedInstanceCount,
-                           recordTypes: Dictionary(entries.map { ($0.record.recordType, 1) }, uniquingKeysWith: +))
+                           recordTypes: Dictionary(entries.map { ($0.contents.record.recordType, 1) }, uniquingKeysWith: +))
     }
 
     private static func isContained(_ url: URL, in root: URL) -> Bool {
@@ -444,17 +487,16 @@ public enum DicomFileSet {
     }
 
     struct StagedEntry {
-        let record: DicomDirectoryImage
-        let patient: DicomDirectoryPatient
-        let study: DicomDirectoryStudy
-        let series: DicomDirectorySeries
+        var contents: DirectoryEntry
         let stagedURL: URL
     }
 
-    private static func stage(files: [URL], into staging: URL, existing: [DicomDirectoryImage], fileManager: FileManager) async throws -> [StagedEntry] {
-        var seen = Set(existing.compactMap(\.referencedSOPInstanceUID))
+    private static func stage(files: [URL], into staging: URL, existing: DicomDirectory, fileManager: FileManager) async throws -> [StagedEntry] {
+        let existingStudies = existing.patients.flatMap(\.studies)
+        let existingLeaves = existingStudies.flatMap { $0.series.flatMap(\.images) }
+        var seen = Set(existingLeaves.compactMap(\.referencedSOPInstanceUID))
         var counters: [String: Int] = [:]
-        for leaf in existing where leaf.referencedFileID.count == 2 {
+        for leaf in existingLeaves where leaf.referencedFileID.count == 2 {
             let number = Int(leaf.referencedFileID[1].drop { !$0.isNumber }) ?? 0
             counters[leaf.referencedFileID[0]] = max(counters[leaf.referencedFileID[0]] ?? 0, number)
         }
@@ -466,7 +508,9 @@ public enum DicomFileSet {
             guard DicomPart10FileMetaParser.hasPart10Prefix(data) else { throw Error.sourceIsNotPart10(file.lastPathComponent) }
             let meta = try DicomPart10FileMetaParser.parse(data)
             let decoder = try DCMDecoder(data: data)
-            let dataSet = try DicomPart10PixelDataPreserver.dataSet(from: decoder)
+            // The record takes its keys from the header; the Pixel Data only has to be there whole.
+            let dataSet = decoder.dataSet
+            if dataSet.contains(.pixelData) { _ = try DicomPart10PixelDataPreserver.pixelDataElement(from: decoder) }
             guard let sop = meta.mediaStorageSOPInstanceUID ?? dataSet.string(for: .sopInstanceUID), seen.insert(sop).inserted else {
                 throw Error.duplicateSOPInstanceUID(meta.mediaStorageSOPInstanceUID ?? file.lastPathComponent)
             }
@@ -478,34 +522,82 @@ public enum DicomFileSet {
             let stagedURL = try DicomDirectoryPathResolver.resolve(fileID, relativeTo: staging)
             try fileManager.createDirectory(at: stagedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fileManager.copyItem(at: file, to: stagedURL)
-            entries.append(StagedEntry(
-                record: record,
-                patient: DicomDirectoryPatient(patientID: dataSet.string(for: .patientID), patientName: dataSet.string(for: .patientName), studies: []),
-                study: DicomDirectoryStudy(studyInstanceUID: dataSet.string(for: .studyInstanceUID), studyID: dataSet.string(for: .studyID),
-                                           studyDate: dataSet.string(for: .studyDate), studyTime: dataSet.string(for: .studyTime),
-                                           studyDescription: dataSet.string(for: .studyDescription), accessionNumber: dataSet.string(for: .accessionNumber), series: []),
-                series: DicomDirectorySeries(seriesInstanceUID: dataSet.string(for: .seriesInstanceUID), modality: dataSet.string(for: .modality),
-                                             seriesNumber: dataSet.integerString(for: .seriesNumber), images: []),
-                stagedURL: stagedURL))
+            entries.append(StagedEntry(contents: DirectoryEntry(record: record, dataSet: dataSet, sopInstanceUID: sop),
+                                       stagedURL: stagedURL))
         }
+        // One set of patient and study values per study, chosen as for the ZIP File-set (IsiX issue #4563).
+        let studies: [DicomFileSetStudyValues]
+        do {
+            studies = try DicomFileSetStudyValues.resolved(
+                entries.map(\.contents.study), recordedStudies: Set(existingStudies.compactMap(\.studyInstanceUID)))
+        }
+        catch let conflict as DicomFileSetStudyValues.Conflict {
+            throw Error.inconsistentFileSet([.init(code: .structural, detail: conflict.reason)])
+        }
+        for index in entries.indices { entries[index].contents.study = studies[index] }
         return entries
     }
 
-    private static func assemble(entries: [StagedEntry], fileSetID: String) -> DicomDirectory {
-        var directory = DicomDirectory(fileSetID: fileSetID, patients: [])
-        for entry in entries { directory = inserting(entry, into: directory) }
-        return directory
+    /// What an instance adds to a DICOMDIR: its own record and what the ones above it take from its header.
+    struct DirectoryEntry {
+        let record: DicomDirectoryImage
+        var study: DicomFileSetStudyValues
+        let series: DicomDirectorySeries
+
+        init(record: DicomDirectoryImage, dataSet: DicomDataSet, sopInstanceUID: String) {
+            func value(_ tag: DicomTag) -> String? {
+                let text = dataSet.string(for: tag)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return text.isEmpty ? nil : text
+            }
+            self.record = record
+            study = DicomFileSetStudyValues(
+                patientID: value(.patientID), patientName: value(.patientName), studyID: value(.studyID),
+                studyDate: value(.studyDate), studyTime: value(.studyTime), studyDescription: value(.studyDescription),
+                accessionNumber: value(.accessionNumber), studyInstanceUID: value(.studyInstanceUID) ?? "",
+                seriesInstanceUID: value(.seriesInstanceUID) ?? "", sopInstanceUID: sopInstanceUID,
+                isImage: record.recordType == "IMAGE")
+            series = DicomDirectorySeries(
+                seriesInstanceUID: dataSet.string(for: .seriesInstanceUID), modality: dataSet.string(for: .modality),
+                seriesNumber: dataSet.integerString(for: .seriesNumber), images: [])
+        }
     }
 
-    private static func inserting(_ entry: StagedEntry, into directory: DicomDirectory) -> DicomDirectory {
-        var directory = directory
-        let patientIndex = directory.patients.firstIndex { $0.patientID == entry.patient.patientID && $0.patientName == entry.patient.patientName }
-            ?? { directory.patients.append(entry.patient); return directory.patients.count - 1 }()
-        let studyIndex = directory.patients[patientIndex].studies.firstIndex { $0.studyInstanceUID == entry.study.studyInstanceUID }
-            ?? { directory.patients[patientIndex].studies.append(entry.study); return directory.patients[patientIndex].studies.count - 1 }()
+    static func makeDirectory(of entries: [DirectoryEntry], fileSetID: String) -> DicomDirectory {
+        var directory = DicomDirectory(fileSetID: fileSetID, patients: [])
+        for entry in entries { insert(entry, into: &directory) }
+        return numberingInstances(in: directory)
+    }
+
+    private static func insert(_ entry: DirectoryEntry, into directory: inout DicomDirectory) {
+        let values = entry.study
+        let studyUID = values.studyInstanceUID.isEmpty ? nil : values.studyInstanceUID
+        // A study has one PATIENT record: an instance added to a study of the file-set goes under it.
+        let patientIndex = directory.patients.firstIndex { patient in studyUID != nil && patient.studies.contains { $0.studyInstanceUID == studyUID } }
+            ?? directory.patients.firstIndex { $0.patientID == values.patientID && $0.patientName == values.patientName }
+            ?? { directory.patients.append(.init(patientID: values.patientID, patientName: values.patientName, studies: [])); return directory.patients.count - 1 }()
+        let study = DicomDirectoryStudy(studyInstanceUID: studyUID, studyID: values.studyID, studyDate: values.studyDate,
+                                        studyTime: values.studyTime, studyDescription: values.studyDescription,
+                                        accessionNumber: values.accessionNumber, series: [])
+        let studyIndex = directory.patients[patientIndex].studies.firstIndex { $0.studyInstanceUID == studyUID }
+            ?? { directory.patients[patientIndex].studies.append(study); return directory.patients[patientIndex].studies.count - 1 }()
         let seriesIndex = directory.patients[patientIndex].studies[studyIndex].series.firstIndex { $0.seriesInstanceUID == entry.series.seriesInstanceUID }
             ?? { directory.patients[patientIndex].studies[studyIndex].series.append(entry.series); return directory.patients[patientIndex].studies[studyIndex].series.count - 1 }()
         directory.patients[patientIndex].studies[studyIndex].series[seriesIndex].images.append(entry.record)
-        return directory
+    }
+}
+
+extension DicomFileSet.Error: LocalizedError {
+    /// Nil, and so the text the system gives any error, for the cases other than the one a user meets by choosing
+    /// what to export.
+    public var errorDescription: String? {
+        guard case .unsupportedSOPClass(let uid) = self else { return nil }
+        return DicomFileSet.unsupportedKindDescription(of: "The selection has an object that", uid: uid)
+    }
+}
+
+extension DicomFileSet {
+    static func unsupportedKindDescription(of subject: String, uid: String) -> String {
+        "\(subject) is not an image, report or other kind of object that a DICOMDIR can list here. "
+            + "To include it, export a DICOM ZIP without DICOMDIR. (SOP Class \(uid))"
     }
 }

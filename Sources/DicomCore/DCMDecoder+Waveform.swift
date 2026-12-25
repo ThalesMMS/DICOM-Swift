@@ -16,6 +16,21 @@ extension DCMDecoder {
             DicomWaveformParser.makeWaveform(from: self)
         }
     }
+
+    /// How many samples `waveform` would decode, in all channels, read from the header without the Waveform Data.
+    /// A damaged count larger than the object could hold is cut down to its size.
+    public var waveformSampleCount: Int {
+        synchronized {
+            let groups = sequenceItemsUnsafe(for: .waveformSequence, valueLengthLimit: { tag, _, _ in
+                tag == DicomTag.waveformData.rawValue ? 0 : nil
+            })
+            let count = groups.reduce(0.0) { total, group in
+                total + Double(max(0, group.dataSet.int(for: .numberOfWaveformChannels) ?? 0))
+                    * Double(max(0, group.dataSet.int(for: .numberOfWaveformSamples) ?? 0))
+            }
+            return Int(min(count, Double(dicomData.count)))
+        }
+    }
 }
 
 enum DicomWaveformParser {
@@ -78,10 +93,11 @@ enum DicomWaveformParser {
 
     static func multiplexGroup(from item: DicomSequenceItem, displayScale: Double? = nil) -> DicomWaveformMultiplexGroup? {
         let dataSet = item.dataSet
+        // The limits of US and UL: under a text VR the counts could overflow the payload size.
         guard let channelCount = dataSet.int(for: .numberOfWaveformChannels),
-              channelCount > 0,
+              (1...Int(UInt16.max)).contains(channelCount),
               let sampleCount = dataSet.int(for: .numberOfWaveformSamples),
-              sampleCount >= 0,
+              (0...Int(UInt32.max)).contains(sampleCount),
               let samplingFrequency = dataSet.float(for: .samplingFrequency),
               samplingFrequency > 0,
               let interpretation = dataSet.string(for: .waveformSampleInterpretation)
@@ -233,21 +249,9 @@ enum DicomWaveformParser {
     }
 
     private static func parseItems(in decoder: DCMDecoder, for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = decoder.tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= decoder.dicomData.count else {
-            return []
-        }
-        let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) ?? .explicitVRLittleEndian
-        return (try? DicomSequenceValueParser.parseItems(
-            in: decoder.dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: decoder.littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: decoder.activeCharacterSet
-        )) ?? []
+        let items = decoder.sequenceItemsUnsafe(for: tag)
+        // Raw binary values keep the byte order of the file, and the samples are read as little endian.
+        return decoder.bigEndianTransferSyntax ? items.map { $0.swappingWordValueByteOrder() } : items
     }
 }
 

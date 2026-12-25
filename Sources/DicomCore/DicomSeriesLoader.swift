@@ -302,7 +302,8 @@ public struct DicomSeriesVolume: Sendable {
     /// Physical spacing between voxels in millimeters (X, Y, Z)
     public let spacing: SIMD3<Double>
 
-    /// 3×3 orientation matrix defining anatomical axes
+    /// 3×3 orientation matrix defining anatomical axes: row, column and the slice normal. In an Enhanced object with
+    /// evenly shifted frame origins the third column is the direction from one slice to the next.
     public let orientation: simd_double3x3
 
     /// 3D origin position in patient coordinate system (mm)

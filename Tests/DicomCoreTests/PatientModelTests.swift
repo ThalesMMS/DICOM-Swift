@@ -715,4 +715,9 @@ final class PatientModelTests: XCTestCase {
         XCTAssertEqual(emptyArray.sortedByName().count, 0)
         XCTAssertEqual(emptyArray.groupedByModality().count, 0)
     }
+
+    func test_patientSexToWrite_isEmptyOutsideTheStandardValues() {
+        XCTAssertEqual(["M", "f", " O ", "0000", "U", "M\\F", "", nil].map(PatientSex.writableValue(from:)),
+                       ["M", "F", "O", "", "", "", "", ""])
+    }
 }

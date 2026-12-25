@@ -23,6 +23,9 @@ public struct DicomJPIPRequest: Sendable, Equatable {
     public let resource: Resource
     /// Zero-based updates to request as cumulative `layers=index+1` JPIP queries.
     public let requestedLayerRange: Range<Int>?
+    /// Asks once more after `requestedLayerRange`, without a layer limit, unless a stream already gave the whole
+    /// codestream: how many layers there are is known only from its header.
+    public let includesRemainingLayers: Bool
     /// Referenced transfer syntax that constrains the accepted complete-image media type.
     public let transferSyntax: DicomTransferSyntax?
 
@@ -40,11 +43,13 @@ public struct DicomJPIPRequest: Sendable, Equatable {
         streamMode: DicomJPIPStreamMode = .completeEntity,
         window: DicomJPIPWindow? = nil,
         session: DicomJPIPSession? = nil,
-        cacheModel: DicomJPIPCacheModel? = nil
+        cacheModel: DicomJPIPCacheModel? = nil,
+        includesRemainingLayers: Bool = false
     ) {
         self.pixelDataProviderURL = pixelDataProviderURL
         self.resource = resource
         self.requestedLayerRange = requestedLayerRange
+        self.includesRemainingLayers = includesRemainingLayers
         self.transferSyntax = transferSyntax
         self.streamMode = window?.type ?? streamMode
         self.window = window

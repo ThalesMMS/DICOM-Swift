@@ -266,9 +266,10 @@ final class JPEGLosslessRestartAndColorTests: XCTestCase {
         XCTAssertTrue(logger.contains(level: .warning, text: "8 bits per component"))
     }
 
-    func testSeparateScanMulticomponentIsRejectedWithContext() throws {
+    func testSeparateScanMulticomponentMissingScansIsRejectedWithContext() throws {
         // A 3-component frame whose scan selects only one component is the
-        // non-interleaved (multi-scan) shape this decoder does not support.
+        // non-interleaved (one scan per component) shape (issue #3395); this
+        // stream carries one of its three scans.
         var stream = makeJPEGLosslessStream(
             planes: [[1, 2, 3, 4]],
             width: 2,
@@ -294,9 +295,7 @@ final class JPEGLosslessRestartAndColorTests: XCTestCase {
             guard case DICOMError.invalidDICOMFormat(let reason) = error else {
                 return XCTFail("expected invalidDICOMFormat, got \(error)")
             }
-            // Frame validation names both counts before scan decoding starts.
-            XCTAssertTrue(reason.contains("SOF3=3"), reason)
-            XCTAssertTrue(reason.contains("SOS=1"), reason)
+            XCTAssertTrue(reason.contains("ends before every frame component was coded"), reason)
         }
     }
 

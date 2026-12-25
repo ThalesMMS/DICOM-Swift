@@ -271,6 +271,8 @@ final class DicomMetadataParsingHardeningTests: XCTestCase {
         XCTAssertEqual(dataSet[tag]?.vr, .UN, file: file, line: line)
         XCTAssertEqual(dataSet[tag]?.value, .bytes(Data(payload)), file: file, line: line)
         XCTAssertEqual(dataSet.string(for: .patientName), next, file: file, line: line)
+        // The data set a rewrite starts from has the bytes too (issue #4364).
+        XCTAssertEqual(try open(body: body).dataSet[tag]?.value, .bytes(Data(payload)), file: file, line: line)
         let recovered = try DicomDataSetParser.read(from: body, transferSyntax: .explicitVRLittleEndian, mode: .recover)
         XCTAssertEqual(recovered.diagnostics.filter { $0.reason == .unknownVR }.map(\.tag), [tag], file: file, line: line)
         XCTAssertEqual(recovered.dataSet.string(for: .patientName), next, file: file, line: line)

@@ -86,6 +86,66 @@ final class DicomWholeSlideMicroscopyTests: XCTestCase {
         }
     }
 
+    /// Issue #4128: the optical path declared once for every frame, in the shared groups.
+    func test_sharedOpticalPath_positionsTheFramesWithoutTheirOwn() throws {
+        let position = { (frame: DicomDataSet) in frame.removing(0x0048_0207) }
+        let frames = [
+            position(frame(column: 1, row: 1, path: "", z: 1)),
+            position(frame(column: 513, row: 1, path: "", z: 1)),
+            frame(column: 1, row: 513, path: "IHC", z: 1.002)
+        ]
+        for organization in ["TILED_SPARSE", nil] {
+            var slide = replacing(fixture(), [
+                sharedGroups([opticalPath("H&E")]), sequence(0x5200_9230, frames)
+            ])
+            if let organization { slide = replacing(slide, [string(0x0020_9311, .CS, organization)]) }
+            let metadata = try decode(slide)
+            XCTAssertEqual(metadata.tiles.map(\.frameIndex), [0, 1, 2])
+            XCTAssertEqual(metadata.tiles.map(\.opticalPathIdentifier), ["H&E", "H&E", "IHC"], "the frame's own path wins")
+            XCTAssertEqual(metadata.unpositionedFrameIndices, [])
+            XCTAssertTrue(metadata.diagnostics.isEmpty, "\(metadata.diagnostics)")
+        }
+
+        let undeclared = try decode(replacing(fixture(), [sequence(0x5200_9230, frames)]))
+        XCTAssertEqual(undeclared.tiles.map(\.frameIndex), [2])
+        XCTAssertEqual(undeclared.unpositionedFrameIndices, [0, 1])
+        XCTAssertEqual(undeclared.diagnostics.filter { $0.code == .opticalPathIdentificationMissing }.map(\.frameIndex), [0, 1])
+    }
+
+    /// Issue #4128: a level of one frame has nothing that differs between frames, so all its groups can be shared.
+    func test_singleFrameWithSharedPlanePosition_isPositioned() throws {
+        let position = try XCTUnwrap(frame(column: 513, row: 1, path: "", z: 1.002).element(for: 0x0048_021A))
+        let metadata = try decode(replacing(fixture(), [
+            string(DicomTag.numberOfFrames.rawValue, .IS, "1"),
+            sharedGroups([opticalPath("IHC"), position]), sequence(0x5200_9230, [DicomDataSet()])
+        ]))
+        let tile = try XCTUnwrap(metadata.tiles.first)
+        XCTAssertEqual(metadata.tiles.count, 1)
+        XCTAssertEqual([tile.column, tile.row, tile.focalPlaneIndex], [512, 0, 0])
+        XCTAssertEqual(tile.opticalPathIdentifier, "IHC")
+        XCTAssertEqual(metadata.focalPlaneOffsetsMillimeters, [1.002])
+        XCTAssertTrue(metadata.diagnostics.isEmpty, "\(metadata.diagnostics)")
+    }
+
+    func test_validator_requiresTheSlideGroupsOfAFrameOnlyWhenTheyAreNotShared() {
+        let missing = { (dataSet: DicomDataSet) -> [[DicomValidationReport.PathComponent]] in
+            DicomEnhancedImageModules.validate(dataSet, profile: .vlWholeSlideMicroscopy, limits: .init(maximumDiagnostics: 1_000))
+                .diagnostics
+                .filter { $0.code == .requiredAttributeMissing }.map(\.path)
+                .filter { $0.first == .tag(0x5200_9230) && ($0.last == .tag(0x0048_0207) || $0.last == .tag(0x0048_021A)) }
+        }
+        let position = frame(column: 1, row: 1, path: "", z: 1).element(for: 0x0048_021A)
+        let withoutGroups = replacing(fixture(), [
+            string(DicomTag.numberOfFrames.rawValue, .IS, "1"), sequence(0x5200_9230, [DicomDataSet()])
+        ])
+        let absent = missing(withoutGroups)
+        for tag in [0x0048_021A, 0x0048_0207] {
+            XCTAssertTrue(absent.contains([.tag(0x5200_9230), .item(0), .tag(tag)]), "\(absent)")
+        }
+        let shared = replacing(withoutGroups, [sharedGroups([opticalPath("H&E")] + [position].compactMap { $0 })])
+        XCTAssertEqual(missing(shared), [])
+    }
+
     func test_opticalPathDiagnostic_identifiesActualSequenceItem() throws {
         let base = fixture()
         let original = try XCTUnwrap(base.sequenceItems(for: 0x5200_9230).first?.dataSet)
@@ -103,7 +163,7 @@ final class DicomWholeSlideMicroscopyTests: XCTestCase {
     }
 
     func test_tiledFull_fiveByThreeTwoPlanesTwoPaths_matchesNormativeMapping() throws {
-        let metadata = try decode(fullFixture())
+        let metadata = try decodeEncapsulated(fullFixture())
         XCTAssertEqual(metadata.tiles.count, 60)
         XCTAssertTrue(metadata.diagnostics.isEmpty)
         // Explicit spatial oracle; columns/rows here are zero-based tile origins.
@@ -130,14 +190,14 @@ final class DicomWholeSlideMicroscopyTests: XCTestCase {
     }
 
     func test_tiledFull_frameCountMismatch_hasNoImplicitPositions() throws {
-        let metadata = try decode(replacing(fullFixture(), [string(0x0028_0008, .IS, "59")]))
+        let metadata = try decodeEncapsulated(replacing(fullFixture(), [string(0x0028_0008, .IS, "59")]))
         XCTAssertTrue(metadata.tiles.isEmpty)
         XCTAssertTrue(metadata.unpositionedFrameIndices.isEmpty)
         XCTAssertTrue(metadata.diagnostics.contains { $0.code == .frameCountMismatch })
     }
 
     func test_concatenation_usesGlobalFrameOffset() throws {
-        let metadata = try decode(replacing(fullFixture(), [
+        let metadata = try decodeEncapsulated(replacing(fullFixture(), [
             string(0x0028_0008, .IS, "15"), string(0x0020_9161, .UI, "2.25.123"),
             unsigned(0x0020_9162, .US, 3), unsigned(0x0020_9163, .US, 4), unsigned(0x0020_9228, .UL, 30)
         ]))
@@ -221,7 +281,7 @@ final class DicomWholeSlideMicroscopyTests: XCTestCase {
     }
 
     func test_completedMetadataFields_preserveValuesAndUnits() throws {
-        let metadata = try decode(replacing(fullFixture(), [
+        let metadata = try decodeEncapsulated(replacing(fullFixture(), [
             string(0x0008_0019, .UI, "2.25.19"), string(0x0020_000E, .UI, "2.25.20"),
             string(0x0020_0052, .UI, "2.25.52"),
             strings(0x0048_0001, .FL, ["1.025"]), strings(0x0048_0002, .FL, ["0.76875"]),
@@ -273,7 +333,7 @@ final class DicomWholeSlideMicroscopyTests: XCTestCase {
     }
 
     func test_tiledFullAuxiliary_singleFrameDoesNotRequireFullMatrixCoverage() throws {
-        let metadata = try decode(replacing(fullFixture(), [string(0x0028_0008, .IS, "1"),
+        let metadata = try decodeEncapsulated(replacing(fullFixture(), [string(0x0028_0008, .IS, "1"),
             strings(0x0008_0008, .CS, ["ORIGINAL", "PRIMARY", "LABEL", "NONE"])]))
         XCTAssertEqual(metadata.tiles.count, 1)
         XCTAssertFalse(metadata.diagnostics.contains { $0.code == .frameCountMismatch })
@@ -289,10 +349,90 @@ final class DicomWholeSlideMicroscopyTests: XCTestCase {
         XCTAssertEqual(type.rawValues[2], "CUSTOM")
     }
 
-    private func decode(_ dataSet: DicomDataSet) throws -> DicomWholeSlideMicroscopyMetadata {
+    /// Issue #4129: one tile was made for each declared frame before the count was compared with the Pixel Data.
+    func test_tiledFull_framesBeyondThePixelData_areRefusedWhetherNativeOrEncapsulated() throws {
+        // The native object keeps 48 bytes of Pixel Data, sixteen RGB frames of one pixel; the other, four fragments.
+        for (options, stored) in [(DicomWholeSlideMicroscopyBuilderTests.options(), 16),
+                                  (DicomWholeSlideMicroscopyBuilderTests.compressedOptions(), 4)] {
+            let base = replacing(try DicomWholeSlideMicroscopyBuilder.dataSet(from: options),
+                                 [unsigned(0x0028_0010, .US, 1), unsigned(0x0028_0011, .US, 1)])
+            func metadata(columns: Int, rows: Int, _ extra: [DicomDataElement] = []) throws -> DicomWholeSlideMicroscopyMetadata? {
+                let forged = replacing(base, [
+                    unsigned(0x0048_0006, .UL, UInt(columns)), unsigned(0x0048_0007, .UL, UInt(rows)),
+                    string(0x0028_0008, .IS, String(columns * rows))
+                ] + extra)
+                return try DCMDecoder(data: DicomDataSetWriter.part10Data(
+                    from: forged, options: .init(transferSyntax: options.transferSyntax))).wholeSlideMicroscopyMetadata
+            }
+
+            let held = try XCTUnwrap(metadata(columns: stored, rows: 1))
+            XCTAssertEqual(held.tiles.map(\.column), Array(0..<stored))
+            XCTAssertNil(try metadata(columns: stored + 1, rows: 1))
+            XCTAssertNil(try metadata(columns: 10_000, rows: 10_000))
+            XCTAssertNil(try metadata(columns: 10_000, rows: 10_000, [
+                string(0x0020_9161, .UI, "2.25.123"), unsigned(0x0020_9162, .US, 1),
+                unsigned(0x0020_9163, .US, 1), unsigned(0x0020_9228, .UL, 0)
+            ]))
+        }
+    }
+
+    func test_tiledFull_validSlides_keepTheirTilesWhateverMapsTheFrames() throws {
+        var extended = DicomWholeSlideMicroscopyBuilderTests.compressedOptions()
+        extended.extendedOffsetTable = true
+        for options in [DicomWholeSlideMicroscopyBuilderTests.options(),
+                        DicomWholeSlideMicroscopyBuilderTests.compressedOptions(), extended] {
+            let decoder = try DCMDecoder(data: DicomWholeSlideMicroscopyBuilder.part10Data(from: options))
+            let metadata = try XCTUnwrap(decoder.wholeSlideMicroscopyMetadata)
+            XCTAssertEqual(metadata.tiles.map { [$0.frameIndex, $0.column, $0.row] }, [[0, 0, 0], [1, 2, 0], [2, 0, 2], [3, 2, 2]])
+            XCTAssertTrue(metadata.diagnostics.isEmpty)
+            XCTAssertTrue(decoder.pixelsNotLoaded)
+        }
+    }
+
+    /// Issue #4686: each tile of a sparse level has some ten elements, so 100,001 tiles have more than a million.
+    func test_sparseLevelOfAHundredThousandTiles_isPositioned() throws {
+        let frameCount = 100_001
+        var tile = frame(column: 1, row: 1, path: "H&E", z: 1)
+        tile.set(sequence(0x0020_9111, [DicomDataSet(elements: [unsigned(0x0020_9157, .UL, 1)])]))
+        tile.set(sequence(0x0040_0710, [DicomDataSet(elements: [string(0x0008_9007, .CS, "ORIGINAL")])]))
+        var item = try DicomDataSetWriter.dataSetData(from: tile)
+        // The value of Row Position follows its tag, VR and length.
+        let row = try XCTUnwrap(item.range(of: Data([0x48, 0x00, 0x1F, 0x02]))).upperBound + 4
+        var items = Data(capacity: frameCount * (item.count + 8))
+        for index in 0..<frameCount {
+            withUnsafeBytes(of: UInt32(index * 512 + 1).littleEndian) { item.replaceSubrange(row..<(row + 4), with: $0) }
+            items.append(contentsOf: [0xFE, 0xFF, 0x00, 0xE0])
+            withUnsafeBytes(of: UInt32(item.count).littleEndian) { items.append(contentsOf: $0) }
+            items.append(item)
+        }
+        let metadata = try decode(replacing(fixture(), [
+            string(DicomTag.numberOfFrames.rawValue, .IS, String(frameCount)),
+            unsigned(0x0048_0006, .UL, 512), unsigned(0x0048_0007, .UL, UInt(frameCount * 512)),
+            string(0x0020_9311, .CS, "TILED_SPARSE"),
+            DicomDataElement(tag: 0x5200_9230, vr: .SQ, value: .bytes(items))
+        ]))
+        XCTAssertEqual(metadata.tiles.count, frameCount)
+        XCTAssertEqual(metadata.tiles.last?.row, (frameCount - 1) * 512)
+        XCTAssertTrue(metadata.diagnostics.isEmpty, "\(metadata.diagnostics.prefix(3))")
+    }
+
+    private func decode(_ dataSet: DicomDataSet,
+                        transferSyntax: DicomTransferSyntax = .explicitVRLittleEndian) throws -> DicomWholeSlideMicroscopyMetadata {
         let decoder = try DCMDecoder(data: DicomDataSetWriter.part10Data(from: dataSet,
-            options: .init(mediaStorageSOPClassUID: DCMDecoder.wholeSlideMicroscopyImageStorageSOPClassUID)))
+            options: .init(transferSyntax: transferSyntax,
+                           mediaStorageSOPClassUID: DCMDecoder.wholeSlideMicroscopyImageStorageSOPClassUID)))
         return try XCTUnwrap(decoder.wholeSlideMicroscopyMetadata)
+    }
+
+    /// As `decode`, with Pixel Data that maps 60 frames without storing 47 MB of samples: an empty offset table and
+    /// one short fragment per frame, never decoded.
+    private func decodeEncapsulated(_ dataSet: DicomDataSet) throws -> DicomWholeSlideMicroscopyMetadata {
+        var pixelData = Data([0xFE, 0xFF, 0x00, 0xE0, 0, 0, 0, 0])
+        for _ in 0..<60 { pixelData.append(contentsOf: [0xFE, 0xFF, 0x00, 0xE0, 2, 0, 0, 0, 0, 0]) }
+        pixelData.append(contentsOf: [0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0])
+        return try decode(replacing(dataSet, [
+            DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(pixelData))
+        ]), transferSyntax: .rleLossless)
     }
 
     private func replacing(_ dataSet: DicomDataSet, _ elements: [DicomDataElement]) -> DicomDataSet {
@@ -355,6 +495,16 @@ final class DicomWholeSlideMicroscopyTests: XCTestCase {
             frames,
             DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(Data(repeating: 0, count: 36)))
         ])
+    }
+
+    /// The shared functional groups of `fixture()` with `groups` added.
+    private func sharedGroups(_ groups: [DicomDataElement]) -> DicomDataElement {
+        let shared = fixture().sequenceItems(for: 0x5200_9229).first?.dataSet ?? DicomDataSet()
+        return sequence(0x5200_9229, [replacing(shared, groups)])
+    }
+
+    private func opticalPath(_ identifier: String) -> DicomDataElement {
+        sequence(0x0048_0207, [DicomDataSet(elements: [string(0x0048_0106, .SH, identifier)])])
     }
 
     private func frame(column: UInt, row: UInt, path: String, z: Double) -> DicomDataSet {

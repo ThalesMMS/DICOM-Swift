@@ -12,23 +12,25 @@ import Foundation
 extension JPEGLosslessDecoder {
     // MARK: - Marker Parsing
 
-    /// Parses all JPEG markers from the bitstream
-    /// Extracts SOF3, DHT, and SOS marker data
-    /// - Parameter data: JPEG bitstream
     /// Parses JPEG marker segments from the provided Data buffer until the Start of Scan (SOS) marker is encountered and records frame, Huffman table, and scan information for subsequent entropy decoding.
-    /// - Parameter data: The complete JPEG marker stream to parse (should begin with the SOI marker).
+    /// - Parameters:
+    ///   - data: The complete JPEG marker stream to parse (should begin with the SOI marker).
+    ///   - startIndex: where to resume after the entropy-coded segment of an earlier scan (issue #3395);
+    ///     zero parses from the SOI marker.
     /// - Throws: `DICOMError.invalidDICOMFormat` when the stream does not start with SOI, a marker prefix is missing or malformed, a marker length is invalid or extends beyond the buffer, unexpected byte-stuffing (`0xFF 0x00`) appears in the marker section, or the data ends unexpectedly while scanning markers. May rethrow errors produced by `parseSOF3`, `parseDHT`, or `parseSOS`.
-    func parseMarkers(data: Data) throws {
-        var index = 0
+    func parseMarkers(data: Data, from startIndex: Int = 0) throws {
+        var index = startIndex
         let endIndex = data.count
 
-        // Expect SOI (Start of Image) marker at beginning
-        guard index + 2 <= endIndex,
-              data[index] == JPEGMarker.prefix,
-              data[index + 1] == JPEGMarker.soi.rawValue else {
-            throw DICOMError.invalidDICOMFormat(reason: "JPEG Lossless stream must start with SOI marker (0xFFD8)")
+        if startIndex == 0 {
+            // Expect SOI (Start of Image) marker at beginning
+            guard index + 2 <= endIndex,
+                  data[index] == JPEGMarker.prefix,
+                  data[index + 1] == JPEGMarker.soi.rawValue else {
+                throw DICOMError.invalidDICOMFormat(reason: "JPEG Lossless stream must start with SOI marker (0xFFD8)")
+            }
+            index += 2
         }
-        index += 2
 
         // Parse markers until SOS (Start of Scan)
         while index < endIndex {
@@ -113,19 +115,13 @@ extension JPEGLosslessDecoder {
         }
     }
 
-    /// Parses Start of Frame (SOF3) marker for lossless JPEG
-    /// - Parameters:
-    ///   - data: JPEG data
-    ///   - offset: Start of SOF3 payload
-    ///   - length: Length of SOF3 payload
-    /// - Returns: Parsed SOF3 information
     /// Parses an SOF3 (lossless Start Of Frame) segment and returns frame geometry and component specifications.
     /// - Parameters:
     ///   - data: The full JPEG marker segment buffer containing the SOF3 payload.
     ///   - offset: Byte offset in `data` where the SOF3 payload starts.
     ///   - length: Length in bytes of the SOF3 payload starting at `offset`.
     /// - Returns: A `SOF3Info` populated with image `width`, `height`, `precision`, `numberOfComponents`, and per-component `ComponentSpec` entries.
-    /// - Throws: `DICOMError.invalidDICOMFormat` when the payload is too short, when `width` or `height` are not greater than zero, when `precision` is not one of 8, 12, or 16, or when the payload does not contain the expected component specification bytes.
+    /// - Throws: `DICOMError.invalidDICOMFormat` when the payload is too short, when `width` or `height` are not greater than zero, when `precision` is outside 2...16, or when the payload does not contain the expected component specification bytes.
     private func parseSOF3(data: Data, offset: Int, length: Int) throws -> SOF3Info {
         guard length >= 6 else {
             throw DICOMError.invalidDICOMFormat(reason: "SOF3 payload too short (\(length) bytes)")
@@ -184,12 +180,6 @@ extension JPEGLosslessDecoder {
         )
     }
 
-    /// Parses Define Huffman Table (DHT) marker
-    /// May contain multiple Huffman table definitions
-    /// - Parameters:
-    ///   - data: JPEG data
-    ///   - offset: Start of DHT payload
-    ///   - length: Length of DHT payload
     /// Parses one or more Huffman table definitions from a DHT marker payload and stores constructed decoding tables in `huffmanTables`.
     /// 
     /// The function reads repeated table definitions starting at `offset` for `length` bytes. For each table it extracts the table class and id, the 16 symbol-count bytes for code lengths 1..16, the symbol value bytes, builds decoding structures via `buildHuffmanDecodingTables(table:)`, and inserts the resulting `HuffmanTable` into `huffmanTables`.
@@ -258,12 +248,6 @@ extension JPEGLosslessDecoder {
         }
     }
 
-    /// Parses Start of Scan (SOS) marker
-    /// - Parameters:
-    ///   - data: JPEG data
-    ///   - offset: Start of SOS payload
-    ///   - length: Length of SOS payload
-    /// - Returns: Parsed SOS information
     /// Parses a Start Of Scan (SOS) segment and returns its decoded scan parameters and component selectors.
     /// - Parameters:
     ///   - data: JPEG marker segment buffer containing the SOS payload.
@@ -332,10 +316,6 @@ extension JPEGLosslessDecoder {
 
     // MARK: - Validation
 
-    /// Validates parsed frame parameters against JPEG Lossless requirements
-    /// - Parameters:
-    ///   - sof3: Start of Frame information
-    ///   - sos: Start of Scan information
     /// Validates SOF3 and SOS frame parameters for lossless JPEG and ensures referenced Huffman tables exist.
     /// 
     /// Performs checks required for lossless JPEG decoding: matching component counts, lossless-specific scan parameters,
@@ -345,13 +325,14 @@ extension JPEGLosslessDecoder {
     ///   - sof3: Parsed SOF3 frame information containing precision, dimensions, and component specifications.
     ///   - sos: Parsed SOS scan information containing component selectors and scan parameters.
     /// - Throws: `DICOMError.invalidDICOMFormat` when any of the following conditions are violated:
-    ///   - SOF3 and SOS declare a different number of components.
-    ///   - SOS `successiveApproximationHigh`/`successiveApproximationLow` (Ah/Al) are not both 0.
+    ///   - SOS selects neither every frame component nor a single one.
+    ///   - SOS `successiveApproximationHigh` (Ah) is not 0, or the point transform (Al) is not below the sample precision.
     ///   - SOS `selectionValue` (predictor) is outside the range 0–7.
     ///   - Any SOS component references an undefined DC Huffman table.
     func validateFrameParameters(sof3: SOF3Info, sos: SOSInfo) throws {
-        // Validate component count matches
-        guard sof3.numberOfComponents == sos.numberOfComponents else {
+        // Validate component count matches: one interleaved scan over every component, or one component per scan
+        // (issue #3395).
+        guard sof3.numberOfComponents == sos.numberOfComponents || sos.numberOfComponents == 1 else {
             throw DICOMError.invalidDICOMFormat(reason: "Component count mismatch: SOF3=\(sof3.numberOfComponents), SOS=\(sos.numberOfComponents)")
         }
 

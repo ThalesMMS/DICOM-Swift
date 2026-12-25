@@ -112,6 +112,49 @@ final class DicomSegmentationTests: XCTestCase {
         }
     }
 
+    func test_referenceToASegmentOfASegmentation_namesItsSegmentUnlessItNamesFrames() throws {
+        let seg = DicomSegmentationBuilder.segmentationStorageSOPClassUID
+        let model = DicomSegmentation(
+            sopInstanceUID: "2.25.4415.10", segmentationType: .binary, rows: 1, columns: 1,
+            segments: [.init(number: 1, label: "Mask")], frames: [.init(
+                index: 0, segmentNumber: 1, sourceImageReferences: [
+                    .init(referencedSOPClassUID: seg, referencedSOPInstanceUID: "2.25.4415.1", referencedSegmentNumbers: [7]),
+                    .init(referencedSOPClassUID: seg, referencedSOPInstanceUID: "2.25.4415.2",
+                          referencedFrameNumbers: [3], referencedSegmentNumbers: [7])
+                ], pixelData: .binary([1]))])
+        let references = try XCTUnwrap(parse(build(model)).frames.first).sourceImageReferences
+        XCTAssertEqual(references.map(\.referencedSegmentNumbers), [[7], []])
+        XCTAssertEqual(references.map(\.referencedFrameNumbers), [[], [3]])
+    }
+
+    /// Issue #4414: a segmentation made from another listed it among the images of the source series.
+    func test_segmentationMadeFromAnother_listsOnlyTheImagesOfTheSourceSeries() throws {
+        let images = ["2.25.4414.1", "2.25.4414.2"].map {
+            DicomSourceImageReference(referencedSOPClassUID: "1.2.840.10008.5.1.4.1.1.2", referencedSOPInstanceUID: $0)
+        }
+        for originalClass in [DicomSegmentationBuilder.segmentationStorageSOPClassUID,
+                              DicomSegmentationBuilder.labelMapSegmentationStorageSOPClassUID] {
+            let original = DicomSourceImageReference(
+                referencedSOPClassUID: originalClass, referencedSOPInstanceUID: "2.25.4414.9")
+            for type in [DicomSegmentationType.binary, .labelmap] {
+                let frames = images.enumerated().map { index, image in
+                    DicomSegmentationFrame(
+                        index: index, segmentNumber: type == .labelmap ? 0 : 1, sourceImageReferences: [image, original],
+                        pixelData: type == .labelmap ? .labelmap([1]) : .binary([1]))
+                }
+                let model = DicomSegmentation(
+                    sopInstanceUID: "2.25.4414.10", segmentationType: type, rows: 1, columns: 1,
+                    referencedSeriesInstanceUIDs: ["2.25.4414"], segments: [.init(number: 1, label: "Mask")], frames: frames)
+                let parsed = try parse(build(model))
+                XCTAssertEqual(parsed.referencedInstancesBySeries.mapValues { $0.map(\.referencedSOPInstanceUID) },
+                               ["2.25.4414": ["2.25.4414.1", "2.25.4414.2"]])
+                XCTAssertEqual(parsed.frames.map { $0.sourceImageReferences.map(\.referencedSOPInstanceUID) },
+                               [["2.25.4414.1", "2.25.4414.9"], ["2.25.4414.2", "2.25.4414.9"]])
+                XCTAssertFalse(parsed.diagnostics.contains { $0.code == .referencedInstanceNotInReferencedSeries })
+            }
+        }
+    }
+
     func testBinarySegmentationRoundTripsSegmentMetadataLabelmapsAndGeometry() throws {
         let sourceReference = DicomSourceImageReference(
             referencedSOPClassUID: "1.2.840.10008.5.1.4.1.1.2.1",
@@ -563,6 +606,66 @@ final class DicomSegmentationTests: XCTestCase {
         XCTAssertEqual(cancelling.asked, 51)
     }
 
+    /// Issue #3935: Number of Frames sized the frames before it was compared with the Pixel Data.
+    func test_declaredFramesBeyondNativePixelData_areRefusedForEveryType() throws {
+        for (name, dataSet) in try twoFrameObjects() {
+            let native = try part10(dataSet)
+            XCTAssertEqual(try XCTUnwrap(DCMDecoder(data: native).segmentation, name).frames.count, 2, name)
+            XCTAssertEqual(try XCTUnwrap(DicomSegmentationReader.segmentation(fromPart10: native), name).frames.count, 2, name)
+            for declared in ["3", "2000000000", "999999999999", String(Int.max)] {
+                let forged = try part10(dataSet.setting(frameCount(declared)))
+                XCTAssertNil(try DCMDecoder(data: forged).segmentation, "\(name), \(declared) frames")
+                XCTAssertNil(try DicomSegmentationReader.segmentation(fromPart10: forged), "\(name), \(declared) frames")
+                let description = try XCTUnwrap(DicomSegmentationReader.description(fromPart10: forged), name)
+                XCTAssertEqual(description.numberOfFrames, Int(declared), name)
+            }
+        }
+    }
+
+    func test_declaredFramesBeyondEncapsulatedPixelData_keepTheMetadataWithoutFrames() throws {
+        for (name, native) in try twoFrameObjects() {
+            for syntax in [DicomTransferSyntax.rleLossless, .deflatedImageFrameCompression] {
+                // BINARY has no RLE form (PS3.5 Annex G has no one-bit samples).
+                if syntax == .rleLossless, native.int(for: .bitsAllocated) == 1 { continue }
+                let bytes = try DicomTranscoder().transcode(part10(native), to: syntax)
+                XCTAssertEqual(try DCMDecoder(data: bytes).segmentation?.frames.count, 2, name)
+                let dataSet = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: bytes))
+                for declared in ["3", "2000000000", "999999999999", String(Int.max)] {
+                    let forged = try part10(dataSet.setting(frameCount(declared)), transferSyntax: syntax)
+                    for read in [try DCMDecoder(data: forged).segmentation,
+                                 try DicomSegmentationReader.segmentation(fromPart10: forged)] {
+                        let refused = try XCTUnwrap(read, "\(name), \(syntax), \(declared) frames")
+                        XCTAssertTrue(refused.frames.isEmpty, name)
+                        XCTAssertEqual(refused.segments.map(\.number), [1, 2], name)
+                        XCTAssertTrue(refused.diagnostics.contains {
+                            $0.code == .compressedFrameDecodeFailed && $0.transferSyntaxUID == syntax.rawValue
+                        }, name)
+                    }
+                }
+            }
+        }
+    }
+
+    func test_pixelCountBeyondAnInteger_isNotASegmentation() throws {
+        for (name, dataSet) in try twoFrameObjects() {
+            let forged = try part10(dataSet
+                .setting(.init(tag: DicomTag.rows.rawValue, vr: .UV, value: .unsignedIntegers([1 << 40])))
+                .setting(.init(tag: DicomTag.columns.rawValue, vr: .UV, value: .unsignedIntegers([1 << 40]))))
+            XCTAssertNil(try DicomSegmentationReader.segmentation(fromPart10: forged), name)
+        }
+    }
+
+    func test_packedFramesOfAnUnknownType_areCountedInBits() throws {
+        // Eight one-bit frames of nine pixels fill nine bytes; whole bytes per frame would ask for sixteen.
+        let model = DicomSegmentation(segmentationType: .binary, rows: 3, columns: 3,
+            segments: [.init(number: 1, label: "Mask")], frames: (0..<8).map {
+                .init(index: $0, segmentNumber: 1, pixelData: .binary([UInt8](repeating: 1, count: 9)))
+            })
+        XCTAssertEqual(try parse(build(model)).frames.flatMap(\.pixelData.storedValues), [UInt8](repeating: 1, count: 72))
+        let unknown = build(model).setting(.init(tag: 0x00620001, vr: .CS, value: .strings(["INVALID"])))
+        XCTAssertEqual(try parse(unknown).frames.count, 8)
+    }
+
     func test_builder_writesContentDateAndTimeInLocalTime() throws {
         let model = DicomSegmentation(segmentationType: .binary, rows: 1, columns: 1,
             segments: [.init(number: 1, label: "One")],
@@ -580,6 +683,30 @@ final class DicomSegmentationTests: XCTestCase {
 
     private func build(_ model: DicomSegmentation) -> DicomDataSet {
         DicomSegmentationBuilder.dataSet(from: model, studyInstanceUID: "2.25.100", seriesInstanceUID: "2.25.101")
+    }
+
+    /// Objects of two 16 by 16 frames, one of each segmentation type and of an unknown one, in native Pixel Data.
+    private func twoFrameObjects() throws -> [(name: String, dataSet: DicomDataSet)] {
+        func object(_ type: DicomSegmentationType, _ pixelData: DicomSegmentationPixelData) -> DicomDataSet {
+            build(DicomSegmentation(segmentationType: type, rows: 16, columns: 16,
+                segments: [.init(number: 1, label: "One"), .init(number: 2, label: "Two")],
+                frames: (0..<2).map { .init(index: $0, segmentNumber: type == .labelmap ? 0 : $0 + 1, pixelData: pixelData) }))
+        }
+        let fractional = object(.fractional, .fractional(values: [UInt8](repeating: 9, count: 256), maximumFractionalValue: 255))
+        return [
+            ("BINARY", object(.binary, .binary([UInt8](repeating: 1, count: 256)))),
+            ("FRACTIONAL", fractional),
+            ("LABELMAP", object(.labelmap, .labelmap(.uint8([UInt8](repeating: 2, count: 256))))),
+            ("unknown", fractional.setting(.init(tag: 0x00620001, vr: .CS, value: .strings(["INVALID"]))))
+        ]
+    }
+
+    private func frameCount(_ value: String) -> DicomDataElement {
+        .init(tag: DicomTag.numberOfFrames.rawValue, vr: .IS, value: .strings([value]))
+    }
+
+    private func part10(_ dataSet: DicomDataSet, transferSyntax: DicomTransferSyntax = .explicitVRLittleEndian) throws -> Data {
+        try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: transferSyntax))
     }
 
     private func parse(_ dataSet: DicomDataSet) throws -> DicomSegmentation {

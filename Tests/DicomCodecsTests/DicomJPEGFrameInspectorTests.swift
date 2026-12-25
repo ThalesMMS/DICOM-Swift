@@ -83,8 +83,13 @@ final class DicomJPEGFrameInspectorTests: XCTestCase {
         // SOF2 is parsed since #2326: a sequential scan (Ss=0, Se=63) under a progressive frame is malformed, not unsupported.
         var progressive = good; progressive[3] = 0xC2
         XCTAssertThrowsError(try DicomJPEGFrameInspector.inspect(progressive)) { XCTAssertEqual($0 as? DicomJPEGFrameInspector.Failure, .invalidStream) }
-        var arithmetic = good; arithmetic[3] = 0xC9
-        XCTAssertThrowsError(try DicomJPEGFrameInspector.inspect(arithmetic)) { XCTAssertEqual($0 as? DicomJPEGFrameInspector.Failure, .unsupportedProcess) }
+        // SOF9, SOF10 and SOF11 are parsed since #3394; the differential frames of hierarchical JPEG stay an explicit refusal.
+        var arithmetic = good; arithmetic[3] = 0xCB
+        XCTAssertEqual(try DicomJPEGFrameInspector.inspect(arithmetic).process, .losslessArithmetic)
+        for marker: UInt8 in [0xC5, 0xC6, 0xC7, 0xCD, 0xCE, 0xCF, 0xDE] {
+            var differential = good; differential[3] = marker
+            XCTAssertThrowsError(try DicomJPEGFrameInspector.inspect(differential)) { XCTAssertEqual($0 as? DicomJPEGFrameInspector.Failure, .unsupportedProcess) }
+        }
         var dnl = good; dnl[8] = 0
         XCTAssertThrowsError(try DicomJPEGFrameInspector.inspect(dnl)) { XCTAssertEqual($0 as? DicomJPEGFrameInspector.Failure, .unsupportedProcess) }
     }

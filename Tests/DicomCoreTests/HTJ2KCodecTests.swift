@@ -414,6 +414,62 @@ final class HTJ2KCodecTests: XCTestCase {
         }
     }
 
+    // MARK: - Deep images at high qualities (#3847)
+
+    /// Largest and root-mean-square difference of two sample sets.
+    private static func difference(_ lhs: [Int], _ rhs: [Int]) -> (peak: Int, rms: Double) {
+        let differences = zip(lhs, rhs).map { abs($0 - $1) }
+        return (differences.max() ?? 0, (Double(differences.reduce(0) { $0 + $1 * $1 }) / Double(max(1, lhs.count))).squareRoot())
+    }
+
+    /// The own decode of a 16-bit container with its sign.
+    private static func ownSamples(_ codestream: Data, descriptor: DicomCompressedFrameDescriptor) async throws -> [Int] {
+        let words = decodedSamples(try await ownDecode(codestream, descriptor: descriptor))
+        return descriptor.pixelRepresentation == 1 ? words.map { Int(Int16(truncatingIfNeeded: $0)) } : words
+    }
+
+    func test_deepLossyImage_encodesAtEveryQualityWithoutTheErrorGrowing() async throws {
+        let width = 128, height = 96
+        for (precision, signed) in [(14, false), (15, false), (15, true), (16, false), (16, true)] {
+            let source = Self.samples(width: width, height: height, precision: precision, signed: signed)
+            let descriptor = Self.descriptor(.htj2k, width: width, height: height, precision: precision, signed: signed)
+            var previous = Double.infinity
+            for quality in [0.8, 0.9, 0.95, 0.99, 0.9999] {
+                let label = "\(precision) bits, signed \(signed), quality \(quality)"
+                let codestream = try await Self.ownEncode(source, descriptor: descriptor, intent: .irreversible(quality: quality))
+                let error = Self.difference(try await Self.ownSamples(codestream, descriptor: descriptor), source)
+                XCTAssertLessThanOrEqual(error.peak, 2, label)
+                XCTAssertLessThanOrEqual(error.rms, previous + 0.001, label)
+                previous = error.rms
+            }
+        }
+    }
+
+    func test_deepLossyImage_decodesTheSameInOpenJPHAndOpenJPEG() async throws {
+        guard Self.toolsAvailable() else { throw XCTSkip("OpenJPH/OpenJPEG CLI tools are not installed at /opt/homebrew/bin") }
+        let directory = try Self.temporaryDirectory("htj2k-deep")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let width = 128, height = 96
+        for (precision, signed, qualities) in [(15, false, [0.9]), (15, true, [0.9]), (16, false, [0.8, 0.9, 0.95]), (16, true, [0.8, 0.9, 0.95])] {
+            let source = Self.samples(width: width, height: height, precision: precision, signed: signed)
+            let descriptor = Self.descriptor(.htj2k, width: width, height: height, precision: precision, signed: signed)
+            for quality in qualities {
+                let label = "\(precision) bits, signed \(signed), quality \(quality)"
+                let codestream = try await Self.ownEncode(source, descriptor: descriptor, intent: .irreversible(quality: quality))
+                XCTAssertNil(DicomHTJ2KProfile.violation(of: DicomTransferSyntax.htj2k.rawValue, in: codestream), label)
+                let own = try await Self.ownSamples(codestream, descriptor: descriptor)
+                let ojph = try Self.ojphDecode(codestream, width: width, height: height, precision: precision, components: 1, signed: signed,
+                                               directory: directory, name: "deep").samples
+                let opj = try Self.opjDecode(codestream, width: width, height: height, precision: precision, components: 1, signed: signed,
+                                             directory: directory, name: "deep")
+                XCTAssertLessThanOrEqual(Self.difference(own, ojph).peak, 1, "\(label): own decode against OpenJPH")
+                // OpenJPEG rounds its 9/7 constants: up to 3 codes of 65536 on full-range noise.
+                XCTAssertLessThanOrEqual(Self.difference(own, opj).peak, 3, "\(label): own decode against OpenJPEG")
+                XCTAssertLessThanOrEqual(Self.difference(ojph, source).peak, 1, "\(label): OpenJPH against the source")
+            }
+        }
+    }
+
     // MARK: - Independent OpenJPH inputs
 
     func test_openJPHEncodedInputsDecodeExactlyAcrossOptionsAndReductions() async throws {
@@ -476,6 +532,26 @@ final class HTJ2KCodecTests: XCTestCase {
                 XCTAssertEqual(partial.width, reduced.width, "\(testCase.name) reduce \(reduce)")
                 XCTAssertEqual(partial.height, reduced.height, "\(testCase.name) reduce \(reduce)")
                 XCTAssertEqual(Self.decodedSamples(partial), reduced.samples, "\(testCase.name) reduce \(reduce): reduced decode against ojph_expand")
+            }
+        }
+    }
+
+    /// T.800 Table A.18 allows a code-block side of up to 1024 samples with 4096 samples in all (issue #3741).
+    func test_openJPHEncodedInputsWithBlocksWiderOrTallerThan64_decodeExactly() async throws {
+        guard Self.toolsAvailable() else { throw XCTSkip("OpenJPH/OpenJPEG CLI tools are not installed at /opt/homebrew/bin") }
+        let directory = try Self.temporaryDirectory("htj2k-large-blocks")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (width, height, block) in [(300, 70, "{128,32}"), (530, 40, "{256,16}"), (70, 300, "{32,128}"), (1030, 9, "{1024,4}"), (9, 1030, "{4,1024}")] {
+            for levels in [0, 1] {
+                let name = "\(width)x\(height)-\(levels)"
+                let source = Self.samples(width: width, height: height, precision: 12, components: 1, signed: false, seed: 3741, extreme: false)
+                let codestream = try Self.ojphEncode(source, width: width, height: height, precision: 12, components: 1, signed: false,
+                                                     flags: ["-reversible", "true", "-num_decomps", "\(levels)", "-block_size", block],
+                                                     directory: directory, name: name)
+                let descriptor = Self.descriptor(.htj2kLossless, width: width, height: height, precision: 12, components: 1, signed: false,
+                                                 photometric: "MONOCHROME2")
+                let decoded = Self.decodedSamples(try await Self.ownDecode(codestream, descriptor: descriptor))
+                XCTAssertEqual(decoded, source, "\(name), blocks \(block)")
             }
         }
     }

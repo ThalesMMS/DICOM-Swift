@@ -40,13 +40,30 @@ enum DicomJPEGSwiftBackendError: Error, Equatable, LocalizedError, Sendable {
 
 struct DicomJPEGSwiftBackend: DicomFrameCodecBackend {
     static let version = "0.5.0-vendored"
-    static let dctTransferSyntaxes: Set<String> = [
+    /// The retired arithmetic-coded DCT syntaxes (.52, .54, .56) carry SOF9 and SOF10 frames (issue #3394).
+    static let arithmeticTransferSyntaxes: Set<String> = [
+        DicomTransferSyntax.jpegExtendedArithmetic.rawValue, DicomTransferSyntax.jpegSpectralSelectionArithmetic.rawValue,
+        DicomTransferSyntax.jpegFullProgressionArithmetic.rawValue
+    ]
+    /// The retired progressive syntaxes (Spectral Selection .53, Full Progression .55) are decoded only (issue #3393).
+    static let retiredProgressiveTransferSyntaxes: Set<String> = [
+        DicomTransferSyntax.jpegSpectralSelection.rawValue, DicomTransferSyntax.jpegFullProgression.rawValue
+    ]
+    /// The retired lossless arithmetic syntax (.58) carries SOF11 frames (issue #3394).
+    static let losslessArithmeticTransferSyntaxes: Set<String> = [DicomTransferSyntax.jpegLosslessArithmetic.rawValue]
+    /// The retired syntaxes this backend decodes and never writes.
+    static let decodeOnlyTransferSyntaxes = retiredProgressiveTransferSyntaxes.union(arithmeticTransferSyntaxes)
+        .union(losslessArithmeticTransferSyntaxes)
+    static let dctTransferSyntaxes: Set<String> = retiredProgressiveTransferSyntaxes.union(arithmeticTransferSyntaxes).union([
         DicomTransferSyntax.jpegBaseline.rawValue, DicomTransferSyntax.jpegExtended.rawValue
-    ]
-    static let losslessTransferSyntaxes: Set<String> = [
+    ])
+    static let losslessTransferSyntaxes: Set<String> = losslessArithmeticTransferSyntaxes.union([
         DicomTransferSyntax.jpegLossless.rawValue, DicomTransferSyntax.jpegLosslessFirstOrder.rawValue
-    ]
+    ])
     static let transferSyntaxes = dctTransferSyntaxes.union(losslessTransferSyntaxes)
+    /// Bits Stored values below 12 whose grayscale DCT samples travel in a 12-bit codestream (T.81 carries 8 or 12
+    /// bits only), decoded since issue #3442.
+    static let narrowerTwelveBitStored = 9...11
     /// Reduced decode takes 1/2, 1/4 and 1/8 from the DCT coefficients (exact box averages of the source block).
     static let maximumResolutionLevel = 3
 
@@ -54,11 +71,11 @@ struct DicomJPEGSwiftBackend: DicomFrameCodecBackend {
         identifier: .jpegSwift,
         families: [.jpeg],
         transferSyntaxUIDs: transferSyntaxes,
-        encodeTransferSyntaxUIDs: transferSyntaxes,
+        encodeTransferSyntaxUIDs: transferSyntaxes.subtracting(decodeOnlyTransferSyntaxes),
         operations: [.decode, .encode],
         supportedGrayscaleBitDepths: 2...16,
-        // Lossless (SOF3) RGB decodes up to 16 bits since issue #3034; `validateDescriptor` keeps DCT colour and
-        // every colour encode at 8 bits.
+        // Lossless (SOF3, SOF11) RGB decodes up to 16 bits since issue #3034 and 12-bit DCT colour since issue #3397;
+        // `validateDescriptor` keeps every colour encode at 8 bits.
         supportedColorBitDepths: 8...16,
         maximumComponents: 3,
         supportsSignedSamples: true,
@@ -99,19 +116,30 @@ struct DicomJPEGSwiftBackend: DicomFrameCodecBackend {
         do {
             inspection = try DicomJPEGFrameInspector.inspect(frameData, maximumEncodedBytes: Int.max)
         } catch DicomJPEGFrameInspector.Failure.unsupportedProcess {
-            throw DicomJPEGSwiftBackendError.codestreamRejected("arithmetic, hierarchical or differential JPEG processes are not decoded")
+            throw DicomJPEGSwiftBackendError.codestreamRejected("hierarchical and differential JPEG processes are not decoded")
         } catch DicomJPEGFrameInspector.Failure.limitExceeded {
             inspection = nil
         } catch {
             throw DicomJPEGSwiftBackendError.codestreamRejected("marker structure is invalid: \(error)")
         }
         if let inspection {
-            // A progressive or lossless codestream must not travel under a sequential DCT transfer syntax and vice versa.
+            // Issue #3394: the entropy coding belongs to the syntax; SOF9 and SOF10 travel only under .52, .54 and .56,
+            // SOF11 only under .58.
+            let arithmeticProcess = [.extendedSequentialArithmetic, .progressiveArithmetic, .losslessArithmetic].contains(inspection.process)
+            guard arithmeticProcess == (arithmeticTransferSyntaxes.contains(uid) || losslessArithmeticTransferSyntaxes.contains(uid)) else {
+                throw DicomJPEGSwiftBackendError.metadataMismatch(transferSyntaxUID: uid, reason: arithmeticProcess
+                    ? "arithmetic-coded codestream under a Huffman transfer syntax" : "Huffman-coded codestream under an arithmetic transfer syntax")
+            }
+            // A lossless codestream must not travel under a DCT transfer syntax and vice versa. Among the Huffman DCT
+            // processes the frame's own SOF governs: a progressive frame under a sequential syntax (or the reverse) is
+            // decoded, and `DicomJPEGFrameValidator` reports the mislabel.
             switch (inspection.process, lossless) {
-            case (.lossless, false): throw DicomJPEGSwiftBackendError.metadataMismatch(transferSyntaxUID: uid, reason: "lossless (SOF3) codestream under a DCT transfer syntax")
-            case (.baseline, true), (.extendedSequential, true), (.progressive, true):
+            case (.lossless, false), (.losslessArithmetic, false):
+                throw DicomJPEGSwiftBackendError.metadataMismatch(transferSyntaxUID: uid, reason: "lossless (SOF3, SOF11) codestream under a DCT transfer syntax")
+            case (.baseline, true), (.extendedSequential, true), (.progressive, true),
+                 (.extendedSequentialArithmetic, true), (.progressiveArithmetic, true):
                 throw DicomJPEGSwiftBackendError.metadataMismatch(transferSyntaxUID: uid, reason: "DCT codestream under a lossless transfer syntax")
-            case (.lossless, true):
+            case (.lossless, true), (.losslessArithmetic, true):
                 return try decodeLossless(frameData, descriptor: descriptor, inspection: inspection, scale: scale)
             default: break
             }
@@ -132,7 +160,12 @@ struct DicomJPEGSwiftBackend: DicomFrameCodecBackend {
             throw DicomJPEGSwiftBackendError.metadataMismatch(transferSyntaxUID: uid, reason: "codestream has \(info.componentCount) components, expected \(descriptor.samplesPerPixel)")
         }
         let expectedBits = descriptor.bitsStored
-        guard info.bitsPerComponent == expectedBits || (lossless && info.bitsPerComponent <= descriptor.bitsAllocated) else {
+        // Issue #3442: a 12-bit grayscale DCT codestream under Bits Stored 9 to 11 is decoded at its own precision,
+        // as libjpeg does (GDCM, DCMTK); the frame keeps the declared Bits Stored.
+        let twelveBitOverNarrowerStored = info.bitsPerComponent == 12 && descriptor.samplesPerPixel == 1
+            && Self.narrowerTwelveBitStored.contains(expectedBits)
+        guard info.bitsPerComponent == expectedBits || twelveBitOverNarrowerStored
+            || (lossless && info.bitsPerComponent <= descriptor.bitsAllocated) else {
             throw DicomJPEGSwiftBackendError.metadataMismatch(transferSyntaxUID: uid, reason: "codestream precision is \(info.bitsPerComponent) bits, expected \(expectedBits)")
         }
         let pixelFormat: JLIPixelFormat = descriptor.bitsAllocated > 8 ? .uint16 : .uint8
@@ -189,7 +222,7 @@ struct DicomJPEGSwiftBackend: DicomFrameCodecBackend {
         return adobeTransform.map { $0 != 0 } ?? false
     }
 
-    /// SOF3 through the own lossless decoder: full resolution only, samples packed to Bits Allocated, signed samples
+    /// SOF3 and SOF11 through the own lossless decoders: full resolution only, samples packed to Bits Allocated, signed samples
     /// below 16 bits sign-extended from Bits Stored (the codestream carries the stored two's-complement codes).
     static func decodeLossless(_ frameData: Data, descriptor: DicomCompressedFrameDescriptor,
                                inspection: DicomJPEGFrameInspector.Inspection?, scale: Int) throws -> DicomCodecDecodedFrame {
@@ -321,6 +354,9 @@ struct DicomJPEGSwiftBackend: DicomFrameCodecBackend {
         }
         try validateDescriptor(descriptor, operation: .encode)
         let uid = targetTransferSyntaxUID
+        guard !decodeOnlyTransferSyntaxes.contains(uid) else {
+            throw DicomJPEGSwiftBackendError.unsupportedShape(transferSyntaxUID: uid, reason: "the retired progressive and arithmetic JPEG syntaxes are decoded, never written")
+        }
         if losslessTransferSyntaxes.contains(uid) {
             let options: DicomJPEGLosslessEncodingOptions
             switch intent {
@@ -383,7 +419,9 @@ struct DicomJPEGSwiftBackend: DicomFrameCodecBackend {
         }
         let lossless = losslessTransferSyntaxes.contains(uid)
         if !lossless {
-            guard descriptor.bitsStored == 8 || descriptor.bitsStored == 12 else {
+            let decodesNarrowerStored = operation == .decode && descriptor.samplesPerPixel == 1
+                && narrowerTwelveBitStored.contains(descriptor.bitsStored)
+            guard descriptor.bitsStored == 8 || descriptor.bitsStored == 12 || decodesNarrowerStored else {
                 throw DicomJPEGSwiftBackendError.unsupportedShape(transferSyntaxUID: uid, reason: "DCT JPEG carries 8- or 12-bit samples; \(descriptor.bitsStored) bits stored is not representable")
             }
             if uid == DicomTransferSyntax.jpegBaseline.rawValue, descriptor.bitsStored != 8 {
@@ -400,14 +438,14 @@ struct DicomJPEGSwiftBackend: DicomFrameCodecBackend {
                 throw DicomJPEGSwiftBackendError.unsupportedShape(transferSyntaxUID: uid, reason: "single-component JPEG does not accept \(descriptor.photometricInterpretation)")
             }
         } else {
-            // Issue #3034: lossless RGB above 8 bits is decoded (SOF3 carries up to 16-bit components); encoding stays
-            // at 8 bits.
-            let deepLosslessDecode = lossless && operation == .decode && descriptor.bitsAllocated == 16
-            guard descriptor.samplesPerPixel == 3, descriptor.bitsAllocated == 8 || deepLosslessDecode,
+            // Issue #3034: lossless RGB above 8 bits is decoded (SOF3 carries up to 16-bit components). Issue #3397:
+            // so is 12-bit DCT colour, delivered as 16-bit RGB. Encoding stays at 8 bits.
+            let deepDecode = operation == .decode && descriptor.bitsAllocated == 16
+            guard descriptor.samplesPerPixel == 3, descriptor.bitsAllocated == 8 || deepDecode,
                   descriptor.pixelRepresentation == 0 else {
-                throw DicomJPEGSwiftBackendError.unsupportedShape(transferSyntaxUID: uid, reason: deepLosslessDecode || descriptor.bitsAllocated == 8
+                throw DicomJPEGSwiftBackendError.unsupportedShape(transferSyntaxUID: uid, reason: deepDecode || descriptor.bitsAllocated == 8
                     ? "three-component JPEG is qualified for unsigned samples only"
-                    : "three-component JPEG is qualified for unsigned 8-bit samples only (16-bit lossless RGB is decoded, not encoded)")
+                    : "three-component JPEG is qualified for unsigned 8-bit samples only (16-bit colour is decoded, not encoded)")
             }
             if lossless {
                 guard photometric == "RGB" else {

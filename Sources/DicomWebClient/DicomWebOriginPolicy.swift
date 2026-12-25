@@ -137,14 +137,22 @@ public final class DicomWebRedirectDelegate: NSObject, URLSessionTaskDelegate, @
 
     /// `error`, a timeout when the deadline cancelled the task, or `URLError(.clientCertificateRequired)` when the
     /// connection failed before any response after the server asked for a client certificate that was not presented,
-    /// which URLSession reports only as a lost connection.
+    /// which URLSession reports only as a lost connection. A failure before any byte of the request's body left says
+    /// so in `URLError.isDicomWebBodyUnsent`.
     public func mapping(_ error: Error) -> Error {
-        if didReachDeadline { return URLError(.timedOut) }
-        if let failure = error as? URLError, failure.code != .cancelled,
+        let reachedDeadline = didReachDeadline
+        if !reachedDeadline, let failure = error as? URLError, failure.code != .cancelled,
            lock.withLock({ clientCertificateWithheld && task?.response == nil }) {
             return URLError(.clientCertificateRequired)
         }
-        return error
+        let mapped: Error = reachedDeadline ? URLError(.timedOut) : error
+        guard let failure = mapped as? URLError, failure.code != .cancelled,
+              lock.withLock({ task.map { $0.response == nil && $0.countOfBytesSent == 0 } ?? false }) else {
+            return mapped
+        }
+        var userInfo = failure.userInfo
+        userInfo[URLError.dicomWebBodyUnsentKey] = true
+        return URLError(failure.code, userInfo: userInfo)
     }
 
     public func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
@@ -203,4 +211,12 @@ public final class DicomWebRedirectDelegate: NSObject, URLSessionTaskDelegate, @
             completionHandler(.rejectProtectionSpace, nil)
         }
     }
+}
+
+extension URLError {
+    static let dicomWebBodyUnsentKey = "DicomWebBodyUnsent"
+
+    /// Whether the exchange failed before any byte of its request's body left and before any answer, as when the
+    /// connection could not be made in time: the server cannot have stored anything.
+    public var isDicomWebBodyUnsent: Bool { userInfo[Self.dicomWebBodyUnsentKey] as? Bool == true }
 }

@@ -8,7 +8,8 @@
 //
 // Implementation notes:
 //   * Per-row scratch buffers (eVal, cxVal) are stack-allocated for the
-//     max 64×64 block size — bounded at ((width+3)/4)*2 + 2 = 34 entries.
+//     widest block of T.800 Table A.18, 1024 samples — ((width+3)/4)*2 + 2 = 514
+//     entries, of which a block clears and reads only those of its own width.
 //   * lookupVLC takes the 1024-entry table as a caller-provided pointer;
 //     Swift wires vlcDecoderTable0Conformant / vlcDecoderTable1Conformant
 //     in `J2KHTConformantTables.swift`.
@@ -23,7 +24,7 @@
 
 #include "j2knhd.h"
 
-#define J2KNHD_MAX_BLOCK_DIM 64
+#define J2KNHD_MAX_BLOCK_DIM 1024
 
 typedef struct {
     dcmj2knhd_mel_t     mel;
@@ -419,8 +420,8 @@ int dcmj2knhd_decode_block_ht32(
     s.vlc_table0 = vlc_table0;
     s.vlc_table1 = vlc_table1;
     s.scratch_count = ((size_t)(width + 3) / 4) * 2 + 2;
-    memset(s.eVal,  0, sizeof(s.eVal));
-    memset(s.cxVal, 0, sizeof(s.cxVal));
+    memset(s.eVal,  0, s.scratch_count);
+    memset(s.cxVal, 0, s.scratch_count);
     memset(coefs_out, 0, sizeof(uint32_t) * (size_t)width * (size_t)height);
     s.mel_run = dcmj2knhd_mel_next_run(&s.mel);
 

@@ -3,7 +3,8 @@
 //  DicomCore
 //
 //  No connection is opened until record is explicitly invoked on a configured sink. Completion
-//  means local TCP/TLS delivery, not an application-level acknowledgement by the collector.
+//  means local TCP/TLS delivery, or a datagram handed to the network, not an application-level
+//  acknowledgement by the collector.
 //
 //  Thales Matheus Mendonça Santos — September 2026
 //
@@ -83,6 +84,18 @@ public enum DicomAuditSyslogFraming {
     }
 }
 
+/// How audit messages travel to a syslog collector (PS3.15 Section A.5.3).
+public enum DicomAuditSyslogTransport: String, Codable, Equatable, Sendable {
+    /// Octet-counted messages (RFC 6587) over TCP, or over TLS (RFC 5425) when TLS is enabled.
+    case stream
+    /// One message per UDP datagram (RFC 5426), in clear text: nothing confirms the collector received it, and a
+    /// message that does not fit one datagram is not sent (issue #3414).
+    case datagram
+
+    /// The largest message one datagram carries: the UDP payload limit over IPv4.
+    public static let maximumDatagramBytes = 65_507
+}
+
 #if canImport(Network)
 private final class AuditNetworkResult<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
@@ -95,8 +108,11 @@ private final class AuditNetworkResult<T: Sendable>: @unchecked Sendable {
 }
 
 /// No connection is opened until record is explicitly invoked on a configured sink.
-/// Completion means local TCP/TLS delivery, not an application-level acknowledgement by the collector.
+/// Completion means local TCP/TLS delivery, or a datagram handed to the network, not an application-level
+/// acknowledgement by the collector.
 public final class DicomAuditSyslogSink: DicomAuditSink, Sendable {
+    public var isRemote: Bool { true }
+    private let transport: DicomAuditSyslogTransport
     private let host: String
     private let port: UInt16
     private let tls: DicomTLSConfiguration
@@ -107,9 +123,12 @@ public final class DicomAuditSyslogSink: DicomAuditSink, Sendable {
     private let application: String
     public init(host: String, port: UInt16, tls: DicomTLSConfiguration = .disabled,
                 timeout: TimeInterval = 5, maximumAttempts: Int = 3, facility: Int = 10,
-                sourceHost: String = "-", application: String = "DICOM-Swift") throws {
+                sourceHost: String = "-", application: String = "DICOM-Swift",
+                transport: DicomAuditSyslogTransport = .stream) throws {
         guard !host.isEmpty, port > 0, timeout.isFinite, timeout > 0, timeout <= 300,
-              (1...5).contains(maximumAttempts), (0...23).contains(facility) else { throw DicomAuditError.invalidConfiguration }
+              (1...5).contains(maximumAttempts), (0...23).contains(facility),
+              transport == .stream || tls.mode == .disabled else { throw DicomAuditError.invalidConfiguration }
+        self.transport = transport
         self.host = host; self.port = port; self.timeout = timeout; self.attempts = maximumAttempts
         var secured = tls
         if secured.mode == .enabled {
@@ -118,8 +137,16 @@ public final class DicomAuditSyslogSink: DicomAuditSink, Sendable {
         self.tls = secured; self.facility = facility; self.sourceHost = sourceHost; self.application = application
     }
     public func record(_ event: DicomAuditEvent) async throws {
-        let bytes = DicomAuditSyslogFraming.frame(try DicomAuditSyslogFraming.message(event,
-            facility: facility, host: sourceHost, application: application))
+        let message = try DicomAuditSyslogFraming.message(event,
+            facility: facility, host: sourceHost, application: application)
+        let bytes: Data
+        switch transport {
+        case .stream:
+            bytes = DicomAuditSyslogFraming.frame(message)
+        case .datagram:
+            guard message.count <= DicomAuditSyslogTransport.maximumDatagramBytes else { throw DicomAuditError.invalidFrame }
+            bytes = message
+        }
         let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
         for attempt in 0..<attempts {
             try Task.checkCancellation()
@@ -141,7 +168,8 @@ public final class DicomAuditSyslogSink: DicomAuditSink, Sendable {
     }
     public func flush() async throws {} // Each record awaits its send completion.
     private func send(_ data: Data, timeout: TimeInterval) async throws {
-        let prepared = try DicomTLSOptionsFactory.preparedParameters(for: tls, role: .client)
+        let prepared = transport == .datagram ? DicomPreparedNetworkParameters(parameters: .udp, tlsContext: nil)
+            : try DicomTLSOptionsFactory.preparedParameters(for: tls, role: .client)
         let connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: prepared.parameters)
         let queue = DispatchQueue(label: "DicomAuditSyslog.send")
         defer { connection.stateUpdateHandler = nil; connection.cancel() }
@@ -174,6 +202,7 @@ public final class DicomAuditSyslogSink: DicomAuditSink, Sendable {
 public final class DicomAuditSyslogReceiver: @unchecked Sendable {
     private let port: UInt16
     private let tls: DicomTLSConfiguration
+    private let transport: DicomAuditSyslogTransport
     private let queue = DispatchQueue(label: "DicomAuditSyslog.receive")
     private let lock = NSLock()
     private var listener: NWListener?
@@ -181,13 +210,16 @@ public final class DicomAuditSyslogReceiver: @unchecked Sendable {
     private var connections: [UUID: NWConnection] = [:]
     private var storage: [DicomAuditSyslogMessage] = []
     public var received: [DicomAuditSyslogMessage] { lock.withLock { storage } }
-    public init(port: UInt16 = 0, tls: DicomTLSConfiguration = .disabled) {
-        self.port = port; self.tls = tls
+    public init(port: UInt16 = 0, tls: DicomTLSConfiguration = .disabled,
+                transport: DicomAuditSyslogTransport = .stream) {
+        self.port = port; self.tls = tls; self.transport = transport
     }
     public func start() async throws -> UInt16 {
         var configuration = tls
         if configuration.mode == .enabled { configuration.securityProfile = .bcp195RFC8996 }
-        let prepared = try DicomTLSOptionsFactory.preparedParameters(for: configuration, role: .server)
+        guard transport == .stream || configuration.mode == .disabled else { throw DicomAuditError.invalidConfiguration }
+        let prepared = transport == .datagram ? DicomPreparedNetworkParameters(parameters: .udp, tlsContext: nil)
+            : try DicomTLSOptionsFactory.preparedParameters(for: configuration, role: .server)
         if configuration.mode == .enabled, prepared.tlsContext?.hasLocalIdentity != true {
             throw DicomAuditError.invalidConfiguration
         }
@@ -234,11 +266,22 @@ public final class DicomAuditSyslogReceiver: @unchecked Sendable {
         }
         guard accepted else { connection.cancel(); return }
         connection.start(queue: queue)
-        receive(connection, id: id, buffer: Data())
+        if transport == .datagram { receiveDatagram(connection, id: id) } else { receive(connection, id: id, buffer: Data()) }
         queue.asyncAfter(deadline: .now() + 30) { [weak self] in self?.close(connection, id: id) }
     }
     private func close(_ connection: NWConnection, id: UUID) {
         _ = lock.withLock { connections.removeValue(forKey: id) }; connection.cancel()
+    }
+    /// RFC 5426: each datagram is one whole message, without a length prefix. The flow is closed after it, so a
+    /// sender's later datagrams arrive as new flows and the connection bound does not count past senders.
+    private func receiveDatagram(_ connection: NWConnection, id: UUID) {
+        connection.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { connection.cancel(); return }
+            if error == nil, let data, let message = try? DicomAuditSyslogFraming.parse(data) {
+                self.lock.withLock { if self.storage.count < 10000 { self.storage.append(message) } }
+            }
+            self.close(connection, id: id)
+        }
     }
     private func receive(_ connection: NWConnection, id: UUID, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, done, error in

@@ -185,8 +185,11 @@ final class DicomAnyStorageSOPClassNegotiationTests: XCTestCase {
         let contexts = service.presentationContexts(for: models + roster, transferSyntaxes: syntaxes,
                                                     encapsulatedContextSOPClassUIDs: images)
 
-        XCTAssertEqual(contexts.count, models.count + roster.count + images.count)
-        XCTAssertEqual(contexts.count, 128, "the count the conformance statement gives")
+        // Issue #3443: the roster needs more than one association holds; the cut spares the common clinical classes.
+        XCTAssertGreaterThan(models.count + roster.count + images.count, 128)
+        XCTAssertEqual(contexts.count, 128, "the limit of one association")
+        let twice = Set(images.filter { uid in contexts.filter { $0.abstractSyntaxUID == uid }.count == 2 })
+        XCTAssertTrue(twice.isSuperset(of: images.intersection(DicomStorageSOPClassUIDs.commonClinicalStorage)))
         XCTAssertEqual(contexts.map(\.id), contexts.indices.map { UInt8($0 * 2 + 1) })
         XCTAssertEqual(contexts.filter { $0.abstractSyntaxUID == ultrasoundMultiframe }.map(\.transferSyntaxUIDs), [
             [DicomTransferSyntax.explicitVRLittleEndian.rawValue, DicomTransferSyntax.implicitVRLittleEndian.rawValue],

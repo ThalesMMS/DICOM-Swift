@@ -58,6 +58,36 @@ final class DicomPixelAttributeCorrectionTests: XCTestCase {
         }
     }
 
+    /// Issue #4516: a file written from one with Bits Allocated 12 has 16-bit words, and says so.
+    func test_filesWrittenFromBitsAllocatedTwelve_declareTheirSixteenBitWords() throws {
+        let packed = Data([0x01, 0x40, 0x1F, 0xFF, 0x0F, 0x80])
+        for (label, pixelData) in [("packed", packed), ("words", words(samples))] {
+            let url = try write(bitsAllocated: 12, highBit: 11, rows: 2, pixelData: pixelData)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let outputs = [
+                ("tag edit", try DicomPart10Rewriter().rewrite(contentsOf: url, replacing: [
+                    DicomDataElement(tag: DicomTag.patientID.rawValue, vr: .LO, value: .strings(["AFTER"]))
+                ]).fileData),
+                ("new UIDs", try DicomPart10Rewriter().rewrite(contentsOf: url, uidValueReplacements: ["2.25.3342": "2.25.4516"]).fileData),
+                ("without identity", try DicomAnonymizer().rewrite(contentsOf: url).fileData),
+                ("implicit VR", try DicomTranscoder().transcode(contentsOf: url, to: .implicitVRLittleEndian)),
+                ("RLE", try DicomTranscoder().transcode(contentsOf: url, to: .rleLossless))
+            ]
+            for (operation, output) in outputs {
+                let decoder = try DCMDecoder(data: output)
+                XCTAssertEqual(decoder.dataSet.int(for: .bitsAllocated), 16, "\(label), \(operation)")
+                XCTAssertEqual(decoder.dataSet.int(for: .bitsStored), 12, "\(label), \(operation)")
+                XCTAssertEqual(decoder.dataSet.int(for: .highBit), 11, "\(label), \(operation)")
+                XCTAssertEqual(decoder.pixelDataCorrections, [], "\(label), \(operation)")
+                XCTAssertEqual(try DicomDecodedFrameReader(decoder: decoder).frame(at: 0).pixels, .gray16(samples), "\(label), \(operation)")
+                if operation != "RLE" {
+                    let written = try DicomPart10PixelDataPreserver.dataSet(from: decoder)
+                    XCTAssertEqual(written[.pixelData]?.bytesValue, words(samples), "\(label), \(operation)")
+                }
+            }
+        }
+    }
+
     // MARK: - Fixtures
 
     private func words(_ values: [UInt16]) -> Data {

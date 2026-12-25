@@ -42,6 +42,13 @@ public enum HL7v2ClinicalMapper {
         return ClinicalCode(system: text(segment, field, 3), code: identifier, display: text(segment, field, 2))
     }
 
+    /// HL7 v2 names a code system by its identifier, such as LN, where FHIR has a URI (#4779). Any other stays as it is.
+    static func codingSystem(_ system: String?) -> String {
+        guard let system else { return "" }
+        let designator = DICOMClinicalMapper.codingScheme(system)
+        return DICOMClinicalMapper.system(designator) == system ? designator : system
+    }
+
     /// XCN (components) or NDL (name parts as subcomponents of component 1, as in OBR-32).
     static func practitioner(_ segment: HL7Segment?, _ field: Int) -> ClinicalPractitioner? {
         guard let segment else { return nil }
@@ -281,7 +288,7 @@ public enum HL7v2ClinicalMapper {
             obr.set(2, entity(order.placerOrderNumber))
             if order.fillerOrderNumber != nil { obr.set(3, entity(order.fillerOrderNumber)) }
             if let procedure = order.procedure {
-                obr.set(4, HL7CodedElement(identifier: procedure.code, text: procedure.display ?? order.procedureDescription ?? "", system: procedure.system ?? ""))
+                obr.set(4, HL7CodedElement(identifier: procedure.code, text: procedure.display ?? order.procedureDescription ?? "", system: codingSystem(procedure.system)))
             }
             if let priority = order.priority { obr.set(5, .text(priority)) }
             if let accession = order.accessionNumber {
@@ -315,7 +322,7 @@ public enum HL7v2ClinicalMapper {
             obr.set(1, .text("1"))
             obr.set(2, entity(result.placerOrderNumber))
             obr.set(3, entity(result.fillerOrderNumber))
-            if let procedure = result.procedure { obr.set(4, HL7CodedElement(identifier: procedure.code, text: procedure.display ?? "", system: procedure.system ?? "")) }
+            if let procedure = result.procedure { obr.set(4, HL7CodedElement(identifier: procedure.code, text: procedure.display ?? "", system: codingSystem(procedure.system))) }
             if let accession = result.accessionNumber {
                 obr.set(18, .text(accession.value))
                 if let authority = accession.authority { obr.set(20, .text(authority)) }
@@ -338,14 +345,14 @@ public enum HL7v2ClinicalMapper {
         for (index, observation) in result.observations.enumerated() {
             builder.segment("OBX") { obx in
                 obx.set(1, .text(String(index + 1)))
-                obx.set(3, HL7CodedElement(identifier: observation.code.code, text: observation.code.display ?? "", system: observation.code.system ?? ""))
+                obx.set(3, HL7CodedElement(identifier: observation.code.code, text: observation.code.display ?? "", system: codingSystem(observation.code.system)))
                 if let subID = observation.subID { obx.set(4, .text(subID)) }
                 switch observation.value {
                 case .numeric(let value, let unit):
                     obx.set(2, .text("NM")); obx.set(5, .text(value))
                     if let unit { obx.set(6, HL7CodedElement(identifier: unit)) }
                 case .coded(let code):
-                    obx.set(2, .text("CE")); obx.set(5, HL7CodedElement(identifier: code.code, text: code.display ?? "", system: code.system ?? ""))
+                    obx.set(2, .text("CE")); obx.set(5, HL7CodedElement(identifier: code.code, text: code.display ?? "", system: codingSystem(code.system)))
                 case .text(let text):
                     obx.set(2, .text("TX")); obx.set(5, .text(text))
                 case .absent(let reason):

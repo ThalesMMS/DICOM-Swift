@@ -209,7 +209,8 @@ extension DicomCodecCapabilities {
 
     /// JPEG 2000 Part 2 Multi-component (#2331): the own DicomJPEG2000 codec is the only local Annex J decoder
     /// (OpenJPEG rejects the T.801 SGcod value), so it is offered whenever the rollout is enabled, qualified against
-    /// Kakadu 8.4.1 (#3246). A collection whose transformation the codec cannot undo (wavelet-based) is refused typed.
+    /// Kakadu 8.4.1 (#3246). A collection the codec cannot reconstruct (`DicomJ2KPart2Profile.unsupportedReason`) is
+    /// refused typed.
     private static func resolvePart2Decode(
         _ request: DicomCodecCapabilityRequest,
         environment: [String: String]

@@ -46,6 +46,18 @@ final class AuditCommandTests: XCTestCase, @unchecked Sendable {
         while receiver.received.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(receiver.received.first?.event.participantObjects.first?.objectID, "1.2.3")
     }
+    func test_emitToDatagramCollector_andUDPWithTLSRejected() async throws {
+        let receiver = DicomAuditSyslogReceiver(transport: .datagram)
+        let port = try await receiver.start(); defer { receiver.stop() }
+        var command = try AuditCommand.Emit.parse(["--syslog", "127.0.0.1:\(port)", "--udp", "--study-uid", "1.2.3"])
+        try await command.run()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while receiver.received.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(receiver.received.first?.event.participantObjects.first?.objectID, "1.2.3")
+        var secured = try AuditCommand.Emit.parse(["--syslog", "127.0.0.1:\(port)", "--udp", "--tls"])
+        do { try await secured.run(); XCTFail("UDP with TLS") }
+        catch { XCTAssertEqual(String(describing: error), "--udp cannot be combined with --tls") }
+    }
     func test_invalidTLSOptionsRejected() async throws {
         var emit = try AuditCommand.Emit.parse(["--tls-ca", "/unused"])
         do { try await emit.run(); XCTFail("TLS CA without TLS") }

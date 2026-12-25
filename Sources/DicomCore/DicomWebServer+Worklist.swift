@@ -105,7 +105,11 @@ extension DicomWebServer {
               let type = try? DicomWebMediaType(header) else { throw DicomWebServerFailure(415, "Unsupported Content-Type.") }
         let sets: [DicomDataSet]
         if type.type == "application/dicom+json" {
-            let decoded = try DicomJSONCodec.decode(bytes)
+            // DICOM JSON is Unicode: text outside ASCII without (0008,0005) is declared ISO_IR 192, so the workitem
+            // can be persisted and sent over DIMSE.
+            var options = DicomJSONCodec.DecodingOptions()
+            options.declaresUnicodeCharacterSet = true
+            let decoded = try DicomJSONCodec.decode(bytes, options: options)
             guard decoded.allSatisfy({ $0.bulkData.isEmpty }) else { throw DicomWebError(kind: .badRequest) }
             sets = decoded.map(\.dataSet)
         } else if type.type == "multipart/related", type.parameters["type"] == "application/dicom+xml" {
@@ -113,7 +117,7 @@ extension DicomWebServer {
             guard parts.count == 1, try DicomWebMediaType(parts[0].contentType ?? "").type == "application/dicom+xml" else { throw DicomWebError(kind: .badRequest) }
             let decoded = try DicomNativeXMLCodec.decode(parts[0].body)
             guard decoded.bulkData.isEmpty else { throw DicomWebError(kind: .badRequest) }
-            sets = [decoded.dataSet]
+            sets = [decoded.dataSet.declaringUnicodeCharacterSetForText()]
         } else { throw DicomWebServerFailure(415, "Unsupported Content-Type.") }
         guard sets.count == 1 else { throw DicomWebError(kind: .badRequest) }
         return sets[0]
@@ -201,8 +205,19 @@ extension DicomWebServer {
             return result
         }
         var response = try encode(sets, request: request)
+        // The worklist search matches literally; PS3.18 8.3.4.5 and 8.3.4.6 word the warning for the other two.
+        var warnings: [String] = []
         if parameters.fuzzyMatching == true {
-            response.headers["Warning"] = worklistWarning("The fuzzymatching parameter is not supported. Only literal matching has been performed.", request)
+            warnings.append("The fuzzymatching parameter is not supported. Only literal matching has been performed.")
+        }
+        if parameters.emptyValueMatching == true {
+            warnings.append("The emptyvaluematching parameter is not supported. Empty Value Matching has not been performed.")
+        }
+        if parameters.multipleValueMatching == true {
+            warnings.append("The multiplevaluematching parameter is not supported. Multiple Value Matching has not been performed.")
+        }
+        if !warnings.isEmpty {
+            response.headers["Warning"] = warnings.map { worklistWarning($0, request) }.joined(separator: ", ")
         }
         return response
     }
@@ -294,5 +309,18 @@ extension DicomWebServer {
             headers["Sec-WebSocket-Protocol"] = "dicom"
         }
         return .init(statusCode: 101, headers: headers)
+    }
+}
+
+extension DicomDataSet {
+    /// A Native DICOM Model document is Unicode, as DICOM JSON is: a workitem decoded from one with text outside
+    /// ASCII and no Specific Character Set (0008,0005) is declared `ISO_IR 192`, as `DicomJSONCodec` does under
+    /// `declaresUnicodeCharacterSet` (issue #3432).
+    func declaringUnicodeCharacterSetForText() -> DicomDataSet {
+        guard declaringCharacterSetForText().string(for: .specificCharacterSet) != string(for: .specificCharacterSet) else {
+            return self
+        }
+        return setting(DicomDataElement(tag: DicomTag.specificCharacterSet.rawValue, vr: .CS,
+                                        value: .strings(["ISO_IR 192"])))
     }
 }

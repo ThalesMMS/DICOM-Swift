@@ -180,6 +180,35 @@ struct CodestreamMetadata: Sendable {
     /// Keyed by "{subband}_{level}" matching quantizationSteps keys.
     var bandKbValues: [String: Int]
 
+    /// Kb values of the components whose own differ from `bandKbValues`, keyed by component and then as
+    /// `bandKbValues`: a main-header QCC segment of any quantization style, or a COC with another number of
+    /// decomposition levels (#3396, #3444).
+    var componentBandKbValues: [Int: [String: Int]] = [:]
+
+    /// Step sizes of the components whose own differ from `quantizationSteps`, keyed as `componentBandKbValues`:
+    /// a main-header QCC, or a coded depth other than the first component's, which changes every irreversible
+    /// step (T.800 Equation E-3 takes the dynamic range of the component itself; #3444).
+    var componentQuantizationSteps: [Int: [String: Double]] = [:]
+
+    /// Coding parameters of the components a main-header COC segment gives its own (T.800 A.6.2): decomposition
+    /// levels, code-block size and style, wavelet and precinct sizes. The other fields repeat `configuration`.
+    var componentConfigurations: [Int: DecoderConfiguration] = [:]
+
+    /// The coding parameters of one component: its main-header COC when there is one, else the COD.
+    func configuration(forComponent component: Int) -> DecoderConfiguration {
+        componentConfigurations[component] ?? configuration
+    }
+
+    /// The coding parameters of every component, in component order.
+    var configurationsByComponent: [DecoderConfiguration] {
+        components.indices.map { configuration(forComponent: $0) }
+    }
+
+    /// The step sizes of one component, keyed as `quantizationSteps`.
+    func quantizationSteps(forComponent component: Int) -> [String: Double] {
+        componentQuantizationSteps[component] ?? quantizationSteps
+    }
+
     /// DCO marker segment from codestream (Part 2).
     ///
     /// Present when the codestream contains a DCO marker segment (0xFF5C)
@@ -210,6 +239,24 @@ struct CodestreamMetadata: Sendable {
         let x1 = min(tileOffset.x + (col + 1) * tileSize.width, imageOffset.x + width)
         let y1 = min(tileOffset.y + (row + 1) * tileSize.height, imageOffset.y + height)
         return (x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// A rectangle of the reference grid on the sampling grid of `component` (T.800 B.2 and B.3), `halvings`
+    /// resolution levels below the full one (Eq. B-14): every corner is divided rounding up, so neighbouring tiles
+    /// share their edges and the size depends on where the rectangle starts, not only on its extent (#3848).
+    static func rectangle(
+        of component: ComponentInfo, x: Int, y: Int, width: Int, height: Int, halvings: Int
+    ) -> (x: Int, y: Int, width: Int, height: Int) {
+        func reduced(_ position: Int, _ separation: Int) -> Int {
+            EncoderPipeline.ceilDivIntegerOrigin(EncoderPipeline.ceilDivIntegerOrigin(position, separation), 1 << halvings)
+        }
+        let x0 = reduced(x, component.subsamplingX), y0 = reduced(y, component.subsamplingY)
+        return (x0, y0, reduced(x + width, component.subsamplingX) - x0, reduced(y + height, component.subsamplingY) - y0)
+    }
+
+    /// The whole image on the sampling grid of `component`, `halvings` resolution levels below the full one.
+    func imageRectangle(of component: ComponentInfo, halvings: Int) -> (x: Int, y: Int, width: Int, height: Int) {
+        Self.rectangle(of: component, x: imageOffset.x, y: imageOffset.y, width: width, height: height, halvings: halvings)
     }
 
     /// Whether the image or tile grid starts away from the reference-grid origin.
@@ -764,22 +811,19 @@ struct DecoderPipeline: Sendable {
         metadata: CodestreamMetadata
     ) {
         let halvings = partialResolutionHalvings(metadata: metadata)
-        let f = 1 << halvings
-        func ceilDiv(_ n: Int) -> Int { EncoderPipeline.ceilDivIntegerOrigin(n, f) }
 
         let numComponents = metadata.componentCount
         for compIdx in 0..<min(numComponents, tile.rgb.count) {
             let compInfo = metadata.components[compIdx]
-            let fullW = ceilDiv(metadata.width / compInfo.subsamplingX)
+            let image = metadata.imageRectangle(of: compInfo, halvings: halvings)
+            let source = CodestreamMetadata.rectangle(
+                of: compInfo, x: tile.tileX, y: tile.tileY, width: tile.tileW, height: tile.tileH, halvings: halvings)
             // Tiles sit at their reference-grid origin less the image offset.
-            let tcx0 = (tile.tileX - metadata.imageOffset.x) / compInfo.subsamplingX
-            let tcy0 = (tile.tileY - metadata.imageOffset.y) / compInfo.subsamplingY
-            let tcx1 = tcx0 + tile.tileW / compInfo.subsamplingX
-            let tcy1 = tcy0 + tile.tileH / compInfo.subsamplingY
-            let compTileX = ceilDiv(tcx0)
-            let compTileY = ceilDiv(tcy0)
-            let compTileW = ceilDiv(tcx1) - compTileX
-            let compTileH = ceilDiv(tcy1) - compTileY
+            let fullW = image.width
+            let compTileX = source.x - image.x
+            let compTileY = source.y - image.y
+            let compTileW = source.width
+            let compTileH = source.height
 
             tile.rgb[compIdx].withUnsafeBufferPointer { srcBuf in
                 fullComponents[compIdx].withUnsafeMutableBufferPointer { dstBuf in
@@ -824,8 +868,13 @@ struct DecoderPipeline: Sendable {
     /// samples both supported; `sampleByteOrder` preserved.
     static func cropImage(_ image: J2KImage, region: J2KRegion) throws -> J2KImage {
         try region.validate(imageWidth: image.width, imageHeight: image.height)
-        let cropped = image.components.map { component -> J2KComponent in
-            let bytesPerSample = (component.bitDepth + 7) / 8
+        let cropped = try image.components.map { component -> J2KComponent in
+            // The decoder writes at most two bytes per sample, whatever the declared depth (#4066).
+            let bytesPerSample = component.bitDepth <= 8 ? 1 : 2
+            guard component.width == image.width, component.height == image.height,
+                  component.data.count >= component.width * component.height * bytesPerSample else {
+                throw J2KError.invalidParameter("component \(component.index) does not cover the region")
+            }
             let srcStride = component.width
             let dstRowBytes = region.width * bytesPerSample
             var dst = Data(count: region.height * dstRowBytes)
@@ -872,12 +921,8 @@ struct DecoderPipeline: Sendable {
         // (full decode) preserves the historical allocation exactly.
         let halvings = partialResolutionHalvings(metadata: metadata)
         var fullComponents: [[Double]] = (0..<numComponents).map { compIdx in
-            let compInfo = metadata.components[compIdx]
-            let w = EncoderPipeline.ceilDivIntegerOrigin(
-                metadata.width / compInfo.subsamplingX, 1 << halvings)
-            let h = EncoderPipeline.ceilDivIntegerOrigin(
-                metadata.height / compInfo.subsamplingY, 1 << halvings)
-            return [Double](repeating: 0.0, count: w * h)
+            let image = metadata.imageRectangle(of: metadata.components[compIdx], halvings: halvings)
+            return [Double](repeating: 0.0, count: image.width * image.height)
         }
 
         try Task.checkCancellation()
@@ -979,11 +1024,15 @@ struct DecoderPipeline: Sendable {
         var configuration = DecoderConfiguration()
         var quantizationSteps: (steps: [String: Double], guardBits: Int, bandKb: [String: Int]) = ([:], 2, [:])
         var tiles: [(tileIndex: Int, tileData: Data)] = []
+        // Position in `tiles` of each tile, for its next tile-parts: there can be 65,535 tiles of 255 tile-parts.
+        var tilePositions: [Int: Int] = [:]
         var part2 = J2KPart2ComponentTransforms()
         // Main-header COD and QCD bodies, for tile-part headers that only restate them (#3076).
         var mainCOD: Data?
         var mainQCD: Data?
-        var mainComponentOverrides = false
+        // Main-header COC and QCC bodies after the component index, by component (T.800 A.6.2, A.6.5).
+        var mainCOC: [Int: Data] = [:]
+        var mainQCC: [Int: Data] = [:]
         // Objects the own codec wrote before issue #3246 carry Annex J segments under the J2KSwift codes; they are
         // read under their T.801 meaning (`J2KPart2LegacyMarkerLayout`).
         let legacyAnnexJ = J2KPart2LegacyMarkerLayout.isLegacy(data)
@@ -1004,15 +1053,29 @@ struct DecoderPipeline: Sendable {
                 configuration = try parseCODMarker(&reader)
 
             case J2KMarker.coc.rawValue, J2KMarker.qcc.rawValue:
-                // Main-header component overrides are skipped, as before; tile-part restatements then stay refused.
-                mainComponentOverrides = true
-                try reader.skip(try Self.segmentBody(at: reader).count + 2)
+                // Component overrides are resolved after the main header: they may precede the COD and QCD.
+                let body = try Self.segmentBody(at: reader)
+                let componentCount = metadata?.components.count ?? 0
+                let indexBytes = componentCount < 257 ? 1 : 2
+                guard body.count > indexBytes else {
+                    throw J2KError.decodingError("COC or QCC marker segment is too short")
+                }
+                let component = body.prefix(indexBytes).reduce(0) { $0 << 8 | Int($1) }
+                guard component < componentCount else {
+                    throw J2KError.decodingError("COC or QCC marker segment names component \(component) of \(componentCount)")
+                }
+                if marker == J2KMarker.coc.rawValue {
+                    mainCOC[component] = Data(body.dropFirst(indexBytes))
+                } else {
+                    mainQCC[component] = Data(body.dropFirst(indexBytes))
+                }
+                try reader.skip(body.count + 2)
 
             case J2KMarker.qcd.rawValue:
-                // Parse QCD marker
-                mainQCD = try Self.segmentBody(at: reader)
-                let bitDepth = metadata?.components.first?.bitDepth ?? 8
-                quantizationSteps = try parseQCDMarker(&reader, config: configuration, bitDepth: bitDepth)
+                // Resolved after the main header, per component: the values depend on the COD or COC levels.
+                let body = try Self.segmentBody(at: reader)
+                mainQCD = body
+                try reader.skip(body.count + 2)
 
 
             case J2KMarker.mct.rawValue, J2KMarker.mcc.rawValue, J2KMarker.mco.rawValue, J2KMarker.cbd.rawValue:
@@ -1030,16 +1093,24 @@ struct DecoderPipeline: Sendable {
                 }
 
             case J2KMarker.sot.rawValue:
+                try Task.checkCancellation()
                 // Tile-parts of one tile are concatenated in codestream order (T.800 A.4.2: TPsot ascending).
                 let (tileIndex, tilepartData) = try parseSOTMarker(
                     &reader,
-                    mainCOD: mainComponentOverrides ? nil : mainCOD,
-                    mainQCD: mainComponentOverrides ? nil : mainQCD,
+                    mainCOD: mainCOD,
+                    mainQCD: mainQCD,
+                    mainCOC: mainCOC,
+                    mainQCC: mainQCC,
                     componentCount: metadata?.components.count ?? 0
                 )
-                if let existing = tiles.firstIndex(where: { $0.tileIndex == tileIndex }) {
+                // A tile outside the grid would have a negative extent.
+                if let metadata, tileIndex >= metadata.totalTiles {
+                    throw J2KError.decodingError("SOT names tile \(tileIndex) of \(metadata.totalTiles)")
+                }
+                if let existing = tilePositions[tileIndex] {
                     tiles[existing].tileData.append(tilepartData)
                 } else {
+                    tilePositions[tileIndex] = tiles.count
                     tiles.append((tileIndex: tileIndex, tileData: tilepartData))
                 }
 
@@ -1079,6 +1150,25 @@ struct DecoderPipeline: Sendable {
             // Validate the stage set once so malformed markers fail before any tile is decoded.
             try part2.validateMCTParts()
             _ = try part2.resolvedStages(componentCount: meta.components.count)
+        }
+        // Component overrides (T.800 A.6.2, A.6.5; #3444). A COC replaces the COD's decomposition levels, code-block
+        // size and style, wavelet and precinct sizes for its component; a QCC replaces the QCD. The quantization of
+        // a component is read against its own decomposition levels and its own coded depth (Equation E-3).
+        for (component, body) in mainCOC {
+            let own = try Self.componentConfiguration(cocBody: body, base: configuration)
+            if !Self.sameComponentCoding(own, configuration) { meta.componentConfigurations[component] = own }
+        }
+        for component in meta.components.indices {
+            guard let body = mainQCC[component] ?? mainQCD else { continue }
+            let own = try Self.quantization(
+                body: body, levels: meta.configuration(forComponent: component).decompositionLevels,
+                bitDepth: meta.components[component].bitDepth)
+            if component == 0 {
+                quantizationSteps = own
+            } else {
+                if own.steps != quantizationSteps.steps { meta.componentQuantizationSteps[component] = own.steps }
+                if own.bandKb != quantizationSteps.bandKb { meta.componentBandKbValues[component] = own.bandKb }
+            }
         }
         meta.quantizationSteps = quantizationSteps.steps
         meta.quantizationGuardBits = quantizationSteps.guardBits
@@ -1233,8 +1323,11 @@ struct DecoderPipeline: Sendable {
         config.mctMode = Int(mct)
         config.useReversibleTransform = (mct == 1)
 
-        // Number of decomposition levels
+        // Number of decomposition levels (T.800 Table A.15, the limit a COC already has)
         config.decompositionLevels = Int(try reader.readUInt8())
+        guard config.decompositionLevels <= 32 else {
+            throw J2KError.decodingError("COD declares \(config.decompositionLevels) decomposition levels")
+        }
 
         // Code-block dimensions
         let cbWidthExp = Int(try reader.readUInt8()) + 2
@@ -1271,6 +1364,7 @@ struct DecoderPipeline: Sendable {
                 let hExp = Int((byte >> 4) & 0x0F)
                 pps.append((widthExp: wExp, heightExp: hExp))
             }
+            try Self.validatePrecinctExponents(pps)
             config.precinctExponents = pps
         }
 
@@ -1283,158 +1377,132 @@ struct DecoderPipeline: Sendable {
         return config
     }
 
-    /// Parses the COC marker segment (Coding Style Component).
-    ///
-    /// The COC marker provides per-component coding parameters that override
-    /// the default COD parameters for a specific component.
-    ///
-    /// - Parameters:
-    ///   - reader: The bit reader to read from.
-    ///   - componentCount: Total number of components in the image.
-    ///   - baseConfig: The base configuration from COD marker.
-    /// - Returns: A tuple of (component index, component-specific configuration).
-    private func parseCOCMarker(
-        _ reader: inout J2KBitReader,
-        componentCount: Int,
-        baseConfig: DecoderConfiguration
-    ) throws -> (componentIndex: Int, config: DecoderConfiguration) {
-        let length = Int(try reader.readUInt16())
-        let startPos = reader.position
-
-        // Start with base configuration
-        var config = baseConfig
-
-        // Ccoc — Component index
-        let componentIndex: Int
-        if componentCount < 257 {
-            // 1 byte for component index
-            componentIndex = Int(try reader.readUInt8())
-        } else {
-            // 2 bytes for component index
-            componentIndex = Int(try reader.readUInt16())
+    /// The coding parameters a COC segment gives its component: `base` (the COD) with the decomposition levels,
+    /// code-block size and style, wavelet and precinct sizes of the segment (T.800 A.6.2).
+    /// - Parameter cocBody: the segment body after the component index: Scoc, then SPcoc.
+    static func componentConfiguration(cocBody: Data, base: DecoderConfiguration) throws -> DecoderConfiguration {
+        let bytes = [UInt8](cocBody)
+        guard bytes.count >= 6 else { throw J2KError.decodingError("COC marker segment is too short") }
+        var config = base
+        config.decompositionLevels = Int(bytes[1])
+        guard config.decompositionLevels <= 32 else {
+            throw J2KError.decodingError("COC declares \(config.decompositionLevels) decomposition levels")
         }
-
-        // Scoc — Coding style for this component
-
-        // Number of decomposition levels
-        config.decompositionLevels = Int(try reader.readUInt8())
-
-        // Code-block dimensions
-        let cbWidthExp = Int(try reader.readUInt8()) + 2
-        let cbHeightExp = Int(try reader.readUInt8()) + 2
+        let cbWidthExp = Int(bytes[2]) + 2
+        let cbHeightExp = Int(bytes[3]) + 2
         // Table A.18: exponents of 2...10 whose sum is at most 12 (#3399).
         guard cbWidthExp <= 10, cbHeightExp <= 10, cbWidthExp + cbHeightExp <= 12 else {
             throw J2KError.decodingError("Code-block size exponents \(cbWidthExp) and \(cbHeightExp) are outside Table A.18")
         }
         config.codeBlockSize = (width: 1 << cbWidthExp, height: 1 << cbHeightExp)
-
-        // Code-block style (Table A.19)
-        config.applyCodeBlockStyle(try reader.readUInt8())
-
-        // Wavelet transform type
-        let transformType = try reader.readUInt8()
-        config.waveletFilter = (transformType == 1) ? .reversible53 : .irreversible97
-
-        // HT set parameters (ISO/IEC 15444-15) — only when HTJ2K is enabled
-        // Note: COC doesn't have its own Scod, so we check if HTJ2K mode is set
-        if config.useHTJ2K {
-            // Check if there's enough data left to read HT set configuration byte
-            let currentBytesRead = reader.position - startPos
-            if currentBytesRead < length - 2 {
-                // Read HT set configuration byte
-                _ = try reader.readUInt8()
-                // We read and ignore for now - parameters are advisory
+        config.applyCodeBlockStyle(bytes[4])
+        config.waveletFilter = bytes[5] == 1 ? .reversible53 : .irreversible97
+        if bytes[0] & 0x01 != 0 {
+            // One byte per resolution level: low nibble the width exponent, high nibble the height exponent.
+            guard bytes.count >= 6 + config.decompositionLevels + 1 else {
+                throw J2KError.decodingError("COC marker segment is too short for its precinct sizes")
             }
+            config.precinctExponents = bytes[6...(6 + config.decompositionLevels)].map {
+                (widthExp: Int($0 & 0x0F), heightExp: Int($0 >> 4))
+            }
+            try validatePrecinctExponents(config.precinctExponents ?? [])
+        } else {
+            config.precinctExponents = nil
         }
-
-        // Verify we read the expected amount
-        let bytesRead = reader.position - startPos
-        if bytesRead < length - 2 {
-            try reader.skip(length - 2 - bytesRead)
-        }
-
-        return (componentIndex, config)
+        return config
     }
 
-    /// Parses the QCD marker segment.
-    private func parseQCDMarker(
-        _ reader: inout J2KBitReader,
-        config: DecoderConfiguration,
-        bitDepth: Int = 8
+    /// T.800 A.6.1 allows precincts of one sample (exponent 0) only at the lowest resolution level: above it a precinct
+    /// would hold half a sample of each subband.
+    private static func validatePrecinctExponents(_ exponents: [(widthExp: Int, heightExp: Int)]) throws {
+        guard exponents.dropFirst().allSatisfy({ $0.widthExp > 0 && $0.heightExp > 0 }) else {
+            throw J2KError.decodingError("Precinct size exponent 0 above the lowest resolution level")
+        }
+    }
+
+    /// Whether two configurations give a component the same COC-governed parameters.
+    private static func sameComponentCoding(_ a: DecoderConfiguration, _ b: DecoderConfiguration) -> Bool {
+        func precincts(_ config: DecoderConfiguration) -> [[Int]]? {
+            config.precinctExponents.map { $0.map { [$0.widthExp, $0.heightExp] } }
+        }
+        func isReversible(_ config: DecoderConfiguration) -> Bool {
+            if case .reversible53 = config.waveletFilter { return true }
+            return false
+        }
+        return a.decompositionLevels == b.decompositionLevels && a.codeBlockSize == b.codeBlockSize
+            && a.useSelectiveArithmeticBypass == b.useSelectiveArithmeticBypass
+            && a.resetContextOnEachPass == b.resetContextOnEachPass && a.terminateOnEachPass == b.terminateOnEachPass
+            && a.verticallyCausalContext == b.verticallyCausalContext
+            && a.usePredictableTermination == b.usePredictableTermination
+            && a.useSegmentationSymbols == b.useSegmentationSymbols && a.useHTJ2K == b.useHTJ2K
+            && isReversible(a) == isReversible(b) && precincts(a) == precincts(b)
+    }
+
+    /// The quantization one QCD or QCC body gives a component (T.800 A.6.4, A.6.5 and Annex E): the step size and
+    /// the Kb of every subband, keyed `LL_0` and `{HL,LH,HH}_{resolution level}`.
+    ///
+    /// - Parameters:
+    ///   - body: Sqcd or Sqcc, then SPqcd or SPqcc (for a QCC, the body after the component index).
+    ///   - levels: decomposition levels of the component, from its COC or the COD.
+    ///   - bitDepth: coded depth of the component, the R_I of Equation E-3.
+    static func quantization(
+        body: Data,
+        levels: Int,
+        bitDepth: Int
     ) throws -> (steps: [String: Double], guardBits: Int, bandKb: [String: Int]) {
-        let length = Int(try reader.readUInt16())
-        let startPos = reader.position
-
-        var stepSizes: [String: Double] = [:]
+        let bytes = [UInt8](body)
+        guard let style = bytes.first else { throw J2KError.decodingError("Quantization marker segment is empty") }
+        let guardBits = Int(style >> 5)
+        // Subbands in the order of the segment, with their gain exponent (Table E.1) and resolution level.
+        var bands: [(key: String, gain: Int, resolution: Int)] = [("LL_0", 0, 0)]
+        for level in stride(from: 1, through: levels, by: 1) {
+            bands += [("HL_\(level)", 1, level), ("LH_\(level)", 1, level), ("HH_\(level)", 2, level)]
+        }
+        var steps: [String: Double] = [:]
         var bandKb: [String: Int] = [:]
-
-        // Sqcd — Quantization style
-        let sqcd = try reader.readUInt8()
-        let quantStyle = sqcd & 0x1F
-        let guardBits = Int((sqcd >> 5) & 0x07)
-
-        if quantStyle == 0 {
-            // No quantization (reversible) — step size is 1.0
-            // Read exponent values (used only for Kb computation)
-            let llExp = Int(try reader.readUInt8() >> 3)
-            stepSizes["LL_0"] = 1.0
-            bandKb["LL_0"] = llExp + guardBits - 1  // Kb = εb + Gb - 1
-
-            if config.decompositionLevels > 0 {
-                for level in 1...config.decompositionLevels {
-                    for subband in ["HL", "LH", "HH"] {
-                        let exp = Int(try reader.readUInt8() >> 3)
-                        stepSizes["\(subband)_\(level)"] = 1.0
-                        bandKb["\(subband)_\(level)"] = exp + guardBits - 1  // Kb = εb + Gb - 1
-                    }
-                }
-            }
-        } else if quantStyle == 2 {
-            // Scalar expounded quantization.
-            // For the 9/7 irreversible path, the stored QCD exponents are
-            // interpreted using the base image precision for every subband.
-            // This matches the encoder's OpenJPEG-compatible signaling and keeps
-            // the dequantization step sizes consistent across decode paths.
-            let baseRangeBits = bitDepth
-
-            func decodeStepSize(_ value: UInt16, subbandGain: Int) -> Double {
-                let exp = Int((value >> 11) & 0x1F)
-                let mant = Double(value & 0x7FF)
-                let rangeBits = baseRangeBits + subbandGain
-                return pow(2.0, Double(rangeBits - exp)) * (1.0 + mant / 2048.0)
-            }
-
-            // LL subband (gain = 0)
-            let llValue = try reader.readUInt16()
-            let llExp = Int((llValue >> 11) & 0x1F)
-            stepSizes["LL_0"] = decodeStepSize(llValue, subbandGain: 0)
-            bandKb["LL_0"] = llExp + guardBits - 1  // Kb = εb + Gb - 1
-
-            if config.decompositionLevels > 0 {
-                for level in 1...config.decompositionLevels {
-                    for subband in ["HL", "LH", "HH"] {
-                        let value = try reader.readUInt16()
-                        let exp = Int((value >> 11) & 0x1F)
-                        let gainExponent: Int
-                        switch subband {
-                        case "HL", "LH": gainExponent = 1
-                        case "HH": gainExponent = 2
-                        default: gainExponent = 0
-                        }
-                        stepSizes["\(subband)_\(level)"] = decodeStepSize(value, subbandGain: gainExponent)
-                        bandKb["\(subband)_\(level)"] = exp + guardBits - 1  // Kb = εb + Gb - 1
-                    }
-                }
-            }
+        func step(exponent: Int, mantissa: Int, gain: Int) -> Double {
+            // Equation E-3: step = 2^(Rb - exponent) * (1 + mantissa / 2^11), Rb = R_I + gain.
+            pow(2.0, Double(bitDepth + gain - exponent)) * (1.0 + Double(mantissa) / 2048.0)
         }
-
-        // Verify we read the expected amount
-        let bytesRead = reader.position - startPos
-        if bytesRead < length - 2 {
-            try reader.skip(length - 2 - bytesRead)
+        switch style & 0x1F {
+        case 0:
+            // No quantization: one exponent byte per subband, step 1.
+            guard bytes.count >= 1 + bands.count else {
+                throw J2KError.decodingError("Quantization marker segment has \(bytes.count - 1) exponents for \(bands.count) subbands")
+            }
+            for (index, band) in bands.enumerated() {
+                steps[band.key] = 1.0
+                bandKb[band.key] = Int(bytes[1 + index] >> 3) + guardBits - 1  // Kb = exponent + G - 1
+            }
+        case 1:
+            // Scalar derived: the LL exponent and mantissa, the others from Equation E-5.
+            guard bytes.count >= 3 else { throw J2KError.decodingError("Derived quantization marker segment is too short") }
+            let value = Int(bytes[1]) << 8 | Int(bytes[2])
+            let mantissa = value & 0x7FF
+            for band in bands {
+                // The decomposition level of the band is levels - resolution + 1, levels for the LL.
+                let exponent = (value >> 11) - (band.resolution == 0 ? 0 : band.resolution - 1)
+                guard exponent >= 0 else {
+                    throw J2KError.decodingError("Derived quantization exponent is negative for subband \(band.key)")
+                }
+                steps[band.key] = step(exponent: exponent, mantissa: mantissa, gain: band.gain)
+                bandKb[band.key] = exponent + guardBits - 1
+            }
+        case 2:
+            // Scalar expounded: an exponent and a mantissa per subband.
+            guard bytes.count >= 1 + 2 * bands.count else {
+                throw J2KError.decodingError("Quantization marker segment has \((bytes.count - 1) / 2) step sizes for \(bands.count) subbands")
+            }
+            for (index, band) in bands.enumerated() {
+                let value = Int(bytes[1 + 2 * index]) << 8 | Int(bytes[2 + 2 * index])
+                steps[band.key] = step(exponent: value >> 11, mantissa: value & 0x7FF, gain: band.gain)
+                bandKb[band.key] = (value >> 11) + guardBits - 1
+            }
+        default:
+            // Styles above 2 are reserved in T.800 Table A.28; decoding on with step 1 would return wrong samples.
+            throw J2KError.notImplemented("Quantization style \(style & 0x1F) is reserved")
         }
-
-        return (steps: stepSizes, guardBits: guardBits, bandKb: bandKb)
+        return (steps: steps, guardBits: guardBits, bandKb: bandKb)
     }
 
     /// Parses a COM (comment) marker and returns `true` iff the
@@ -1445,6 +1513,8 @@ struct DecoderPipeline: Sendable {
         _ reader: inout J2KBitReader,
         mainCOD: Data?,
         mainQCD: Data?,
+        mainCOC: [Int: Data],
+        mainQCC: [Int: Data],
         componentCount: Int
     ) throws -> (Int, Data) {
         // SOT: Lsot, Isot, Psot, TPsot, TNsot. Psot counts from the first byte of the SOT marker (which the reader has
@@ -1459,7 +1529,7 @@ struct DecoderPipeline: Sendable {
         // Tile-part header marker segments before SOD (T.800 A.4.2). Packet-length and comment segments carry no
         // decoding state. Coding and quantization segments that restate the main header change nothing (#3076: the
         // GDCM/OpenJPEG 2.0 encoder writes COC and QCC for every component); real per-tile overrides are not
-        // implemented and fail typed.
+        // implemented and fail typed, rather than decode the tile with the main header's parameters (#3444).
         func unsupported(_ marker: UInt16) -> J2KError {
             J2KError.notImplemented(
                 "tile-part header marker 0x\(String(marker, radix: 16, uppercase: true)) (tile-specific coding "
@@ -1476,6 +1546,7 @@ struct DecoderPipeline: Sendable {
             case J2KMarker.cod.rawValue, J2KMarker.coc.rawValue, J2KMarker.qcd.rawValue, J2KMarker.qcc.rawValue:
                 let body = try Self.segmentBody(at: reader)
                 guard Self.restatesMainHeader(marker: marker, body: body, mainCOD: mainCOD, mainQCD: mainQCD,
+                                              mainCOC: mainCOC, mainQCC: mainQCC,
                                               componentCount: componentCount) else { throw unsupported(marker) }
                 try reader.skip(body.count + 2)
             case J2KMarker.rgn.rawValue, J2KMarker.poc.rawValue, J2KMarker.ppt.rawValue:
@@ -1506,30 +1577,36 @@ struct DecoderPipeline: Sendable {
         return try peek.readBytes(length - 2)
     }
 
-    /// Whether a tile-part COD, COC, QCD or QCC carries exactly the parameters the main header's COD and QCD already
-    /// give (T.800 A.6): the same COD or QCD body, a COC with the same precinct flag and SPcod, a QCC with the same
-    /// Sqcd and SPqcd.
+    /// Whether a tile-part COD, COC, QCD or QCC carries exactly the parameters the main header already gives
+    /// (T.800 A.6): a COD or QCD with the main header's body when no main-header COC or QCC stands between (a
+    /// tile-part COD overrides the main header's COC, A.6.2), a COC or QCC with the body of its component's
+    /// main-header COC or QCC, or without one the precinct flag and SPcod of the COD, or the Sqcd and SPqcd of
+    /// the QCD.
     private static func restatesMainHeader(
         marker: UInt16,
         body: Data,
         mainCOD: Data?,
         mainQCD: Data?,
+        mainCOC: [Int: Data],
+        mainQCC: [Int: Data],
         componentCount: Int
     ) -> Bool {
         guard let mainCOD, let mainQCD, mainCOD.count > 5 else { return false }
         let indexBytes = componentCount < 257 ? 1 : 2
         switch marker {
         case J2KMarker.cod.rawValue:
-            return body == mainCOD
+            return mainCOC.isEmpty && body == mainCOD
         case J2KMarker.qcd.rawValue:
-            return body == mainQCD
-        case J2KMarker.coc.rawValue:
+            return mainQCC.isEmpty && body == mainQCD
+        case J2KMarker.coc.rawValue, J2KMarker.qcc.rawValue:
             guard body.count > indexBytes else { return false }
-            let scoc = body[body.startIndex + indexBytes]
+            let component = body.prefix(indexBytes).reduce(0) { $0 << 8 | Int($1) }
+            let own = body.dropFirst(indexBytes)
+            if marker == J2KMarker.qcc.rawValue { return own.elementsEqual(mainQCC[component] ?? mainQCD) }
+            if let main = mainCOC[component] { return own.elementsEqual(main) }
+            guard let scoc = own.first else { return false }
             return scoc & 0x01 == mainCOD[mainCOD.startIndex] & 0x01
-                && body.dropFirst(indexBytes + 1).elementsEqual(mainCOD.dropFirst(5))
-        case J2KMarker.qcc.rawValue:
-            return body.count > indexBytes && body.dropFirst(indexBytes).elementsEqual(mainQCD)
+                && own.dropFirst().elementsEqual(mainCOD.dropFirst(5))
         default:
             return false
         }
@@ -1659,32 +1736,15 @@ struct DecoderPipeline: Sendable {
     ) throws -> [CodeBlockInfo] {
         var blocks: [CodeBlockInfo] = []
 
-        let cbWidth = metadata.configuration.codeBlockSize.width
-        let cbHeight = metadata.configuration.codeBlockSize.height
-        let levels = metadata.configuration.decompositionLevels
+        // Code-block size and style, decomposition levels and precinct sizes are those of each component: its
+        // main-header COC, else the COD (#3444).
+        let configurations = metadata.configurationsByComponent
+        try refusePartialResolutionAcrossDecompositionLevels(maxResolutionLevel, configurations: configurations)
         let tileWidth = metadata.tileSize.width
         let tileHeight = metadata.tileSize.height
-        // HT code-blocks keep one length per contribution; the EBCOT style bits split it per codeword segment.
-        let segmentedByPass = metadata.configuration.terminateOnEachPass && !metadata.configuration.useHTJ2K
-        let segmentedByBypass = metadata.configuration.useSelectiveArithmeticBypass && !metadata.configuration.useHTJ2K
         var reader = J2KBitReader(data: tileData)
         // Enable JPEG 2000 byte stuffing for packet headers (ISO 15444-1 B.10.1)
         reader.setByteStuffing(true)
-
-        // Precinct size in BAND-LOCAL coords for a given resolution.
-        // r=0 (LL): 2^PPx × 2^PPy. r > 0: 2^(PPx-1) × 2^(PPy-1).
-        // Default (no precinct sizes in COD): 2^15 (effectively one
-        // precinct covers the whole band).
-        let precinctExps = metadata.configuration.precinctExponents
-        func bandPrecinctSize(forRes res: Int) -> (w: Int, h: Int) {
-            guard let exps = precinctExps, res < exps.count else {
-                return (1 << 15, 1 << 15)
-            }
-            let pp = exps[res]
-            let wExp = res == 0 ? pp.widthExp : max(0, pp.widthExp - 1)
-            let hExp = res == 0 ? pp.heightExp : max(0, pp.heightExp - 1)
-            return (1 << wExp, 1 << hExp)
-        }
 
         struct PendingBlock {
             let componentIndex: Int
@@ -1710,19 +1770,27 @@ struct DecoderPipeline: Sendable {
                 tileOriginX: tileOriginX, tileOriginY: tileOriginY,
                 maxQualityLayer: maxQualityLayer)
             return applyPartialDecodeFilters(
-                mlBlocks, levels: levels,
+                mlBlocks, levels: metadata.configuration.decompositionLevels,
                 tileOriginX: tileOriginX, tileOriginY: tileOriginY,
                 maxResolutionLevel: maxResolutionLevel, regionOfInterest: regionOfInterest)
         }
 
         // Single-layer packet decode — precincts iterated in raster
         // order per (resolution, component).
-        let sequence = Self.packetSequence(metadata: metadata, tileWidth: tileWidth, tileHeight: tileHeight, tileOriginX: tileOriginX, tileOriginY: tileOriginY, layers: 1)
-        for packet in sequence {
+        try Self.forEachPacket(metadata: metadata, tileWidth: tileWidth, tileHeight: tileHeight,
+                               tileOriginX: tileOriginX, tileOriginY: tileOriginY, layers: 1) { packet in
             try Task.checkCancellation()
             let resLevel = packet.res
             do {
                 let compIdx = packet.comp
+                let configuration = configurations[compIdx]
+                let cbWidth = configuration.codeBlockSize.width
+                let cbHeight = configuration.codeBlockSize.height
+                let levels = configuration.decompositionLevels
+                let precinctExps = configuration.precinctExponents
+                // An HT code-block has its cleanup pass only, with one length; the EBCOT style bits split it per codeword segment.
+                let segmentedByPass = configuration.terminateOnEachPass && !configuration.useHTJ2K
+                let segmentedByBypass = configuration.useSelectiveArithmeticBypass && !configuration.useHTJ2K
                 // Issue #3328: packets of a subsampled component follow the geometry of its own sampling grid.
                 let (tileWidth, tileHeight, tileOriginX, tileOriginY) = Self.componentTile(
                     metadata.components[compIdx], tileWidth: tileWidth, tileHeight: tileHeight,
@@ -1739,7 +1807,7 @@ struct DecoderPipeline: Sendable {
                     tileWidth: tileWidth, tileHeight: tileHeight,
                     tileOriginX: tileOriginX, tileOriginY: tileOriginY,
                     levels: levels, resLevel: resLevel, precinctExps: precinctExps)
-                guard grid.count.x > 0 && grid.count.y > 0 else { continue }
+                guard grid.count.x > 0 && grid.count.y > 0 else { return true }
                 let (pw, ph) = grid.bandPrecinct
 
                 do {
@@ -1747,13 +1815,13 @@ struct DecoderPipeline: Sendable {
                     let py = packet.py
                     do {
                         let px = packet.px
-                        guard reader.bytesRemaining > 0 || reader.bitOffset > 0 else { break }
+                        guard reader.bytesRemaining > 0 || reader.bitOffset > 0 else { return false }
                         try Self.skipSOPMarker(&reader)
                         let notEmpty = try reader.readBit()
                         guard notEmpty else {
                             try reader.alignToByte()
                             Self.skipEPHMarker(&reader)
-                            continue
+                            return true
                         }
 
                         var pendingBlocks: [PendingBlock] = []
@@ -1807,7 +1875,8 @@ struct DecoderPipeline: Sendable {
                             } else {
                                 bandKey = "\(subband.rawValue)_\(resLevel)"
                             }
-                            let kb = metadata.bandKbValues[bandKey] ?? (metadata.components[compIdx].bitDepth + metadata.quantizationGuardBits)
+                            let kb = metadata.componentBandKbValues[compIdx]?[bandKey] ?? metadata.bandKbValues[bandKey]
+                                ?? (metadata.components[compIdx].bitDepth + metadata.quantizationGuardBits)
                             let decomLevel = resLevel == 0 ? 0 : (levels - resLevel + 1)
 
                             // Per-precinct tag trees (fresh for each
@@ -1829,6 +1898,7 @@ struct DecoderPipeline: Sendable {
                                 }
 
                                 let passes = try Self.decodeCodingPasses(&reader)
+                                if configuration.useHTJ2K { try Self.refuseHTRefinement(passes: passes) }
                                 var lengthState = SegmentLengthState()
                                 let segmentLengths = try lengthState.readLengths(
                                     &reader, passes: passes, terminateOnEachPass: segmentedByPass,
@@ -1892,12 +1962,25 @@ struct DecoderPipeline: Sendable {
                     }
                 }
             }
+            return true
         }
 
         return applyPartialDecodeFilters(
-            blocks, levels: levels,
+            blocks, levels: metadata.configuration.decompositionLevels,
             tileOriginX: tileOriginX, tileOriginY: tileOriginY,
             maxResolutionLevel: maxResolutionLevel, regionOfInterest: regionOfInterest)
+    }
+
+    /// A partial-resolution decode drops the same number of resolution levels from every component, which this
+    /// decoder derives from one number of decomposition levels; components whose COC gives them different numbers
+    /// are refused typed instead of being reduced by the COD's (#3444).
+    private func refusePartialResolutionAcrossDecompositionLevels(
+        _ maxResolutionLevel: Int?, configurations: [DecoderConfiguration]
+    ) throws {
+        guard maxResolutionLevel != nil, let first = configurations.first?.decompositionLevels,
+              configurations.contains(where: { $0.decompositionLevels != first }) else { return }
+        throw J2KError.notImplemented(
+            "partial-resolution decode of components with different numbers of decomposition levels is not supported")
     }
 
     /// Applies the v10.5.0 Stage B.1 partial-resolution code-block
@@ -1965,9 +2048,7 @@ struct DecoderPipeline: Sendable {
         tileOriginX: Int, tileOriginY: Int,
         maxQualityLayer: Int?
     ) throws -> [CodeBlockInfo] {
-        let cbWidth = metadata.configuration.codeBlockSize.width
-        let cbHeight = metadata.configuration.codeBlockSize.height
-        let levels = metadata.configuration.decompositionLevels
+        let configurations = metadata.configurationsByComponent
         let tileWidth = metadata.tileSize.width
         let tileHeight = metadata.tileSize.height
         let totalLayers = max(1, metadata.configuration.qualityLayers)
@@ -1975,7 +2056,8 @@ struct DecoderPipeline: Sendable {
         let cacheKey = J2KLayeredBlockCache.Key(tileOriginX: tileOriginX, tileOriginY: tileOriginY, byteCount: tileData.count)
         if let cache = layeredBlockCache, let cached = cache.entry(for: cacheKey) {
             // Tier-2 reuse: truncate the cached full-layer blocks to the requested layer.
-            partialAccounting?.recordCachedTile(packetBytesPerLayer: cached.packetBytesPerLayer, lastLayer: lastLayer)
+            partialAccounting?.recordCachedTile(packetBytesPerLayer: cached.packetBytesPerLayer, lastLayer: lastLayer,
+                                                totalLayers: cached.totalLayers)
             return cached.blocks.compactMap { $0.truncated(toLayer: lastLayer) }
         }
         // When a cache is attached every layer is retained so later refinements need no second parse.
@@ -1984,22 +2066,9 @@ struct DecoderPipeline: Sendable {
         var reader = J2KBitReader(data: tileData)
         reader.setByteStuffing(true)
 
-        let precinctExps = metadata.configuration.precinctExponents
-        func bandPrecinctSize(forRes res: Int) -> (w: Int, h: Int) {
-            guard let exps = precinctExps, res < exps.count else {
-                return (1 << 15, 1 << 15)
-            }
-            let pp = exps[res]
-            let wExp = res == 0 ? pp.widthExp : max(0, pp.widthExp - 1)
-            let hExp = res == 0 ? pp.heightExp : max(0, pp.heightExp - 1)
-            return (1 << wExp, 1 << hExp)
-        }
-
         struct PrecinctKey: Hashable {
             let res: Int, comp: Int, subband: J2KSubband, py: Int, px: Int
         }
-        let segmentedByPass = metadata.configuration.terminateOnEachPass && !metadata.configuration.useHTJ2K
-        let segmentedByBypass = metadata.configuration.useSelectiveArithmeticBypass && !metadata.configuration.useHTJ2K
         struct BlockAccum {
             var included = false
             var lengths = SegmentLengthState()
@@ -2016,16 +2085,16 @@ struct DecoderPipeline: Sendable {
         }
         var consumedPacketBytes = 0
         var skippedPacketBytes = 0
-        var packetBytesPerLayer = [Int](repeating: 0, count: totalLayers)
+        // One entry per layer that has a packet, up to the last one read.
+        var packetBytesPerLayer: [Int] = []
 
         var inclusionTrees: [PrecinctKey: J2KTagTree] = [:]
         var zbpTrees: [PrecinctKey: J2KTagTree] = [:]
         var blockAccums: [PrecinctKey: [BlockAccum]] = [:]
         var emitCounter = 0
 
-        let sequence = Self.packetSequence(metadata: metadata, tileWidth: tileWidth, tileHeight: tileHeight, tileOriginX: tileOriginX, tileOriginY: tileOriginY, layers: totalLayers)
-
-        for packet in sequence {
+        try Self.forEachPacket(metadata: metadata, tileWidth: tileWidth, tileHeight: tileHeight,
+                               tileOriginX: tileOriginX, tileOriginY: tileOriginY, layers: totalLayers) { packet in
             try Task.checkCancellation()
 
             let layer = packet.layer
@@ -2033,6 +2102,13 @@ struct DecoderPipeline: Sendable {
                 let resLevel = packet.res
                 do {
                     let compIdx = packet.comp
+                    let configuration = configurations[compIdx]
+                    let cbWidth = configuration.codeBlockSize.width
+                    let cbHeight = configuration.codeBlockSize.height
+                    let levels = configuration.decompositionLevels
+                    let precinctExps = configuration.precinctExponents
+                    let segmentedByPass = configuration.terminateOnEachPass && !configuration.useHTJ2K
+                    let segmentedByBypass = configuration.useSelectiveArithmeticBypass && !configuration.useHTJ2K
                     // Issue #3328: packets of a subsampled component follow the geometry of its own sampling grid.
                     let (tileWidth, tileHeight, tileOriginX, tileOriginY) = Self.componentTile(
                         metadata.components[compIdx], tileWidth: tileWidth, tileHeight: tileHeight,
@@ -2044,7 +2120,7 @@ struct DecoderPipeline: Sendable {
                         tileWidth: tileWidth, tileHeight: tileHeight,
                         tileOriginX: tileOriginX, tileOriginY: tileOriginY,
                         levels: levels, resLevel: resLevel, precinctExps: precinctExps)
-                    guard grid.count.x > 0 && grid.count.y > 0 else { continue }
+                    guard grid.count.x > 0 && grid.count.y > 0 else { return true }
                     let (pw, ph) = grid.bandPrecinct
 
                     do {
@@ -2052,19 +2128,20 @@ struct DecoderPipeline: Sendable {
                         let py = packet.py
                         do {
                             let px = packet.px
-                            guard reader.bytesRemaining > 0 || reader.bitOffset > 0 else { break }
+                            guard reader.bytesRemaining > 0 || reader.bitOffset > 0 else { return false }
                             let packetStart = reader.position
                             defer {
                                 let packetBytes = max(0, reader.position - packetStart)
                                 if layer <= lastLayer { consumedPacketBytes += packetBytes } else { skippedPacketBytes += packetBytes }
-                                if layer < packetBytesPerLayer.count { packetBytesPerLayer[layer] += packetBytes }
+                                while packetBytesPerLayer.count <= layer { packetBytesPerLayer.append(0) }
+                                packetBytesPerLayer[layer] += packetBytes
                             }
                             try Self.skipSOPMarker(&reader)
                             let notEmpty = try reader.readBit()
                             guard notEmpty else {
                                 try reader.alignToByte()
                                 Self.skipEPHMarker(&reader)
-                                continue
+                                return true
                             }
 
                             // Blocks that contribute data in THIS
@@ -2099,7 +2176,7 @@ struct DecoderPipeline: Sendable {
 
                                 let bandKey = subband == .ll
                                     ? "LL_0" : "\(subband.rawValue)_\(resLevel)"
-                                let kb = metadata.bandKbValues[bandKey]
+                                let kb = metadata.componentBandKbValues[compIdx]?[bandKey] ?? metadata.bandKbValues[bandKey]
                                     ?? (metadata.components[compIdx].bitDepth + metadata.quantizationGuardBits)
                                 let decomLevel = resLevel == 0 ? 0 : (levels - resLevel + 1)
 
@@ -2159,6 +2236,10 @@ struct DecoderPipeline: Sendable {
                                         }
                                     }
                                     let passes = try Self.decodeCodingPasses(&reader)
+                                    // The refinement passes may come in a later layer than the cleanup pass.
+                                    if configuration.useHTJ2K {
+                                        try Self.refuseHTRefinement(passes: accum.lengths.used + passes)
+                                    }
                                     let signalled = try accum.lengths.readLengths(
                                         &reader, passes: passes, terminateOnEachPass: segmentedByPass,
                                         bypass: segmentedByBypass)
@@ -2196,6 +2277,7 @@ struct DecoderPipeline: Sendable {
                     }
                 }
             }
+            return true
         }
 
         // Emit one CodeBlockInfo per included block, first-inclusion order.
@@ -2214,7 +2296,8 @@ struct DecoderPipeline: Sendable {
         partialAccounting?.recordParsedTile(consumedPacketBytes: consumedPacketBytes, skippedPacketBytes: skippedPacketBytes,
                                             decodedLayers: lastLayer + 1, totalLayers: totalLayers)
         if let cache = layeredBlockCache {
-            cache.store(J2KLayeredBlockCache.Entry(blocks: fullBlocks, packetBytesPerLayer: packetBytesPerLayer), for: cacheKey)
+            cache.store(J2KLayeredBlockCache.Entry(blocks: fullBlocks, packetBytesPerLayer: packetBytesPerLayer,
+                                                   totalLayers: totalLayers), for: cacheKey)
             return fullBlocks.compactMap { $0.truncated(toLayer: lastLayer) }
         }
         return fullBlocks
@@ -2281,18 +2364,28 @@ struct DecoderPipeline: Sendable {
     /// the precinct grids of its own sampling grid (SIZ XRsiz/YRsiz, issue #3328). Position-driven orders (RPCL,
     /// PCRL, CPRL) walk the reference grid with the smallest precinct step and emit the packets of a precinct when
     /// its first sample is reached, as B.12.1.3–B.12.1.5.
-    static func packetSequence(
-        metadata: CodestreamMetadata, tileWidth: Int, tileHeight: Int, tileOriginX: Int, tileOriginY: Int, layers: Int
-    ) -> [(layer: Int, res: Int, comp: Int, py: Int, px: Int)] {
-        let levels = metadata.configuration.decompositionLevels
+    ///
+    /// The packets go to `body` one at a time until it returns false. The header can declare more of them than fit in
+    /// memory (65,535 layers over 1x1 precincts), so no list of packets or positions is built (#3739).
+    static func forEachPacket(
+        metadata: CodestreamMetadata, tileWidth: Int, tileHeight: Int, tileOriginX: Int, tileOriginY: Int, layers: Int,
+        _ body: (_ packet: (layer: Int, res: Int, comp: Int, py: Int, px: Int)) throws -> Bool
+    ) throws {
+        // Each component has the decomposition levels and precinct sizes of its COC, else the COD's (#3444); a
+        // progression walks the resolution levels up to the largest number and skips the components without one
+        // (T.800 B.12.1).
+        let configurations = metadata.configurationsByComponent
+        let componentLevels = configurations.map(\.decompositionLevels)
+        let levels = componentLevels.max() ?? 0
         let components = metadata.components.count
-        let exps = metadata.configuration.precinctExponents
         typealias Grid = (count: (x: Int, y: Int), first: (x: Int, y: Int), bandPrecinct: (w: Int, h: Int))
         // Indexed by component, then by resolution; the steps are on the reference grid.
         var grids: [[Grid]] = [], stepX: [[Int]] = [], stepY: [[Int]] = []
-        for component in metadata.components {
+        for (index, component) in metadata.components.enumerated() {
             let tile = componentTile(component, tileWidth: tileWidth, tileHeight: tileHeight, tileOriginX: tileOriginX,
                                      tileOriginY: tileOriginY)
+            let levels = componentLevels[index]
+            let exps = configurations[index].precinctExponents
             var componentGrids: [Grid] = [], componentStepX: [Int] = [], componentStepY: [Int] = []
             for res in 0...levels {
                 componentGrids.append(resolutionPrecinctGrid(
@@ -2307,82 +2400,97 @@ struct DecoderPipeline: Sendable {
             stepX.append(componentStepX)
             stepY.append(componentStepY)
         }
-        var sequence: [(layer: Int, res: Int, comp: Int, py: Int, px: Int)] = []
-        func rasterPrecincts(_ comp: Int, _ res: Int, _ body: (Int, Int) -> Void) {
+        // Resolution levels with packets, in the order the layer-driven progressions take them.
+        var occupied: [(res: Int, comp: Int)] = []
+        for res in 0...levels {
+            for comp in 0..<components where res <= componentLevels[comp] {
+                let count = grids[comp][res].count
+                if count.x > 0, count.y > 0 { occupied.append((res, comp)) }
+            }
+        }
+        /// The packets of one layer and resolution level, precincts in raster order; false once `body` stops.
+        func rasterPrecincts(_ layer: Int, _ res: Int, _ comp: Int) throws -> Bool {
             let grid = grids[comp][res]
-            for py in 0..<grid.count.y { for px in 0..<grid.count.x { body(py, px) } }
+            for py in 0..<grid.count.y {
+                for px in 0..<grid.count.x {
+                    guard try body((layer, res, comp, py, px)) else { return false }
+                }
+            }
+            return true
         }
         let tx1 = tileOriginX + tileWidth, ty1 = tileOriginY + tileHeight
-        /// Precinct index of resolution `res` of component `comp` whose first sample is the reference-grid position
-        /// (x, y), or nil when no precinct starts there (B.12.1.3 conditions).
-        func precinctStarting(comp: Int, res: Int, x: Int, y: Int) -> (py: Int, px: Int)? {
-            let grid = grids[comp][res]
-            guard grid.count.x > 0, grid.count.y > 0 else { return nil }
-            let scale = 1 << (levels - res)
-            let sx = metadata.components[comp].subsamplingX, sy = metadata.components[comp].subsamplingY
-            let trx0 = EncoderPipeline.ceilDivIntegerOrigin(EncoderPipeline.ceilDivIntegerOrigin(tileOriginX, sx), scale)
-            let try0 = EncoderPipeline.ceilDivIntegerOrigin(EncoderPipeline.ceilDivIntegerOrigin(tileOriginY, sy), scale)
-            let startsY = y % stepY[comp][res] == 0 || (y == tileOriginY && (try0 * scale * sy) % stepY[comp][res] != 0)
-            let startsX = x % stepX[comp][res] == 0 || (x == tileOriginX && (trx0 * scale * sx) % stepX[comp][res] != 0)
-            guard startsX, startsY else { return nil }
-            let ppxBand = grid.bandPrecinct.w << (res == 0 ? 0 : 1), ppyBand = grid.bandPrecinct.h << (res == 0 ? 0 : 1)
-            let px = EncoderPipeline.ceilDivIntegerOrigin(x, scale * sx) / ppxBand - grid.first.x
-            let py = EncoderPipeline.ceilDivIntegerOrigin(y, scale * sy) / ppyBand - grid.first.y
-            guard px >= 0, py >= 0, px < grid.count.x, py < grid.count.y else { return nil }
-            return (py, px)
+        /// Whether a precinct starts at `position` of one axis: at a multiple of its step, or at the tile origin when
+        /// the tile cuts its first precinct (B.12.1.3 conditions).
+        func startsPrecinct(_ position: Int, tileOrigin: Int, separation: Int, scale: Int, step: Int) -> Bool {
+            if position % step == 0 { return true }
+            guard position == tileOrigin else { return false }
+            let first = EncoderPipeline.ceilDivIntegerOrigin(EncoderPipeline.ceilDivIntegerOrigin(tileOrigin, separation), scale)
+            return (first * scale * separation) % step != 0
         }
-        func positions(_ steps: [Int], from origin: Int, to end: Int) -> [Int] {
-            // Every step is a candidate start, so the walk advances by their greatest common divisor.
+        /// The candidate positions of one axis. Every step is a candidate start, so the walk advances by their
+        /// greatest common divisor.
+        func positions(_ steps: [Int], from origin: Int, to end: Int) -> some Sequence<Int> {
             func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
             let step = max(1, steps.reduce(0, gcd))
-            var out: [Int] = [origin]
-            var value = origin - origin % step + step
-            while value < end { out.append(value); value += step }
-            return out
+            return sequence(first: origin) { position in
+                let next = position - position % step + step
+                return next < end ? next : nil
+            }
         }
-        let allComponents = Array(0..<components)
-        func steps(_ table: [[Int]], _ comps: [Int], _ resolutions: ClosedRange<Int>) -> [Int] {
-            comps.flatMap { comp in resolutions.map { table[comp][$0] } }
+        /// The packets of `candidates` by position on the reference grid, each precinct with all its layers; false
+        /// once `body` stops. A row where no precinct starts is not walked, so the packets keep pace with the walk.
+        func walkPositions(_ candidates: [(res: Int, comp: Int)]) throws -> Bool {
+            guard !candidates.isEmpty else { return true }
+            for y in positions(candidates.map { stepY[$0.comp][$0.res] }, from: tileOriginY, to: ty1) {
+                try Task.checkCancellation()
+                let row = candidates.filter { res, comp in
+                    startsPrecinct(y, tileOrigin: tileOriginY, separation: metadata.components[comp].subsamplingY,
+                                   scale: 1 << (componentLevels[comp] - res), step: stepY[comp][res])
+                }
+                guard !row.isEmpty else { continue }
+                for x in positions(row.map { stepX[$0.comp][$0.res] }, from: tileOriginX, to: tx1) {
+                    for (res, comp) in row {
+                        let scale = 1 << (componentLevels[comp] - res)
+                        let sx = metadata.components[comp].subsamplingX, sy = metadata.components[comp].subsamplingY
+                        guard startsPrecinct(x, tileOrigin: tileOriginX, separation: sx, scale: scale,
+                                             step: stepX[comp][res]) else { continue }
+                        let grid = grids[comp][res]
+                        let ppxBand = grid.bandPrecinct.w << (res == 0 ? 0 : 1), ppyBand = grid.bandPrecinct.h << (res == 0 ? 0 : 1)
+                        let px = EncoderPipeline.ceilDivIntegerOrigin(x, scale * sx) / ppxBand - grid.first.x
+                        let py = EncoderPipeline.ceilDivIntegerOrigin(y, scale * sy) / ppyBand - grid.first.y
+                        guard px >= 0, py >= 0, px < grid.count.x, py < grid.count.y else { continue }
+                        for layer in 0..<layers {
+                            guard try body((layer, res, comp, py, px)) else { return false }
+                        }
+                    }
+                }
+            }
+            return true
         }
         switch metadata.configuration.progressionOrder {
         case .lrcp:
-            for layer in 0..<layers { for res in 0...levels { for comp in 0..<components {
-                rasterPrecincts(comp, res) { py, px in sequence.append((layer, res, comp, py, px)) }
-            } } }
+            for layer in 0..<layers {
+                for (res, comp) in occupied { guard try rasterPrecincts(layer, res, comp) else { return } }
+            }
         case .rlcp:
-            for res in 0...levels { for layer in 0..<layers { for comp in 0..<components {
-                rasterPrecincts(comp, res) { py, px in sequence.append((layer, res, comp, py, px)) }
-            } } }
+            for res in 0...levels {
+                let level = occupied.filter { $0.res == res }
+                guard !level.isEmpty else { continue }
+                for layer in 0..<layers {
+                    for (_, comp) in level { guard try rasterPrecincts(layer, res, comp) else { return } }
+                }
+            }
         case .rpcl:
             for res in 0...levels {
-                for y in positions(steps(stepY, allComponents, res...res), from: tileOriginY, to: ty1) {
-                    for x in positions(steps(stepX, allComponents, res...res), from: tileOriginX, to: tx1) {
-                        for comp in 0..<components {
-                            if let p = precinctStarting(comp: comp, res: res, x: x, y: y) { for layer in 0..<layers { sequence.append((layer, res, comp, p.py, p.px)) } }
-                        }
-                    }
-                }
+                guard try walkPositions(occupied.filter { $0.res == res }) else { return }
             }
         case .pcrl:
-            for y in positions(steps(stepY, allComponents, 0...levels), from: tileOriginY, to: ty1) {
-                for x in positions(steps(stepX, allComponents, 0...levels), from: tileOriginX, to: tx1) {
-                    for comp in 0..<components { for res in 0...levels {
-                        if let p = precinctStarting(comp: comp, res: res, x: x, y: y) { for layer in 0..<layers { sequence.append((layer, res, comp, p.py, p.px)) } }
-                    } }
-                }
-            }
+            _ = try walkPositions(occupied.sorted { ($0.comp, $0.res) < ($1.comp, $1.res) })
         case .cprl:
             for comp in 0..<components {
-                for y in positions(steps(stepY, [comp], 0...levels), from: tileOriginY, to: ty1) {
-                    for x in positions(steps(stepX, [comp], 0...levels), from: tileOriginX, to: tx1) {
-                        for res in 0...levels {
-                            if let p = precinctStarting(comp: comp, res: res, x: x, y: y) { for layer in 0..<layers { sequence.append((layer, res, comp, p.py, p.px)) } }
-                        }
-                    }
-                }
+                guard try walkPositions(occupied.filter { $0.comp == comp }) else { return }
             }
         }
-        return sequence
     }
 
     /// Skips an SOP marker segment (FF91, length 4, Nsop) at a packet boundary when present (T.800 A.8.1).
@@ -2475,6 +2583,14 @@ struct DecoderPipeline: Sendable {
             return 6 + value5                         // 1111 XXXXX → 6-36
         }
         return 37 + Int(try reader.readBits(7))      // 1111 11111 XXXXXXX → 37-164
+    }
+
+    /// The HT block decoder reads the cleanup pass. The significance propagation and magnitude refinement passes that
+    /// may follow it, and the placeholder passes before it, signal a second length and need their own decoding
+    /// (ISO/IEC 15444-15), so a code-block with more than one pass is refused before its lengths are misread (#3741).
+    private static func refuseHTRefinement(passes: Int) throws {
+        guard passes > 1 else { return }
+        throw J2KError.notImplemented("HTJ2K code-block with \(passes) coding passes: refinement passes are not supported")
     }
 
     /// A code-block's tier-2 length state across packets (ISO/IEC 15444-1 B.10.7): `Lblock` and the codeword
@@ -2641,13 +2757,16 @@ struct DecoderPipeline: Sendable {
         // path — the caller is responsible for the IDWT routing
         // (multi-tile per-tile uses CPU IDWT, no batch needed).
     ) async throws -> [SubbandInfo] {
-        let isIrreversible: Bool
-        if case .irreversible97 = metadata.configuration.waveletFilter {
-            isIrreversible = true
-        } else {
-            isIrreversible = false
+        // The block coder, its style and the wavelet are those of the block's component (COC, else COD; #3444).
+        let configurations = metadata.configurationsByComponent
+        let componentIrreversible = configurations.map { configuration -> Bool in
+            if case .irreversible97 = configuration.waveletFilter { return true }
+            return false
         }
-        let useHT = metadata.configuration.useHTJ2K
+        let componentHT = configurations.map(\.useHTJ2K)
+        let componentOptions = configurations.map {
+            Self.decodeCodingOptions(for: $0, checksEntropyIntegrity: maxQualityLayer == nil)
+        }
 
         // v5.9 zero-copy fast-lane.
         //
@@ -2719,8 +2838,6 @@ struct DecoderPipeline: Sendable {
             // Each code block is independent (own MQ state + context models for EBCOT,
             // own MEL/VLC/MagSgn state for HTJ2K).
             let componentBitDepths = metadata.components.map { $0.bitDepth }
-            let decodeOptions = Self.decodeCodingOptions(for: metadata.configuration,
-                                                       checksEntropyIntegrity: maxQualityLayer == nil)
 
             // Parallel decode using structured concurrency.
             //
@@ -2760,7 +2877,7 @@ struct DecoderPipeline: Sendable {
                         try Task.checkCancellation()
                         var chunkResults: [(Int, [Int32], [Bool])] = []
                         // One scratch buffer per worker — reused across all blocks it takes
-                        let scratch = useHT ? nil : DecoderScratchBuffers()
+                        let scratch = componentHT.allSatisfy { $0 } ? nil : DecoderScratchBuffers()
                         while let position = cursor.next() {
                             let i = order[position]
                             try Task.checkCancellation()
@@ -2774,7 +2891,7 @@ struct DecoderPipeline: Sendable {
 
                             let coeffs: [Int32]
                             let htPartiallyRefined: [Bool]
-                            if useHT {
+                            if componentHT[block.componentIndex] {
                                 let htDecoder = HTBlockDecoder(
                                     width: block.width,
                                     height: block.height,
@@ -2809,8 +2926,8 @@ struct DecoderPipeline: Sendable {
                                 coeffs = try blockDecoder.decode(
                                     codeBlock: codeBlock,
                                     bitDepth: bitDepth,
-                                    options: decodeOptions,
-                                    irreversible: isIrreversible,
+                                    options: componentOptions[block.componentIndex],
+                                    irreversible: componentIrreversible[block.componentIndex],
                                     scratch: scratch
                                 )
                                 htPartiallyRefined = []
@@ -2864,8 +2981,6 @@ struct DecoderPipeline: Sendable {
             }
         } else {
             // Sequential path for small block counts
-            let decodeOptions = Self.decodeCodingOptions(for: metadata.configuration,
-                                                       checksEntropyIntegrity: maxQualityLayer == nil)
             for block in blocks {
                 try Task.checkCancellation()
                 let compInfo = metadata.components[block.componentIndex]
@@ -2873,7 +2988,7 @@ struct DecoderPipeline: Sendable {
                 let coeffs: [Int32]
                 let htMask: [Bool]
 
-                if useHT {
+                if componentHT[block.componentIndex] {
                     // HTJ2K path: use FBCOT block decoding.
                     let htDecoder = HTBlockDecoder(
                         width: block.width,
@@ -2908,8 +3023,8 @@ struct DecoderPipeline: Sendable {
                     coeffs = try decoder.decode(
                         codeBlock: codeBlock,
                         bitDepth: bitDepth,
-                        options: decodeOptions,
-                        irreversible: isIrreversible
+                        options: componentOptions[block.componentIndex],
+                        irreversible: componentIrreversible[block.componentIndex]
                     )
                     htMask = []
                 }
@@ -3004,20 +3119,12 @@ struct DecoderPipeline: Sendable {
         _ subbands: [SubbandInfo],
         metadata: CodestreamMetadata
     ) async throws -> [SubbandInfo] {
-        let levels = metadata.configuration.decompositionLevels
-
-        let isIrreversible: Bool
-        if case .irreversible97 = metadata.configuration.waveletFilter {
-            isIrreversible = true
-        } else {
-            isIrreversible = false
-        }
+        // Levels, wavelet, block coder and step sizes are those of the subband's component (#3444).
+        let configurations = metadata.configurationsByComponent
 
         // HTJ2K (FBCOT) outputs coefficients at natural scale, while standard
         // EBCOT uses bpno_plus_one (shifted left by 1) for irreversible 9/7.
         // The dequantization scale factor must account for this difference.
-        let useHTJ2K = metadata.configuration.useHTJ2K
-        let quantSteps = metadata.quantizationSteps  // capture value type for task isolation
 
         guard !subbands.isEmpty else { return [] }
         // Each subband is independent — process all in parallel.
@@ -3025,6 +3132,15 @@ struct DecoderPipeline: Sendable {
         try await withThrowingTaskGroup(of: (Int, SubbandInfo).self) { group in
             for (idx, info) in subbands.enumerated() {
                 group.addTask {
+                    let configuration = configurations[info.componentIndex]
+                    let levels = configuration.decompositionLevels
+                    let useHTJ2K = configuration.useHTJ2K
+                    let isIrreversible: Bool
+                    if case .irreversible97 = configuration.waveletFilter {
+                        isIrreversible = true
+                    } else {
+                        isIrreversible = false
+                    }
                     // QCD keys use resolution-level numbering (1=coarsest, NL=finest),
                     // but SubbandInfo.level uses decomposition-level numbering (NL=coarsest, 1=finest).
                     // Convert: resLevel = NL - decomLevel + 1
@@ -3035,7 +3151,7 @@ struct DecoderPipeline: Sendable {
                         let resLevel = levels - info.level + 1
                         key = "\(info.subband.rawValue)_\(resLevel)"
                     }
-                    let stepSize = quantSteps[key] ?? 1.0
+                    let stepSize = metadata.quantizationSteps(forComponent: info.componentIndex)[key] ?? 1.0
 
                     guard isIrreversible else {
                         // For reversible 5/3, step size is always 1 (no quantization).
@@ -3149,8 +3265,10 @@ struct DecoderPipeline: Sendable {
         tileOriginX: Int = 0,
         tileOriginY: Int = 0
     ) async throws -> [[Double]] {
-        let filter = metadata.configuration.waveletFilter
-        let levels = metadata.configuration.decompositionLevels
+        // Wavelet and decomposition levels are those of each component (COC, else COD; #3444). A partial-resolution
+        // decode of components with different numbers of levels was refused at tile extraction.
+        let configurations = metadata.configurationsByComponent
+        let partialResolutionLevel = partialResolutionLevel
 
         // v10.5.0 Stage B.2 — partial-resolution iDWT truncation.
         // When `partialResolutionLevel = r` is set (in [0, levels]),
@@ -3160,13 +3278,6 @@ struct DecoderPipeline: Sendable {
         // the inverse transform stops after producing the LL at
         // decomposition level (N - r). For r = 0, no iDWT runs;
         // the function returns the deepest LL directly.
-        let effectiveLevels: Int = {
-            if let r = partialResolutionLevel {
-                return min(max(r, 0), levels)
-            }
-            return levels
-        }()
-
         // Use the component count from the SIZ marker, not from the data.
         // Some components may have all-empty packets (e.g., aggressive rate
         // control). They should still produce zero-filled output.
@@ -3191,6 +3302,14 @@ struct DecoderPipeline: Sendable {
 
         let inverseTransformOneComponent: @Sendable (Int) async throws -> [Double] = { (compIdx: Int) async throws -> [Double] in
             try Task.checkCancellation()
+            let filter = configurations[compIdx].waveletFilter
+            let levels = configurations[compIdx].decompositionLevels
+            let effectiveLevels: Int = {
+                if let r = partialResolutionLevel {
+                    return min(max(r, 0), levels)
+                }
+                return levels
+            }()
             // Select filter for this component
             let componentFilter: J2KDWT1D.Filter
             if let kernelConfig = metadata.configuration.waveletKernelConfiguration {
@@ -3212,8 +3331,11 @@ struct DecoderPipeline: Sendable {
             if compSubbands.isEmpty {
                 // Component has no data (e.g., all code blocks were zeroed by
                 // rate control). Fill with neutral values so downstream stages
-                // (color transform, reconstruction) have the expected shape.
-                return [Double](repeating: 0.0, count: metadata.width * metadata.height)
+                // (color transform, reconstruction) have the expected shape, that of the reduced resolution included.
+                let size = CodestreamMetadata.rectangle(
+                    of: metadata.components[compIdx], x: tileOriginX, y: tileOriginY,
+                    width: metadata.width, height: metadata.height, halvings: levels - effectiveLevels)
+                return [Double](repeating: 0.0, count: size.width * size.height)
             }
 
             // Find LL subband.  When rate control truncates aggressively the
@@ -3309,10 +3431,9 @@ struct DecoderPipeline: Sendable {
             // For origin (0, 0) this reduces to ceil(compW / 2^d), which
             // is what the recursive `(pw + 1) / 2` gives — single-tile
             // and 32-aligned multi-tile decode are byte-identical.
-            let compW = metadata.width / metadata.components[compIdx].subsamplingX
-            let compH = metadata.height / metadata.components[compIdx].subsamplingY
-            let tcx0 = tileOriginX / metadata.components[compIdx].subsamplingX
-            let tcy0 = tileOriginY / metadata.components[compIdx].subsamplingY
+            let (compW, compH, tcx0, tcy0) = Self.componentTile(
+                metadata.components[compIdx], tileWidth: metadata.width, tileHeight: metadata.height,
+                tileOriginX: tileOriginX, tileOriginY: tileOriginY)
             var levelSizes: [(width: Int, height: Int)] = []
             for d in 0...levels {
                 let denom = 1 << d
@@ -3546,10 +3667,7 @@ struct DecoderPipeline: Sendable {
                 // dims/data-size corruption signature as the
                 // multi-tile composite bug. For a full decode
                 // effectiveLevels == levels and the prefix is the
-                // identity. Note the 9/7 multi-level inverse is not
-                // parity-aware (no canvas-origin handling) even for
-                // full decode — truncation neither adds nor removes
-                // that limitation.
+                // identity.
                 let truncatedSubbands97 = (effectiveLevels < levelSubbands.count)
                     ? Array(levelSubbands.prefix(effectiveLevels))
                     : levelSubbands
@@ -3559,6 +3677,13 @@ struct DecoderPipeline: Sendable {
 
                     for index in 0..<truncatedSubbands97.count {
                         let levelData = truncatedSubbands97[index]
+                        // Issue #3848: as in the 5/3 path, the canvas origin of the reconstructed level gives the
+                        // parity of the lifting; a tile may also have no sample at a deep level.
+                        let depth = levels - index - 1
+                        guard levelSizes[depth].width > 0, levelSizes[depth].height > 0 else {
+                            currentLL = Array(repeating: [], count: levelSizes[depth].height)
+                            continue
+                        }
                         let lh2D = to2DDoubleFromDoubles(levelData.lh, width: levelData.lhW, height: levelData.lhH)
                         let hl2D = to2DDoubleFromDoubles(levelData.hl, width: levelData.hlW, height: levelData.hlH)
                         let hh2D = to2DDoubleFromDoubles(levelData.hh, width: levelData.hhW, height: levelData.hhH)
@@ -3567,7 +3692,9 @@ struct DecoderPipeline: Sendable {
                             lh: lh2D,
                             hl: hl2D,
                             hh: hh2D,
-                            boundaryExtension: .symmetric
+                            boundaryExtension: .symmetric,
+                            originX: EncoderPipeline.ceilDivIntegerOrigin(tcx0, 1 << depth),
+                            originY: EncoderPipeline.ceilDivIntegerOrigin(tcy0, 1 << depth)
                         )
                     }
 
@@ -3833,7 +3960,7 @@ struct DecoderPipeline: Sendable {
         // Apply inverse RCT/ICT based on configuration
         // useReversibleTransform indicates MCT is enabled; waveletFilter determines RCT vs ICT
         if metadata.configuration.useReversibleTransform {
-            if case .reversible53 = metadata.configuration.waveletFilter {
+            if case .reversible53 = metadata.configuration(forComponent: 0).waveletFilter {
                 // Inverse RCT (lossless) — operate directly on Doubles to avoid conversion overhead
                 let transform = J2KColorTransform(configuration: J2KColorTransformConfiguration(mode: .reversible))
                 let (r, g, b) = try transform.inverseRCTDouble(
@@ -3890,7 +4017,8 @@ struct DecoderPipeline: Sendable {
         }
         let n = vDSP_Length(count)
 
-        if case .reversible53 = metadata.configuration.waveletFilter {
+        // The three transformed components share one wavelet (T.800 G.2, G.3): the first one's, from its COC or the COD.
+        if case .reversible53 = metadata.configuration(forComponent: 0).waveletFilter {
             // Inverse RCT (ISO 15444-1 G.2):
             //   G = Y - floor((Cb + Cr) / 4)   in-place in y
             //   R = Cr + G                      in-place in cr
@@ -3994,8 +4122,8 @@ struct DecoderPipeline: Sendable {
             // Annex J: the CBD depths describe the reconstructed components, the SIZ depths the coded ones.
             if let outputBitDepth = compInfo.outputBitDepth { compInfo.bitDepth = outputBitDepth }
             if let outputSigned = compInfo.outputSigned { compInfo.signed = outputSigned }
-            let width = effectiveWidth / compInfo.subsamplingX
-            let height = effectiveHeight / compInfo.subsamplingY
+            let (_, _, width, height) = metadata.imageRectangle(
+                of: compInfo, halvings: partialResolutionHalvings(metadata: metadata))
             let componentLowerBound: Int32
             let componentUpperBound: Int32
             if compInfo.signed {
@@ -4193,7 +4321,7 @@ public final class J2KPartialDecodeAccounting: @unchecked Sendable {
         _parsedTiles += 1
     }
 
-    func recordCachedTile(packetBytesPerLayer: [Int], lastLayer: Int) {
+    func recordCachedTile(packetBytesPerLayer: [Int], lastLayer: Int, totalLayers: Int) {
         var consumed = 0, skipped = 0
         for (layer, bytes) in packetBytesPerLayer.enumerated() {
             if layer <= lastLayer { consumed += bytes } else { skipped += bytes }
@@ -4202,7 +4330,7 @@ public final class J2KPartialDecodeAccounting: @unchecked Sendable {
         _consumedPacketBytes += consumed
         _skippedPacketBytes += skipped
         _decodedLayers = max(_decodedLayers, lastLayer + 1)
-        _totalLayers = max(_totalLayers, packetBytesPerLayer.count)
+        _totalLayers = max(_totalLayers, totalLayers)
         _reusedTiles += 1
     }
 
@@ -4243,8 +4371,10 @@ public final class J2KLayeredBlockCache: @unchecked Sendable {
     }
     struct Entry {
         let blocks: [DecoderPipeline.CodeBlockInfo]
-        /// Packet bytes (headers and bodies) of every layer of the tile.
+        /// Packet bytes (headers and bodies) of the layers of the tile, up to the last one with a packet.
         let packetBytesPerLayer: [Int]
+        /// Layers the coding style declares.
+        let totalLayers: Int
     }
     private let lock = NSLock()
     private var storage: [Key: Entry] = [:]
@@ -4264,12 +4394,9 @@ public final class J2KLayeredBlockCache: @unchecked Sendable {
     /// Packet bytes (headers and bodies) per quality layer over every cached tile; empty until a tile was parsed.
     public var bytesPerLayer: [Int] {
         lock.lock(); defer { lock.unlock() }
-        var totals: [Int] = []
+        var totals = [Int](repeating: 0, count: storage.values.map(\.totalLayers).max() ?? 0)
         for entry in storage.values {
-            for (layer, bytes) in entry.packetBytesPerLayer.enumerated() {
-                while totals.count <= layer { totals.append(0) }
-                totals[layer] += bytes
-            }
+            for (layer, bytes) in entry.packetBytesPerLayer.enumerated() { totals[layer] += bytes }
         }
         return totals
     }

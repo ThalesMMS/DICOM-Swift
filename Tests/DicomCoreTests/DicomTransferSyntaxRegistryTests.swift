@@ -61,7 +61,7 @@ final class DicomTransferSyntaxRegistryTests: XCTestCase {
         XCTAssertTrue(part2.isEncapsulated)
         XCTAssertEqual(part2.compression, .lossless)
         XCTAssertEqual(part2.decoderSupport, .bestEffort(
-            "Own DicomJPEG2000 Annex J decoder (frames as components): reversible dependency and SERM transformations, exact against Kakadu 8.4.1; wavelet-based collections are refused typed."
+            "Own DicomJPEG2000 Annex J decoder (frames as components): reversible dependency and SERM transformations, exact against Kakadu 8.4.1; reversible wavelet-based collections (5-3 and 9-7 kernels) decoded and checked against stored Kakadu 8.4.1 codestreams."
         ))
 
         let jpip = try XCTUnwrap(DicomTransferSyntaxRegistry.standard.entry(for: .jpipReferenced))

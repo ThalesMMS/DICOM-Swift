@@ -11,6 +11,7 @@
 import CryptoKit
 import Foundation
 @testable import DicomCore
+import DicomJPEG
 @testable import DicomJPEGXL
 import XCTest
 
@@ -287,6 +288,59 @@ final class JPEGXLRecompressionCodecTests: XCTestCase {
                 XCTAssertTrue("\(error)".contains("JPEG process"), "\(error)")
             }
         }
+    }
+
+    /// Issue #3438: the reconstructed frame of a `.111` object is decoded under the syntax of its own process.
+    func test_reconstructedJPEGFrame_isDecodedUnderTheSyntaxOfItsProcess() {
+        XCTAssertEqual(DicomJXLSwiftBackend.jpegTransferSyntax(forProcess: 0xC0), .jpegBaseline)
+        XCTAssertEqual(DicomJXLSwiftBackend.jpegTransferSyntax(forProcess: 0xC1), .jpegExtended)
+        XCTAssertEqual(DicomJXLSwiftBackend.jpegTransferSyntax(forProcess: 0xC2), .jpegFullProgression)
+        XCTAssertNil(DicomJXLSwiftBackend.jpegTransferSyntax(forProcess: 0xC3))
+        XCTAssertNil(DicomJXLSwiftBackend.jpegTransferSyntax(forProcess: 0xC9))
+    }
+
+    /// Issue #3434: the retired progressive syntaxes (.53, .55) are sources of `.111` as `.50`/`.51` are; the
+    /// arithmetic-coded ones (.52, .54, .56) have no reconstruction data in JPEG XL and stay unrouted.
+    func test_retiredProgressiveSyntaxes_recompressByteExactAndDecodeToTheSamePixels() async throws {
+        let (width, height) = (40, 24)
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        for index in pixels.indices { pixels[index] = UInt8(truncatingIfNeeded: index * 5 + index / width * 3) }
+        let image = try JLIImage(width: width, height: height, pixelFormat: .uint8, colorModel: .grayscale, data: pixels)
+        let configuration = JLIEncoderConfiguration(quality: 90, chromaSubsampling: .yuv444, colorSpace: .yCbCr, progressive: true,
+                                                    restartInterval: 0, optimiseHuffman: true, adaptiveQuantization: false,
+                                                    perceptualQuantTables: false)
+        let jpeg = Data(try JLIEncoder().encode(image, configuration: configuration))
+        XCTAssertEqual(DicomJXLSwiftBackend.jpegProcess(of: jpeg), 0xC2)
+        let transcoder = DicomTranscoder()
+        let environment = Self.experimental.merging(["DICOM_JPEGSWIFT_MODE": "preferred"]) { $1 }
+        for syntax: DicomTransferSyntax in [.jpegSpectralSelection, .jpegFullProgression] {
+            let source = try Self.file(frames: [jpeg], syntax: syntax, width: width, height: height, channels: 1, lossy: nil)
+            let recompressed = try await transcoder.transcode(source, to: Self.recompression, intent: .reversible, environment: environment)
+            let decoder = try DCMDecoder(data: recompressed)
+            XCTAssertEqual(decoder.info(for: .transferSyntaxUID), Self.recompression.rawValue, syntax.rawValue)
+            XCTAssertEqual(decoder.info(for: .sopInstanceUID), "2.25.23340001", syntax.rawValue)
+            let fragment = try decoder.makeEncapsulatedPixelFrameReader().frameData(at: 0)
+            let reconstructed = try await DicomJXLSwiftBackend().reconstructJPEG(fragment)
+            XCTAssertEqual(reconstructed, jpeg, syntax.rawValue)
+            let fromJPEG = try await transcoder.transcode(source, to: .explicitVRLittleEndian, intent: .reversible, environment: environment)
+            let fromJXL = try await transcoder.transcode(recompressed, to: .explicitVRLittleEndian, intent: .reversible, environment: environment)
+            XCTAssertEqual(try XCTUnwrap(try DCMDecoder(data: fromJXL).getAllFrames()?.map(\.data)),
+                           try XCTUnwrap(try DCMDecoder(data: fromJPEG).getAllFrames()?.map(\.data)), syntax.rawValue)
+        }
+        // A sequential frame under a progressive syntax is refused, as the reverse is.
+        let sequential = try await Self.baselineJPEG(width: 16, height: 16, channels: 1, seed: 3)
+        let mislabelled = try Self.file(frames: [sequential], syntax: .jpegFullProgression, width: 16, height: 16, channels: 1, lossy: nil)
+        do {
+            _ = try await transcoder.transcode(mislabelled, to: Self.recompression, intent: .reversible, environment: environment)
+            XCTFail("SOF0 must not be accepted under a progressive syntax")
+        } catch {
+            XCTAssertTrue("\(error)".contains("JPEG process"), "\(error)")
+        }
+        let arithmetic = try Self.file(frames: [jpeg], syntax: .jpegFullProgressionArithmetic, width: width, height: height, channels: 1, lossy: nil)
+        do {
+            _ = try await transcoder.transcode(arithmetic, to: Self.recompression, intent: .reversible, environment: environment)
+            XCTFail("an arithmetic-coded source has no JPEG XL reconstruction route")
+        } catch {}
     }
 
     /// PR #3264 review: a `.112` frame carrying `jbrd` data and a non-identity JPEG XL orientation is refused by the

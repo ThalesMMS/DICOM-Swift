@@ -152,7 +152,7 @@
       "source": "kdu_compress and kdu_expand demo executables from Kakadu (8.4.1 qualified), discovered through PATH, /opt/homebrew/bin, or /usr/local/bin; run out of process as test tools only, never linked or redistributed.",
       "phiStatus": "Tool dependency only; generated codestreams use synthetic pixel buffers.",
       "expectedMetadata": "Not applicable.",
-      "expectedPixelBehavior": "Own JPEG 2000 Part 2 .92 collections decode exactly with kdu_expand and 8-bit .93 within one code value of the own decoder; Kakadu dependency and SERM collections decode exactly with the own codec, Kakadu 8-bit irreversible matrices within two code values of kdu_expand.",
+      "expectedPixelBehavior": "Own JPEG 2000 Part 2 .92 collections decode exactly with kdu_expand and 8-bit .93 within one code value of the own decoder; Kakadu dependency and SERM collections decode exactly with the own codec, Kakadu 8-bit irreversible matrices within two code values of kdu_expand. The wavelet-based collection tests of #3396 (Kakadu DWT stages decoded exactly, 8-bit 9-7 within two code values, hand-assembled 5-3 collections decoded exactly by kdu_expand) are written and have not been run yet.",
       "testCoverage": [
         "Tests/DicomCoreTests/JPEG2000Part2InteropTests.swift"
       ],

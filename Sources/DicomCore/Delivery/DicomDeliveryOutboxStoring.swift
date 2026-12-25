@@ -41,6 +41,9 @@ public protocol DicomDeliveryOutboxStoring: Sendable {
     func cancel(deliveryID: String) async throws
     func requeueDeadLetter(deliveryID: String, now: Date) async throws
     func releaseExpiredLeases(now: Date) async throws
+    /// Extends the lease of a send in progress, also past its expiry. A row that `leaseOwner` no longer leases stays as
+    /// it is.
+    func renewLease(deliveryID: String, leaseOwner: String, until: Date) async throws
     func isDelivered(destinationID: String, idempotencyKey: String) async throws -> Bool
     func fetch(states: Set<DicomDeliveryState>) async throws -> [DicomDeliveryItem]
     func counts() async throws -> [DicomDeliveryState: Int]
@@ -48,7 +51,9 @@ public protocol DicomDeliveryOutboxStoring: Sendable {
 }
 
 public enum DicomDeliverySettlement: Sendable {
-    case complete(DicomDeliveryReceipt, retry: DicomDeliveryItem?)
+    /// `derived` holds new items for the objects of a partial receipt the peer refused: one to retry and one in
+    /// dead letter.
+    case complete(DicomDeliveryReceipt, derived: [DicomDeliveryItem])
     case fail(DicomDeliveryErrorClass, String, retryAt: Date?)
     case cancel
     /// Same terminal cancellation, with a durable policy reason; error classes are unchanged.
@@ -265,10 +270,11 @@ public actor DicomInMemoryDeliveryOutbox: DicomDeliveryOutboxStoring {
         guard item.state != .cancelled && item.state != .delivered else { return }
         var children: [DicomDeliveryItem] = []
         switch settlement {
-        case .complete(let receipt, let retry):
+        case .complete(let receipt, let derived):
             item.state = .delivered
             item.receipt = receipt
-            if let retry { try validate([retry]); children = [retry] }
+            try validate(derived)
+            children = derived
         case .fail(let errorClass, let message, let retryAt):
             item.state = errorClass == .cancelled ? .cancelled :
                 retryAt == nil ? .deadLetter : errorClass == .uncertain ? .uncertain : .retryWait
@@ -288,7 +294,7 @@ public actor DicomInMemoryDeliveryOutbox: DicomDeliveryOutboxStoring {
     public func complete(deliveryID: String, receipt: DicomDeliveryReceipt) throws {
         let lock = try transaction()
         defer { lock?.unlock() }
-        try apply(row(deliveryID), .complete(receipt, retry: nil))
+        try apply(row(deliveryID), .complete(receipt, derived: []))
     }
     public func fail(deliveryID: String, errorClass: DicomDeliveryErrorClass, message: String,
                      retryAt: Date?) throws {
@@ -333,6 +339,13 @@ public actor DicomInMemoryDeliveryOutbox: DicomDeliveryOutboxStoring {
             return item
         }
         if !changed.isEmpty { try persist(changed) }
+    }
+    public func renewLease(deliveryID: String, leaseOwner: String, until: Date) throws {
+        let lock = try transaction()
+        defer { lock?.unlock() }
+        guard var item = rows[deliveryID], item.state == .leased, item.leaseOwner == leaseOwner else { return }
+        item.leaseUntil = until
+        try persist([item])
     }
     public func isDelivered(destinationID: String, idempotencyKey: String) throws -> Bool {
         let lock = try transaction()
@@ -383,6 +396,9 @@ public struct DicomJSONLDeliveryOutbox: DicomDeliveryOutboxStoring {
         try await store.requeueDeadLetter(deliveryID: deliveryID, now: now)
     }
     public func releaseExpiredLeases(now: Date) async throws { try await store.releaseExpiredLeases(now: now) }
+    public func renewLease(deliveryID: String, leaseOwner: String, until: Date) async throws {
+        try await store.renewLease(deliveryID: deliveryID, leaseOwner: leaseOwner, until: until)
+    }
     public func isDelivered(destinationID: String, idempotencyKey: String) async throws -> Bool {
         try await store.isDelivered(destinationID: destinationID, idempotencyKey: idempotencyKey)
     }

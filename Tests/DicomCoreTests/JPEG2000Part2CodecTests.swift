@@ -186,7 +186,7 @@ final class JPEG2000Part2CodecTests: XCTestCase {
     /// Inserts Annex J marker segments (T.801 layout; `legacyLayout` uses the pre-#3246 Isis codes and Rsiz bit) into a
     /// Part 1 codestream: CBD, MCT transformation array (float32 or int32; a dependency array when `xmcc` is 0, a
     /// decorrelation array otherwise), MCT offsets (int32), one MCC collection with `xmcc` (T.801 Table A.36: 0
-    /// dependency, 1 decorrelation, 3 wavelet-based) and one MCO stage.
+    /// dependency, 1 decorrelation) and one MCO stage.
     private static func annexJ(_ codestream: Data, matrix: [Double], integerMatrix: Bool, offsets: [Int32], inputs: [Int], outputs: [Int],
                                outputDepth: Int, outputSigned: Bool, reversible: Bool, xmcc: UInt8 = 1,
                                legacyLayout: Bool = false) -> Data {
@@ -604,7 +604,7 @@ final class JPEG2000Part2CodecTests: XCTestCase {
     }
 
     /// Part 2 syntax rules refuse irreversible intents under .92, colour frames, partial decodes and Part 1
-    /// codestreams, and unsupported or malformed transformations (wavelet-based, non-SERM) fail typed.
+    /// codestreams, and malformed transformations (non-SERM, divisors, missing arrays) fail typed.
     func test_syntaxRulesRefuseWrongCapabilitiesIntentsAndUnsupportedTransformsTyped() async throws {
         guard Self.opjAvailable() else { throw XCTSkip("OpenJPEG CLI tools are not installed at /opt/homebrew/bin") }
         let directory = try Self.temporaryDirectory("part2-rules")
@@ -658,23 +658,10 @@ final class JPEG2000Part2CodecTests: XCTestCase {
         XCTAssertTrue(try DicomInstanceValidator.validate(plainFile).diagnostics.contains { $0.code == .codestreamProfileMismatch })
         let conformantFile = try Self.file(frames: [collection], syntax: Self.lossless, width: width, height: height, precision: precision, signed: false)
         XCTAssertFalse(try DicomInstanceValidator.validate(conformantFile).diagnostics.contains { $0.code == .codestreamProfileMismatch })
-        // Unsupported transformations are refused typed: a wavelet-based collection and a dependency array.
+        // Wavelet-based collections are decoded since #3396 (JPEG2000Part2WaveletTests).
         let shift = 1 << (precision - 1)
         let differences = (0..<3).map { c in (0..<(width * height)).map { i in (frames[c][i] - shift) - (c == 0 ? 0 : frames[c - 1][i] - shift) } }
         let coded = try Self.opjEncode(planes: differences, width: width, height: height, precision: precision + 1, signed: true, directory: directory, name: "diff")
-        let wavelet = Self.annexJ(coded, matrix: [1, 0, 0, 1, 1, 0, 1, 1, 1], integerMatrix: true, offsets: [Int32(shift), Int32(shift), Int32(shift)],
-                                  inputs: [0, 1, 2], outputs: [0, 1, 2], outputDepth: precision, outputSigned: false, reversible: true, xmcc: 3)
-        do {
-            _ = try await backend.decodeCollection(wavelet, transferSyntaxUID: Self.lossless.rawValue)
-            XCTFail("wavelet-based collections are not implemented")
-        } catch let error as DicomJ2KSwiftBackendError {
-            guard case .unsupportedShape(_, let reason) = error else { return XCTFail("\(error)") }
-            XCTAssertTrue(reason.contains("wavelet-based"), reason)
-        }
-        let waveletFile = try Self.file(frames: [wavelet], syntax: Self.lossless, width: width, height: height, precision: precision, signed: false)
-        let waveletReport = try DicomInstanceValidator.validate(waveletFile)
-        XCTAssertTrue(waveletReport.diagnostics.contains { $0.code == .codestreamRuleUnavailable }, "\(waveletReport.diagnostics.map(\.code))")
-        XCTAssertFalse(waveletReport.diagnostics.contains { $0.code == .codestreamProfileMismatch }, "PS3.5 permits wavelet-based collections")
         // Malformed markers fail typed: a singular matrix, a missing array, a wrong CBD count, a truncated collection.
         let singular = Self.annexJ(coded, matrix: [1, 1, 0, 1, 1, 0, 0, 0, 1], integerMatrix: true, offsets: [Int32(shift), Int32(shift), Int32(shift)],
                                    inputs: [0, 1, 2], outputs: [0, 1, 2], outputDepth: precision, outputSigned: false, reversible: true, legacyLayout: true)

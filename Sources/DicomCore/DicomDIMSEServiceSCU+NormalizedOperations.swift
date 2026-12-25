@@ -102,6 +102,9 @@ extension DicomDIMSEServiceSCU {
         let reader = DicomDIMSEMessageReader()
         let response = try readCommand(using: transport, association: association, reader: reader)
         try expect(response, commandField: DicomDIMSECommandField.nSetRSP)
+        if response.status == 0x0110, response.errorID == 0xA710 {
+            throw DicomPerformedProcedureStepClosedError(errorComment: response.errorComment)
+        }
         try validateSuccessOrWarningStatus(response)
         let result = operationResult(from: response)
         progress?(.completed(operation: operation, status: result.status))
@@ -340,7 +343,8 @@ extension DicomDIMSEServiceSCU {
             if job.printScope == .filmSession,
                let config = capabilities.printerConfiguration?.configuration(for: meta),
                let maximum = config.int(for: 0x2010_0154), films.count > maximum {
-                throw DicomPrintManagementError.limitExceeded("Maximum Collated Films")
+                throw DicomPrintManagementError.limitExceeded(
+                    .collatedFilms(requested: films.count, limit: maximum))
             }
             try checkpoint()
             let session = try exchange.request(.create, sop: DicomNetworkUID.basicFilmSessionSOPClass,
@@ -396,7 +400,7 @@ extension DicomDIMSEServiceSCU {
                     var data = image.dataSet(for: contexts.resolvedMode)
                     let allowedSize = capabilities.printerConfiguration?.requestedImageSizeAllowed(filmBox: film.filmBox, metaSOPClassUID: meta)
                     if let size = image.requestedImageSize, allowedSize == true || (allowedSize == nil && image.forceRequestedImageSize) {
-                        data = DicomDataSet(elements: data.elements + [DicomDataElement(tag: 0x2020_0030, vr: .DS, value: .strings([String(size)]))])
+                        data = DicomDataSet(elements: data.elements + [DicomDataElement(tag: 0x2020_0030, vr: .DS, value: .floats([size]))])
                     }
                     if let behavior = image.requestedDecimateCropBehavior,
                        capabilities.printerConfiguration?.configuration(for: meta)?.string(for: 0x2020_00A2)?.hasPrefix("DEF ") == true {
@@ -419,7 +423,7 @@ extension DicomDIMSEServiceSCU {
                         if reply.status == 0x0107 || reply.status == 0x0116 {
                             throw DicomPrintManagementError.annotationIgnored(position: annotation.position, status: reply.status)
                         }
-                    } catch let DicomNetworkError.dimseStatusFailure(status) {
+                    } catch let DicomNetworkError.dimseStatusFailure(status, _) {
                         throw DicomPrintManagementError.annotationSetFailed(position: annotation.position, status: status)
                     }
                 }
@@ -453,6 +457,10 @@ extension DicomDIMSEServiceSCU {
             result.state = .failed
             for index in result.filmResults.indices where result.filmResults[index].state != .accepted && result.filmResults[index].state != .done {
                 result.filmResults[index].state = .failed; result.filmResults[index].failureDescription = error.localizedDescription
+                result.filmResults[index].failure = error as? DicomPrintManagementError
+            }
+            for index in result.filmResults.indices where result.filmResults[index].state != .done {
+                result.filmResults[index].cause = .init(error: Self.failureAfterPrintRequest(error))
             }
             if job.cleanup { cleanup() }
         }
@@ -517,6 +525,13 @@ extension DicomDIMSEServiceSCU {
 }
 
 extension DicomDIMSEServiceSCU {
+    /// What `performWithResilience` makes of an error met once print requests were sent, for the ones a batch keeps.
+    private static func failureAfterPrintRequest(_ error: any Error) -> any Error {
+        if isLocalRequestFailure(error) { return error }
+        if case .dimseStatusFailure? = error as? DicomNetworkError { return error }
+        return DicomNetworkError.outcomeUncertain(DicomDIMSEOperation.printManagement.rawValue)
+    }
+
     public func sendPrintBatch(_ batch: DicomPrintBatch,
                                progress: ((DicomDIMSEProgress) -> Void)? = nil) throws -> DicomPrintBatchResult {
         var result = DicomPrintBatchResult()
@@ -528,7 +543,8 @@ extension DicomDIMSEServiceSCU {
                 result.results.append(sent); result.films += sent.filmResults
             } catch {
                 result.films += job.effectiveFilms.map {
-                    DicomPrintFilmResult(id: $0.id, state: .failed, failureDescription: error.localizedDescription)
+                    DicomPrintFilmResult(id: $0.id, state: .failed, failureDescription: error.localizedDescription,
+                                         failure: error as? DicomPrintManagementError, cause: .init(error: error))
                 }
             }
         }

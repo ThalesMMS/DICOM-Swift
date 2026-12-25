@@ -55,6 +55,11 @@ extension DCMDecoder {
     }
 
     func makePixelDataDescriptorUnsafe() -> DicomPixelDataDescriptor? {
+        makePixelDataDescriptorUnsafe(numberOfFrames: max(1, nImages))
+    }
+
+    /// The layout of the first `frames` native frames; nil when the file ends before they do.
+    func makePixelDataDescriptorUnsafe(numberOfFrames frames: Int) -> DicomPixelDataDescriptor? {
         guard dicomFound,
               !compressedImage,
               offset >= 0 else {
@@ -63,7 +68,6 @@ extension DCMDecoder {
 
         let rows = height
         let columns = width
-        let frames = max(1, nImages)
         let bitsAllocated = bitDepth
         let bitsStored = intValue(for: DicomTag.bitsStored.rawValue) ?? bitsAllocated
         let highBit = DicomHighBit.effective(declared: intValue(for: DicomTag.highBit.rawValue), bitsStored: bitsStored)

@@ -67,6 +67,9 @@ public struct DicomAccessContext: Equatable, Sendable {
     public var peerAddress: String?
     public var peerPort: UInt16?
     public var transportSecured: Bool
+    /// What the TLS handshake of a DIMSE association settled, with the certificates the caller presented; nil
+    /// without TLS and for the other protocols (issue #3414).
+    public var tlsSession: DicomTLSSession?
     public var `protocol`: AccessProtocol
     public var requestID: String
     public var at: Date

@@ -104,8 +104,10 @@ extension DicomIngestCoordinator {
         try await registrar.promote(canonical: canonical, conflict: conflict)
         try await mark(&entry, .registered, .done)
         await registrar.gate.endPromotion()
-        DicomConflictRetention.enforce(in: conflict.path.deletingLastPathComponent(),
-                                      preserving: [conflict.path], fileSystem: fileSystem)
+        if !registrar.retainsConflicts {
+            DicomConflictRetention.enforce(in: conflict.path.deletingLastPathComponent(),
+                                          preserving: [conflict.path], fileSystem: fileSystem)
+        }
         return .init(record: canonical.replacingContent(with: conflict), classification: .new, durability: achieved)
     }
 }

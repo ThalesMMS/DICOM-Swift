@@ -35,6 +35,7 @@ public enum DicomVideoFrameDecoder {
     /// Compressed samples are submitted in decode order; output is returned in presentation order.
     public static func decode(_ video: DicomVideo, maximumOutputBytes: Int = 256 * 1024 * 1024) async throws -> [DicomVideoDecodedFrame] {
         try Task.checkCancellation()
+        let video = try DicomVideoRemuxer.unwrappingTransportStream(video)
         let timeline = try DicomVideoTimeline(video: video)
         try qualify(timeline)
         let description = timeline.description
@@ -109,14 +110,13 @@ public enum DicomVideoFrameDecoder {
     }
 
     static func formatDescription(_ d: DicomVideoStreamDescription) throws -> CMVideoFormatDescription {
-        func parameter(_ type: Int) throws -> Data {
-            guard let value = d.nalUnits.first(where: { $0.type == type }) else { throw DicomVideoAppleError.incompleteOutput }
-            return value.payload
-        }
+        let units = d.nalUnits.map { (type: $0.type, data: $0.payload) }
         if d.codec == .h264 {
-            return try DicomVideoRemuxer.h264FormatDescription(sps: parameter(7), pps: parameter(8))
+            return try DicomVideoRemuxer.h264FormatDescription(
+                parameterSets: DicomVideoRemuxer.parameterSets(ofTypes: [7, 8], codec: .h264, in: units))
         }
-        return try DicomVideoRemuxer.hevcFormatDescription(vps: parameter(32), sps: parameter(33), pps: parameter(34))
+        return try DicomVideoRemuxer.hevcFormatDescription(
+            parameterSets: DicomVideoRemuxer.parameterSets(ofTypes: [32, 33, 34], codec: .hevc, in: units))
     }
 
     private final class Collector: @unchecked Sendable {

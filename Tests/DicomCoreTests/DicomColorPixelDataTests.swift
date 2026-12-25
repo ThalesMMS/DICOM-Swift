@@ -614,6 +614,44 @@ final class DicomColorPixelDataTests: XCTestCase {
         }
     }
 
+    /// Issue #3812: a palette whose descriptor says 8 bits per entry and whose tables give each entry a 16-bit word,
+    /// in the low byte or in the high one, has the colours of the same palette with one byte per entry.
+    func test_eightBitPaletteEntriesInWords_giveTheColoursOfTheCompactTables() throws {
+        enum Layout: CaseIterable { case compact, lowByte, highByte }
+        let channels: [(Int, (Int) -> UInt8)] = [
+            (0x0028_1201, { UInt8($0) }), (0x0028_1202, { UInt8(255 - $0) }), (0x0028_1203, { UInt8($0 * 7 % 256) })
+        ]
+        // An odd number of entries: the compact tables end with a pad byte.
+        for entries in [256, 255, 3, 1] {
+            let expected = Data((0..<256).flatMap { index in channels.map { $0.1(min(index, entries - 1)) } })
+            for transferSyntax in [DicomTransferSyntax.explicitVRLittleEndian, .implicitVRLittleEndian, .explicitVRBigEndian] {
+                for layout in Layout.allCases {
+                    func number(_ tag: DicomTag, _ value: UInt) -> DicomDataElement {
+                        DicomDataElement(tag: tag.rawValue, vr: .US, value: .unsignedIntegers([value]))
+                    }
+                    var dataSet = DicomDataSet(elements: [
+                        number(.samplesPerPixel, 1), number(.rows, 16), number(.columns, 16), number(.bitsAllocated, 8),
+                        number(.bitsStored, 8), number(.highBit, 7), number(.pixelRepresentation, 0),
+                        DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings(["PALETTE COLOR"])),
+                        DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(Data((0..<256).map { UInt8($0) })))
+                    ])
+                    for (tag, entry) in channels {
+                        dataSet.set(DicomDataElement(tag: tag - 0x100, vr: .US, value: .unsignedIntegers([UInt(entries), 0, 8])))
+                        let table = (0..<entries).flatMap { index -> [UInt8] in
+                            let value = entry(index)
+                            guard layout != .compact else { return [value] }
+                            return (layout == .lowByte) == (transferSyntax == .explicitVRBigEndian) ? [0, value] : [value, 0]
+                        }
+                        dataSet.set(DicomDataElement(tag: tag, vr: .OW, value: .bytes(Data(table))))
+                    }
+                    let file = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: transferSyntax))
+                    XCTAssertEqual(try DCMDecoder(data: file).displayRGBPixelBuffer().rgbData, expected,
+                                   "\(entries) entries, \(transferSyntax), \(layout)")
+                }
+            }
+        }
+    }
+
     private func makeTemporaryDICOM(
         photometricInterpretation: String,
         samplesPerPixel: UInt16,

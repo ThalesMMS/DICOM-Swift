@@ -37,34 +37,56 @@ public struct DicomSpecificCharacterSet: Equatable, Hashable, Sendable {
         normalizedTerms.contains { $0.hasPrefix("ISO 2022") }
     }
 
-    package func decode(_ data: Data, vr: DicomVR = .LO) -> String {
+    /// `fallback` is the set that the caller expects of text without a declared set, or not valid in it. It is tried
+    /// after UTF-8, which text of another set is hardly ever valid in, and before Latin-1, which reads anything.
+    package func decode(_ data: Data, vr: DicomVR = .LO, fallback: DicomSpecificCharacterSet? = nil) -> String {
         guard !data.isEmpty else { return "" }
         if let value = try? decodeValidated(data, vr: vr) { return normalize(value) }
-        // A PN whose first group designates a repertoire (a Korean or Japanese name written there) is refused by
-        // validated reads; its characters are still those the declared ISO 2022 repertoires give.
-        if vr == .PN, usesISO2022,
-           let value = try? DicomISO2022Codec(terms: normalizedTerms).decode(data, vr: vr, escapesInAlphabeticGroup: true) {
-            return normalize(value)
-        }
-        for encoding in decodingCandidates {
-            if let value = String(data: data, encoding: encoding) {
-                return normalize(value)
-            }
-        }
+        // A PN whose first group designates a repertoire (a Korean or Japanese name written there), and a value that
+        // does not return to the initial repertoire before a delimiter or its end (issue #3389), are refused by
+        // validated reads; their characters are still those the declared ISO 2022 repertoires give.
+        if let value = decodeTolerant(data, vr: vr) { return normalize(value) }
+        if let value = decodeCandidates(data, vr: vr, fallback: fallback) { return normalize(value) }
         return normalize(String(decoding: data, as: UTF8.self))
     }
 
     /// Decodes a text VR whose whitespace is part of the value. The caller is
     /// responsible for removing the single DICOM padding byte, if present.
-    package func decodePreservingWhitespace(_ data: Data, vr: DicomVR = .UT) -> String {
+    package func decodePreservingWhitespace(_ data: Data, vr: DicomVR = .UT,
+                                            fallback: DicomSpecificCharacterSet? = nil) -> String {
         guard !data.isEmpty else { return "" }
         if let value = try? decodeValidated(data, vr: vr) { return value }
-        for encoding in decodingCandidates {
-            if let value = String(data: data, encoding: encoding) {
-                return value.precomposedStringWithCanonicalMapping
-            }
+        if let value = decodeTolerant(data, vr: vr) { return value }
+        if let value = decodeCandidates(data, vr: vr, fallback: fallback) {
+            return value.precomposedStringWithCanonicalMapping
         }
         return String(decoding: data, as: UTF8.self).precomposedStringWithCanonicalMapping
+    }
+
+    /// The first reading of text that is not valid in the declared set.
+    private func decodeCandidates(_ data: Data, vr: DicomVR, fallback: DicomSpecificCharacterSet?) -> String? {
+        for encoding in decodingCandidates {
+            if encoding == .isoLatin1, primaryEncoding != .isoLatin1, let value = fallback?.decodeAsFallback(data, vr: vr) {
+                return value
+            }
+            if let value = String(data: data, encoding: encoding) { return value }
+        }
+        return nil
+    }
+
+    private func decodeAsFallback(_ data: Data, vr: DicomVR) -> String? {
+        if let value = try? decodeValidated(data, vr: vr) { return value }
+        // Korean has no term without code extensions; text without escape sequences is in the EUC form.
+        guard normalizedTerms.contains("ISO_IR 149") || normalizedTerms.contains("ISO 2022 IR 149") else { return nil }
+        return String(data: data, encoding: Self.coreFoundationEncoding(.EUC_KR))
+    }
+
+    /// The compatibility decoding of an ISO 2022 value that a validated read refuses, nil when the declared
+    /// repertoires still cannot read it.
+    private func decodeTolerant(_ data: Data, vr: DicomVR) -> String? {
+        guard usesISO2022 else { return nil }
+        return try? DicomISO2022Codec(terms: normalizedTerms)
+            .decode(data, vr: vr, escapesInAlphabeticGroup: true, toleratesUnreturnedRepertoire: true)
     }
 
     package func encode(_ value: String) -> Data? {
@@ -76,9 +98,11 @@ public struct DicomSpecificCharacterSet: Equatable, Hashable, Sendable {
         try decodeValidated(data, vr: .UT)
     }
 
-    package func decodeValidated(_ data: Data, vr: DicomVR) throws -> String {
+    /// `toleratesUnreturnedRepertoire` is the recovery of issue #3389; a validated read leaves it off.
+    package func decodeValidated(_ data: Data, vr: DicomVR, toleratesUnreturnedRepertoire: Bool = false) throws -> String {
         if usesISO2022 || normalizedTerms == ["ISO_IR 13"] {
-            return try DicomISO2022Codec(terms: normalizedTerms).decode(data, vr: vr)
+            return try DicomISO2022Codec(terms: normalizedTerms)
+                .decode(data, vr: vr, toleratesUnreturnedRepertoire: toleratesUnreturnedRepertoire)
         }
         let encoding = try validatedEncoding()
         if data.contains(0x1B) || (encoding == .ascii && data.contains(where: { $0 >= 0x80 })) {

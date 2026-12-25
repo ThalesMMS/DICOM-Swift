@@ -316,12 +316,10 @@ public struct J2KEncodingConfiguration: Sendable {
 
     /// Configuration for Part 2 variable DC offset.
     ///
-    /// When enabled, the encoder computes and removes per-component DC offset
-    /// before wavelet transform and quantization, improving compression
-    /// efficiency for images with non-zero mean values.
-    ///
-    /// The offset values are signaled in DCO marker segments (0xFF5C) in the
-    /// codestream, and restored during decoding.
+    /// The encoder does not implement it: it neither removes the offsets from the
+    /// samples nor writes the DCO marker segment (0xFF5C) that signals them, so an
+    /// enabled configuration is refused with ``J2KError/notImplemented(_:)``.
+    /// Decoding a codestream that has the segment does not depend on this.
     ///
     /// - Default: `.disabled` (Part 1 compatible behavior)
     public var dcOffsetConfiguration: J2KDCOffsetConfiguration
@@ -342,11 +340,9 @@ public struct J2KEncodingConfiguration: Sendable {
 
     /// Configuration for Part 2 arbitrary wavelet kernels.
     ///
-    /// Specifies the wavelet kernel to use for the transform. When set to
-    /// `.standard`, uses the standard Part 1 wavelets (5/3 or 9/7 based on
-    /// the `lossless` setting). When set to `.arbitrary`, allows selection
-    /// of custom wavelet kernels from the kernel library or user-defined
-    /// kernels.
+    /// The encoder accepts only `.standard`, the Part 1 wavelets (5/3 or 9/7
+    /// based on the `lossless` setting), and refuses the other cases with a
+    /// typed error.
     ///
     /// - Default: `.standard` (Part 1 compatible wavelets)
     public var waveletKernelConfiguration: J2KWaveletKernelConfiguration
@@ -741,7 +737,8 @@ public enum J2KWaveletKernelConfiguration: Sendable, Equatable {
     /// Use an arbitrary wavelet kernel from the kernel library.
     ///
     /// Allows selection of custom wavelet kernels such as Haar, Daubechies,
-    /// or user-defined kernels. Requires Part 2 decoder support.
+    /// or user-defined kernels. ``J2KEncoder`` refuses it: it writes no marker
+    /// segment that names the kernel, so no decoder could undo the transform.
     ///
     /// - Parameter kernel: The wavelet kernel to use for all components.
     case arbitrary(kernel: J2KWaveletKernel)
@@ -749,8 +746,8 @@ public enum J2KWaveletKernelConfiguration: Sendable, Equatable {
     /// Use per-tile-component kernel selection.
     ///
     /// Allows different wavelet kernels for different tile-components,
-    /// providing fine-grained control over the transform. Requires Part 2
-    /// decoder support and ADS marker segments in the codestream.
+    /// providing fine-grained control over the transform. ``J2KEncoder``
+    /// refuses it, as it does an arbitrary kernel.
     ///
     /// - Parameter kernelMap: Dictionary mapping (tileIndex, componentIndex) to kernel.
     case perTileComponent(kernelMap: [TileComponentKey: J2KWaveletKernel])

@@ -2,8 +2,8 @@
 //  DicomDataSet.swift
 //  DicomData
 //
-//  The bytes a text element was read from, kept when its value cannot be written back in the data
-//  set's declared Specific Character Set (issue.
+//  The data set value types: the data element, the sequence item and the data set, and the typed
+//  views of a value (multiplicity, UID, Person Name, age, date, time, date-time, verbatim text).
 //
 //  Thales Matheus Mendonça Santos — June 2026
 //
@@ -87,6 +87,10 @@ public struct DicomAge: Equatable, Hashable, Sendable {
     }
 }
 
+/// A DA value. Reading also accepts the retired ACR-NEMA form `YYYY.MM.DD`
+/// (PS3.5 Table 6.2-1, note on DA); `rawValue` is always the current
+/// `YYYYMMDD` form, so a value read in the old form is written in the current
+/// one (issue #3391).
 public struct DicomDate: Equatable, Hashable, Sendable {
     public let rawValue: String
     public let year: Int
@@ -94,7 +98,10 @@ public struct DicomDate: Equatable, Hashable, Sendable {
     public let day: Int
 
     public init?(_ rawValue: String) {
-        let trimmed = rawValue.dicomTrimmedValue
+        var trimmed = rawValue.dicomTrimmedValue
+        if trimmed.count == 10, trimmed.dropFirst(4).first == ".", trimmed.dropFirst(7).first == "." {
+            trimmed.removeAll { $0 == "." }
+        }
         guard trimmed.count == 8,
               let year = Int(trimmed.prefix(4)),
               let month = Int(trimmed.dropFirst(4).prefix(2)),
@@ -110,6 +117,9 @@ public struct DicomDate: Equatable, Hashable, Sendable {
     }
 }
 
+/// A TM value. Reading also accepts the retired ACR-NEMA form
+/// `HH:MM[:SS[.F]]` (PS3.5 Table 6.2-1, note on TM); `rawValue` is always the
+/// current form without colons (issue #3391).
 public struct DicomTime: Equatable, Hashable, Sendable {
     public let rawValue: String
     public let hour: Int
@@ -118,7 +128,11 @@ public struct DicomTime: Equatable, Hashable, Sendable {
     public let fractionalSeconds: Double?
 
     public init?(_ rawValue: String) {
-        let trimmed = rawValue.dicomTrimmedValue
+        var trimmed = rawValue.dicomTrimmedValue
+        if trimmed.count >= 5, trimmed.dropFirst(2).first == ":", trimmed.last != ":",
+           trimmed.count == 5 || trimmed.dropFirst(5).first == ":" {
+            trimmed.removeAll { $0 == ":" }
+        }
         guard !trimmed.isEmpty else { return nil }
         let parts = trimmed.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
         let digits = String(parts[0])
@@ -171,35 +185,51 @@ public struct DicomTime: Equatable, Hashable, Sendable {
     }
 }
 
+/// A DT value, at any precision PS3.5 allows: `YYYY[MM[DD[HH[MM[SS[.F]]]]]][&ZZXX]`.
 public struct DicomDateTime: Equatable, Hashable, Sendable {
     public let rawValue: String
-    public let date: DicomDate
+    public let year: Int
+    public let month: Int?
+    /// The calendar date, nil when the value stops at the year or the month.
+    public let date: DicomDate?
     public let time: DicomTime?
     public let timeZoneOffsetMinutes: Int?
 
     public init?(_ rawValue: String) {
         let trimmed = rawValue.dicomTrimmedValue
-        guard trimmed.count >= 8 else { return nil }
 
         let zone: String?
         let body: String
-        if trimmed.count >= 5 {
-            let suffix = trimmed.suffix(5)
-            if (suffix.first == "+" || suffix.first == "-") && suffix.dropFirst().allSatisfy({ $0.isNumber }) {
-                zone = String(suffix)
-                body = String(trimmed.dropLast(5))
-            } else {
-                zone = nil
-                body = trimmed
-            }
+        let suffix = trimmed.suffix(5)
+        if suffix.count == 5, suffix.first == "+" || suffix.first == "-",
+           suffix.dropFirst().allSatisfy({ $0.isNumber }) {
+            zone = String(suffix)
+            body = String(trimmed.dropLast(5))
         } else {
             zone = nil
             body = trimmed
         }
 
-        guard let date = DicomDate(String(body.prefix(8))) else { return nil }
+        let dateBody = body.prefix(8)
+        guard [4, 6, 8].contains(dateBody.count), dateBody.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let year = Int(dateBody.prefix(4)) else { return nil }
+        let month: Int?
+        if dateBody.count >= 6 {
+            guard let parsed = Int(dateBody.dropFirst(4).prefix(2)), (1...12).contains(parsed) else { return nil }
+            month = parsed
+        } else {
+            month = nil
+        }
+        let date: DicomDate?
+        if dateBody.count == 8 {
+            guard let parsed = DicomDate(String(dateBody)) else { return nil }
+            date = parsed
+        } else {
+            date = nil
+        }
+        // The ACR-NEMA colons belong to TM alone; DT never had them.
         let timeBody = String(body.dropFirst(8))
-        let time = timeBody.isEmpty ? nil : DicomTime(timeBody)
+        let time = timeBody.isEmpty || timeBody.contains(":") ? nil : DicomTime(timeBody)
         if !timeBody.isEmpty && time == nil {
             return nil
         }
@@ -219,12 +249,25 @@ public struct DicomDateTime: Equatable, Hashable, Sendable {
         }
 
         self.rawValue = trimmed
+        self.year = year
+        self.month = month
         self.date = date
         self.time = time
         self.timeZoneOffsetMinutes = offsetMinutes
     }
 }
 
+/// A value as the data set holds it. OB, OW, OV and UN are views of the bytes they were read from; the numeric
+/// VRs, OF, OD and OL included, are decoded into one array of `Double`, `Int` or `UInt`, so a 64 MiB OF or OL value
+/// costs about 130 MiB and an OD value about 66 MiB (release build, synthetic data, issue #3422).
+///
+/// There is no case that references a large OF, OD or OL value in its file by offset and length, by decision
+/// (issue #3422): such a case would reach every exhaustive switch over this enum, in this package and in its
+/// users, and each of them (writers, JSON and XML codecs, validators, comparison) would need the file to still be
+/// there and unchanged to produce the value. The pixels, which are the large values a metadata read meets, are
+/// already left unread: Pixel Data always, Float and Double Float Pixel Data on request
+/// (`skippingFloatingPointPixelData`). What remains is surface, tractography and long LUT data at twice its size
+/// at most, for the lifetime of the data set.
 public indirect enum DicomDataValue: Equatable, Sendable {
     case empty
     case strings([String])
@@ -257,7 +300,9 @@ public indirect enum DicomDataValue: Equatable, Sendable {
 /// The bytes a text element was read from, kept when its value cannot be
 /// written back in the data set's declared Specific Character Set (issue
 /// #3255): a declaration this toolkit cannot encode, such as
-/// `ISO_2022_IR_6`, or characters outside the declared repertoire. While the
+/// `ISO_2022_IR_6`, or characters outside the declared repertoire. A DS value
+/// the writer refuses, such as a number longer than 16 bytes or one with a
+/// decimal comma, keeps its bytes too (issue #4417). While the
 /// element still holds `value`, the writer emits `bytes` unchanged instead of
 /// refusing the whole data set; a new value is validated as usual.
 public struct DicomVerbatimText: Equatable, Sendable {
@@ -272,16 +317,22 @@ public struct DicomVerbatimText: Equatable, Sendable {
 
 extension DicomVerbatimText {
     /// The text VRs whose values are written in the declared character set.
-    static let extendedTextVRs: Set<DicomVR> = [.SH, .LO, .PN, .LT, .ST, .UC, .UT]
+    package static let extendedTextVRs: Set<DicomVR> = [.SH, .LO, .PN, .LT, .ST, .UC, .UT]
 
     /// The verbatim bytes to keep for a decoded text value, or nil when the
     /// writer can encode the value itself. Values that are plain ASCII under a
     /// declaration this toolkit encodes cost one scan of the bytes.
     package static func capture(tag: Int, vr: DicomVR, bytes: Data, value: DicomDataValue,
                                 characterSet: DicomSpecificCharacterSet) -> DicomVerbatimText? {
+        if vr == .DS {
+            guard case .strings = value, !DicomDecimalString.isWritable(bytes) else { return nil }
+            return DicomVerbatimText(bytes: bytes, value: value)
+        }
         // File meta information is always in the default repertoire (PS3.10 7.1).
-        guard tag >> 16 != 0x0002, extendedTextVRs.contains(vr), !DicomPrivateDictionary.isCreatorTag(tag),
-              case .strings(let values) = value else { return nil }
+        guard tag >> 16 != 0x0002, extendedTextVRs.contains(vr), case .strings(let values) = value else { return nil }
+        // So is a Private Creator, whatever the data set declares (PS3.5 7.8.1): the bytes of one that is not in it
+        // are kept (issue #4573).
+        let characterSet: DicomSpecificCharacterSet = DicomPrivateDictionary.isCreatorTag(tag) ? .defaultCharacterSet : characterSet
         let nonASCII = bytes.contains { $0 >= 0x80 || $0 == 0x1B }
         guard nonASCII || (try? characterSet.validateDeclaration()) == nil else { return nil }
         guard (try? characterSet.encodeValidated(values.joined(separator: "\\"), vr: vr)) == nil else { return nil }
@@ -295,12 +346,12 @@ public struct DicomDataElement: Equatable, Sendable {
     public let name: String?
     public let value: DicomDataValue
     /// Set only by the reader, for a text value it could decode but not
-    /// re-encode under the declared character set.
+    /// re-encode under the declared character set or the rules of DS.
     public let verbatimText: DicomVerbatimText?
-    /// Set only by the reader, for an OB or OW value outside Pixel Data that was encoded with undefined length
-    /// as a run of fragment items (a private element such as Bioclinica's (7FE1,1060)). `value` holds the item
-    /// stream with its Sequence Delimitation Item, opaque, as encapsulated Pixel Data is held, and the writer
-    /// emits it with undefined length again (issue #3343).
+    /// Set only by the reader, for an OB or OW value outside the root Pixel Data that was encoded with undefined length
+    /// as a run of fragment items (a private element such as Bioclinica's (7FE1,1060), or the image of an icon).
+    /// `value` holds the item stream with its Sequence Delimitation Item, opaque, as encapsulated Pixel Data is held,
+    /// and the writer emits it with undefined length again (issue #3343).
     public let hasUndefinedLengthFragments: Bool
 
     public init(tag: Int, vr: DicomVR, value: DicomDataValue, name: String? = nil,
@@ -586,6 +637,28 @@ public struct DicomDataSet: Equatable, Sendable {
         floats(for: tag.rawValue)
     }
 
+    /// The numbers of an element that holds coordinates, or none when one of its values is not a number: `floats(for:)`
+    /// leaves out that value alone, and the ones after it would form other points.
+    package func coordinates(for tag: Int) -> [Double] {
+        guard let element = element(for: tag) else { return [] }
+        let values = element.floatValues
+        return values.count == element.value.vm.count ? values : []
+    }
+
+    /// `coordinates(for:)` for an element that holds sample positions.
+    package func integerCoordinates(for tag: Int) -> [Int] {
+        guard let element = element(for: tag) else { return [] }
+        let values = element.intValues
+        return values.count == element.value.vm.count ? values : []
+    }
+
+    /// `coordinates(for:)` for an element that holds dates and times.
+    package func dateTimeCoordinates(for tag: Int) -> [DicomDateTime] {
+        let texts = strings(for: tag)
+        let values = texts.compactMap { DicomDateTime($0) }
+        return values.count == texts.count ? values : []
+    }
+
     public func date(for tag: Int) -> DicomDate? {
         element(for: tag)?.dateValue
     }
@@ -672,6 +745,21 @@ public struct DicomDataSet: Equatable, Sendable {
 
     public func sequenceItems(for tag: DicomTag) -> [DicomSequenceItem] {
         sequenceItems(for: tag.rawValue)
+    }
+
+    /// The frames that Number of Frames (0028,0008) declares: 1 when the element is absent, empty or only spaces, nil
+    /// when its value is not one positive whole number. The import and the frame index both count by it (issue #4419).
+    public var declaredNumberOfFrames: Int? {
+        guard let element = element(for: .numberOfFrames) else { return 1 }
+        switch element.value {
+        case .empty: return 1
+        case .bytes(let bytes): return bytes.isEmpty ? 1 : nil
+        case .floats, .sequence: return nil
+        case .strings, .signedIntegers, .unsignedIntegers:
+            let text = element.stringValues.map { $0.dicomTrimmedValue }.joined(separator: "\\")
+            guard !text.isEmpty else { return 1 }
+            return Int(text).flatMap { $0 > 0 ? $0 : nil }
+        }
     }
 }
 

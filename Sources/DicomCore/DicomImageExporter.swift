@@ -180,6 +180,7 @@ public struct DicomImageExporter {
             descriptor: descriptor,
             imageURL: url,
             options: options,
+            frameIndex: frameIndex,
             sourceFrameIndex: sourceFrameIndex,
             sourceFrameCount: sourceFrameCount
         )
@@ -454,6 +455,7 @@ public struct DicomImageExporter {
         descriptor: DicomPixelDataDescriptor,
         imageURL: URL,
         options: DicomImageExportOptions,
+        frameIndex: Int,
         sourceFrameIndex: Int,
         sourceFrameCount: Int?
     ) throws -> URL? {
@@ -479,7 +481,7 @@ public struct DicomImageExporter {
             rescaleSlope: decoder.doubleValue(for: .rescaleSlope),
             rescaleIntercept: decoder.doubleValue(for: .rescaleIntercept),
             rescaleType: blankToNil(decoder.info(for: .rescaleType)),
-            displayWindow: displayWindowMetadata(decoder: decoder, options: options)
+            displayWindow: displayWindowMetadata(decoder: decoder, frameIndex: frameIndex, options: options)
         )
 
         do {
@@ -495,13 +497,14 @@ public struct DicomImageExporter {
 
     private func displayWindowMetadata(
         decoder: DCMDecoder,
+        frameIndex: Int,
         options: DicomImageExportOptions
     ) -> NonPHIExportMetadata.DisplayWindow? {
         guard case .display8(let selection) = options.pixelMode else {
             return nil
         }
 
-        let profile = decoder.displayTransformProfile
+        let profile = decoder.displayTransformProfile(forFrame: frameIndex)
         let resolvedSelection: DicomDisplaySelection?
         let sourceOverride: String?
         if let selection {
@@ -510,7 +513,7 @@ public struct DicomImageExporter {
         } else if let defaultSelection = profile.defaultSelection {
             resolvedSelection = defaultSelection
             sourceOverride = nil
-        } else if let autoWindow = decoder.calculatePercentileWindow(lower: 0.01, upper: 0.99) {
+        } else if let autoWindow = decoder.percentileWindow(forFrame: frameIndex, profile: profile) {
             resolvedSelection = .customWindow(autoWindow)
             sourceOverride = "auto-percentile"
         } else {

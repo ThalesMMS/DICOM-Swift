@@ -21,7 +21,8 @@ public struct DicomRewritePolicy: Sendable {
         case keep
         /// Delete the element.
         case remove
-        /// Replace the value with a fixed replacement string.
+        /// Replace the value with a fixed replacement string. An empty one empties the value, the items of a sequence
+        /// included; another one is not defined for a sequence, which is kept.
         case replace(String)
         /// Deterministically remap the UID value (relationships preserved).
         case remapUID
@@ -158,16 +159,64 @@ public struct DicomRewritePolicy: Sendable {
         0x0040_A124 // UID content item
     ]
 
-    /// Baseline de-identification aligned with the high-risk categories in
-    /// PS3.15 Table E.1-1: identity and common descriptor fields are removed or
-    /// replaced, temporal VRs are removed, U-action UID chains are remapped, and
-    /// private tags and repeating Overlay Plane groups are removed.
+    /// The actions the Basic Profile column of PS3.15 Table E.1-1 gives the attributes `defaultAnonymization` names no
+    /// action of its own for (issue #3731). An X removes the attribute; an action with a Z or a D empties it, so an
+    /// attribute the IOD requires stays present.
+    ///
+    /// Not taken from the table:
+    /// * UIDs and temporal attributes, which have their own rules in the policy;
+    /// * sequences, whose items the policy enters, but for those the table simply removes and the four that hold nothing
+    ///   but the codes of an institution or of a person. Emptying Content Sequence would destroy a structured report;
+    /// * Encapsulated Document, whose D would leave a PDF object without its document;
+    /// * the masked rows: Overlay Planes have their own option and Curve Data is kept.
+    private static let deidentificationTableActions: [Int: Action] = {
+        let encapsulatedDocument = 0x0042_0011
+        // The last two are emptied, not removed: the modules that have them require the attribute.
+        let codedIdentitySequences: [Int: Action] = [
+            0x0008_0082: .remove, // Institution Code Sequence
+            0x0008_1072: .remove, // Operator Identification Sequence
+            0x0040_1101: .replace(""), // Person Identification Code Sequence
+            0x0040_A088: .replace("") // Verifying Observer Identification Code Sequence
+        ]
+        let dictionary = DCMDictionary()
+        var actions: [Int: Action] = [:]
+        for entry in DicomDeidentificationTable.standard.entries {
+            guard let tag = Int(entry.tagPattern, radix: 16), tag != encapsulatedDocument else { continue }
+            let vr = dictionary.vrCode(forTag: tag) ?? ""
+            guard !["UI", "DA", "DT", "TM"].contains(vr) else { continue }
+            if vr == "SQ" {
+                if let action = codedIdentitySequences[tag] {
+                    actions[tag] = action
+                } else if entry.basic == .remove {
+                    actions[tag] = .remove
+                }
+                continue
+            }
+            switch entry.basic {
+            case .remove:
+                actions[tag] = .remove
+            case .zero, .dummy, .removeOrZero, .removeOrDummy, .zeroOrDummy, .removeOrZeroOrDummy:
+                actions[tag] = .replace("")
+            case .replaceUID, .keep, .clean, .removeOrZeroOrUID:
+                break
+            }
+        }
+        return actions
+    }()
+
+    /// Baseline de-identification from PS3.15 Table E.1-1: every standard
+    /// attribute its Basic Profile column removes, empties or replaces is
+    /// removed, emptied or replaced, at every nesting level; temporal VRs are
+    /// removed, U-action UID chains are remapped, and private tags and
+    /// repeating Overlay Plane groups are removed. Patient's Size and Weight go
+    /// with the other patient characteristics, as the profile has it without
+    /// its Retain Patient Characteristics Option.
     ///
     /// This remains a baseline, not a claim of full Basic Application Level
     /// Confidentiality Profile conformance. In particular, it does not clean
     /// Pixel Data, recognizable visual features, graphics beyond 60xx Overlay
-    /// Planes, structured content, descriptors generally, or safe private
-    /// attributes.
+    /// Planes, structured content, encapsulated documents, the codes and
+    /// labels of the sequences it enters, or safe private attributes.
     public static var defaultAnonymization: DicomRewritePolicy {
         var actions: [Int: Action] = [
             DicomTag.patientName.rawValue: .replace("ANONYMIZED"),
@@ -203,11 +252,14 @@ public struct DicomRewritePolicy: Sendable {
             0x0040_A160: .replace("REDACTED"), // Text Value content item
             0x0070_0006: .replace("REDACTED"), // Unformatted Text Value
             DicomTag.referringPhysicianName.rawValue: .remove,
-            DicomTag.institutionName.rawValue: .remove
+            DicomTag.institutionName.rawValue: .remove,
+            0xFFFA_FFFA: .remove, // Digital Signatures Sequence
+            0xFFFC_FFFC: .remove // Data Set Trailing Padding
         ]
         for tag in basicConfidentialityUIDTags {
             actions[tag] = .remapUID
         }
+        actions.merge(deidentificationTableActions) { explicit, _ in explicit }
         return DicomRewritePolicy(
             actions: actions,
             removePrivateTags: true,
@@ -310,13 +362,13 @@ public struct DicomAnonymizer {
 
     /// Rewrites a Part 10 file on disk.
     public func rewrite(contentsOf url: URL, fallbackSOPClassUID: String? = nil) throws -> DicomRewriteResult {
-        let decoder = try DCMDecoder(contentsOf: url)
+        let decoder = try DCMDecoder(contentsOf: url, requiresImage: false)
         return try rewrite(decoder: decoder, fallbackSOPClassUID: fallbackSOPClassUID)
     }
 
     /// Rewrites in-memory Part 10 bytes.
     public func rewrite(_ data: Data) throws -> DicomRewriteResult {
-        let decoder = try DCMDecoder(data: data)
+        let decoder = try DCMDecoder(data: data, requiresImage: false)
         return try rewrite(decoder: decoder, fallbackSOPClassUID: nil)
     }
 
@@ -327,36 +379,41 @@ public struct DicomAnonymizer {
                 maximumLength: DicomRewritePolicy.maximumUIDRootLength
             )
         }
+        try decoder.requireWholeDataSet()
         let source = try DicomPart10PixelDataPreserver.dataSet(from: decoder)
+        guard !Self.lostItsPixels(source) else { throw DicomPart10RewriteError.pixelDataUnavailable }
         let warnings = Self.pixelDataWarnings(in: source)
 
         var state = RewriteState(policy: policy, source: source)
         var rewritten = rewriteDataSet(source, path: "", state: &state)
+        // The policy could not reach what it holds, and `source` has it empty (issue #4341).
+        if let unreadable = decoder.unreadableSequences.first(where: { rewritten.contains($0.tag) }) {
+            throw DicomPart10RewriteError.unreadableSequence(tag: unreadable.tag)
+        }
         recordDeidentificationMarkers(in: &rewritten)
 
         let transferSyntax = DicomTransferSyntax(uid: decoder.info(for: .transferSyntaxUID))
             ?? .explicitVRLittleEndian
-        let sopClassUID = decoder.info(for: .sopClassUID)
-        let outputSOPClassUID = sopClassUID.isEmpty ? fallbackSOPClassUID : sopClassUID
+        // An object without SOP Common, such as a DICOMDIR, keeps the class of its File Meta and takes a new
+        // Media Storage SOP Instance UID (issue #3438).
+        func nonEmpty(_ value: String) -> String? { value.isEmpty ? nil : value }
+        let outputSOPClassUID = nonEmpty(decoder.info(for: .sopClassUID)) ?? fallbackSOPClassUID
+            ?? nonEmpty(decoder.info(for: 0x0002_0002))
         let outputSOPInstanceUID = rewritten.string(for: .sopInstanceUID)
-            ?? decoder.info(for: .sopInstanceUID)
-        let sourceImplementationClassUID = decoder.info(for: 0x0002_0012)
-        let sourceImplementationVersionName = decoder.info(for: 0x0002_0013)
+            ?? nonEmpty(decoder.info(for: .sopInstanceUID))
 
-        let fileData = try DicomDataSetWriter.part10Data(
+        var fileData = try DicomDataSetWriter.part10Data(
             from: rewritten,
             options: DicomPart10WriterOptions(
                 transferSyntax: transferSyntax,
                 mediaStorageSOPClassUID: outputSOPClassUID,
-                mediaStorageSOPInstanceUID: outputSOPInstanceUID,
-                implementationClassUID: sourceImplementationClassUID.isEmpty
-                    ? DicomDataSetWriter.defaultImplementationClassUID
-                    : sourceImplementationClassUID,
-                implementationVersionName: sourceImplementationVersionName.isEmpty
-                    ? "DICOMCORE_1"
-                    : sourceImplementationVersionName
+                mediaStorageSOPInstanceUID: outputSOPInstanceUID
             )
         )
+        if outputSOPClassUID == DicomDirectoryWriter.mediaStorageDirectoryStorageSOPClassUID {
+            // The offsets of a DICOMDIR are byte positions: they follow the records to where the rewrite put them.
+            fileData = try DicomDirectoryWriter.relinkingRecordOffsets(in: fileData, from: decoder.dicomDataSnapshot())
+        }
         return DicomRewriteResult(
             fileData: fileData,
             dataSet: rewritten,
@@ -477,7 +534,7 @@ public struct DicomAnonymizer {
                 ))
 
             case .replace(let replacement):
-                if case .sequence = element.value {
+                if case .sequence = element.value, !replacement.isEmpty {
                     state.audit.append(DicomRewriteAuditEntry(
                         path: elementPath, tag: element.tag, disposition: .unsupported,
                         note: "replace is not defined for sequences; element kept"
@@ -487,7 +544,7 @@ public struct DicomAnonymizer {
                     output.set(DicomDataElement(
                         tag: element.tag,
                         vr: element.vr,
-                        value: replacement.isEmpty ? .empty : .strings([replacement]),
+                        value: element.vr == .SQ ? .sequence([]) : replacement.isEmpty ? .empty : .strings([replacement]),
                         name: element.name
                     ))
                     state.audit.append(DicomRewriteAuditEntry(
@@ -544,6 +601,19 @@ public struct DicomAnonymizer {
     }
 
     // MARK: - Helpers
+
+    /// Whether the data set describes an image and has none. One damaged byte in the tag of Pixel Data makes it an
+    /// element of another name, which the policy can remove (issue #4368). Raw Data may describe an image it does not
+    /// have.
+    private static func lostItsPixels(_ dataSet: DicomDataSet) -> Bool {
+        let holders: [DicomTag] = [.pixelData, .floatPixelData, .doubleFloatPixelData, .pixelDataProviderURL]
+        let description: [DicomTag] = [.rows, .columns, .bitsAllocated]
+        return !holders.contains(where: { dataSet.contains($0) })
+            && description.allSatisfy { (dataSet.int(for: $0) ?? 0) > 0 }
+            && dataSet.string(for: .sopClassUID) != rawDataStorageSOPClassUID
+    }
+
+    private static let rawDataStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.66"
 
     private static let temporalVRs: Set<DicomVR> = [.DA, .DT, .TM]
 

@@ -61,12 +61,17 @@ public final class DicomDIMSEServer: @unchecked Sendable {
     var commitmentReports: [String: DicomStorageCommitmentReport] = [:]
     var commitmentDelivering: Set<String> = []
     var commitmentDelivered: Set<String> = []
-    public let resourceResolver: (@Sendable (String) async -> DicomResourceRef?)?
+    public let resourceResolver: (@Sendable (String) async throws -> DicomResourceRef?)?
     public let authorizer: (any DicomAuthorizing)?
     public let audit: DicomAuditRecorder?
     /// Nil preserves legacy binding without exposure validation. Hosts exposed beyond loopback MUST
     /// pass a policy; the product and dicomtool always supply one.
     public let exposure: DicomExposurePolicy?
+    /// The Calling AE Titles accepted, asked at every association request in place of
+    /// `configuration.storage.allowedCallingAETitles`; an empty set accepts any, and letter case does not count. A
+    /// host changes who may connect through it without restarting the listener, and associations already open go on
+    /// (issue #3386).
+    public let allowedCallingAETitles: (@Sendable () -> Set<String>)?
     public let peerPrincipalResolver: (@Sendable (String, String, String) async -> DicomPrincipal?)?
     let identity: (any DicomUserIdentityAuthenticating)?
     let auditLogger: (any DicomNetworkAuditLogging)?
@@ -83,6 +88,8 @@ public final class DicomDIMSEServer: @unchecked Sendable {
     private let workers = DispatchGroup()
     private let listenerCancelled = DispatchSemaphore(value: 0)
     private var didStart = false
+    private var stopRequested = false
+    var isStopping: Bool { lifecycleLock.withLock { stopRequested } }
 
     public init(configuration: DicomDIMSEServerConfiguration,
                 storage: DicomStorageSCPService? = nil,
@@ -109,8 +116,10 @@ public final class DicomDIMSEServer: @unchecked Sendable {
                 notificationPrincipalProvider: (@Sendable () async -> DicomPrincipal?)? = nil,
                 authorizer: (any DicomAuthorizing)? = nil, audit: DicomAuditRecorder? = nil,
                 exposure: DicomExposurePolicy? = nil,
-                resourceResolver: (@Sendable (String) async -> DicomResourceRef?)? = nil) {
+                resourceResolver: (@Sendable (String) async throws -> DicomResourceRef?)? = nil,
+                allowedCallingAETitles: (@Sendable () -> Set<String>)? = nil) {
         self.resourceResolver = resourceResolver
+        self.allowedCallingAETitles = allowedCallingAETitles
         self.authorizer = authorizer; self.audit = audit; self.exposure = exposure
         self.peerPrincipalResolver = peerPrincipalResolver
         self.configuration = configuration
@@ -142,9 +151,20 @@ public final class DicomDIMSEServer: @unchecked Sendable {
         if let moveDestinations {
             unifiedProcedureSteps?.installEventSinkIfAbsent(DicomDIMSEUnifiedProcedureStepEventSink(
                 resolver: moveDestinations, callingAETitle: configuration.storage.aeTitle,
-                timeout: configuration.storage.timeout, authorizer: authorizer, audit: audit,
+                timeout: configuration.storage.timeout,
+                implementationIdentity: configuration.storage.implementationIdentity, authorizer: authorizer, audit: audit,
                 principalProvider: { _, _ in await notificationPrincipalProvider?() }))
         }
+    }
+
+    /// Fuzzy semantic matching of person names and timezone query adjustment (PS3.4 C.5.1.1, bytes 3 and 4 of a
+    /// FIND item) are not implemented by this SCP, so it never answers them as supported, whatever the
+    /// configuration offers (issue #3386). A MOVE or GET item has two bytes and is returned as it is.
+    static func withoutUnimplementedMatching(_ negotiation: DicomSOPClassExtendedNegotiation) -> DicomSOPClassExtendedNegotiation {
+        var bytes = Array(negotiation.serviceClassApplicationInformation)
+        for index in [2, 3] where index < bytes.count { bytes[index] = 0 }
+        return DicomSOPClassExtendedNegotiation(sopClassUID: negotiation.sopClassUID,
+                                                serviceClassApplicationInformation: Data(bytes))
     }
 
     convenience init(legacyStorageService: DicomStorageSCPService) {
@@ -236,11 +256,12 @@ public final class DicomDIMSEServer: @unchecked Sendable {
                 acceptOnlyIntranet: self.configuration.storage.acceptOnlyIntranet) else { connection.cancel(); return }
             let transport = DicomTCPAssociationTransport(acceptedConnection: connection,
                 timeout: self.configuration.storage.timeout,
-                maximumIncomingPDUSize: self.configuration.storage.maximumPDULength)
+                maximumIncomingPDUSize: self.configuration.storage.maximumPDULength,
+                artimTimeout: self.configuration.storage.artimTimeout)
             transport.startAcceptedConnection()
             if let reason = self.resourceGovernor.admitAssociation(peer: peer) {
                 let rejection = DicomAssociationReject(result: .rejectedTransient,
-                    source: .serviceProviderACSE, reason: .providerLocalLimitExceeded)
+                    source: .serviceProviderPresentation, reason: .providerLocalLimitExceeded)
                 try? transport.writePDU(DicomPDUCodec.encode(.associationReject(rejection)))
                 progress?(.pressure(reason))
                 progress?(.metrics(self.resourceGovernor.snapshot()))
@@ -282,8 +303,11 @@ public final class DicomDIMSEServer: @unchecked Sendable {
         #endif
     }
 
-    public func stop() async {
+    /// `finishingAssociations` false closes the open associations at once, in the middle of an object too, for an
+    /// operation the caller gave up.
+    public func stop(finishingAssociations: Bool = true) async {
         resourceGovernor.stopAccepting()
+        lifecycleLock.withLock { stopRequested = true }
         #if canImport(Network)
         lifecycleLock.withLock { listener?.cancel() }
         #endif
@@ -297,9 +321,9 @@ public final class DicomDIMSEServer: @unchecked Sendable {
                 continuation.resume()
             }
         }
-        let drained = await withCheckedContinuation { continuation in
+        let drained = finishingAssociations ? await withCheckedContinuation { continuation in
             DispatchQueue.global().async { continuation.resume(returning: workers.wait(timeout: .now() + timeout) == .success) }
-        }
+        } : false
         if !drained {
             let active = lifecycleLock.withLock { Array(transports.values) }
             active.forEach { $0.close() }
@@ -342,16 +366,31 @@ public final class DicomDIMSEServer: @unchecked Sendable {
             _ = try storageService.handleAssociation(using: transport, progress: progress)
             return
         }
-        guard case .associationRequest(let request) = try DicomPDUCodec.decode(transport.readPDU()) else {
-            throw DicomStorageSCPError.associationRequestExpected
+        let request: DicomAssociationRequest
+        do {
+            guard case .associationRequest(let decoded) = try DicomPDUCodec.decode(transport.readPDU()) else {
+                throw DicomStorageSCPError.associationRequestExpected
+            }
+            request = decoded
+        } catch {
+            progress?(.associationRefused(.init(reason: .invalidAssociationRequest,
+                detail: (error as? LocalizedError)?.errorDescription ?? String(describing: error))))
+            throw error
+        }
+        func refused(_ reason: DicomAssociationRefusal.Reason, detail: String? = nil) {
+            progress?(.associationRefused(.init(reason: reason, callingAETitle: request.callingAETitle,
+                                                calledAETitle: request.calledAETitle, detail: detail)))
         }
         let config = configuration.storage
         guard config.acceptAnyCalledAETitle || request.calledAETitle == config.aeTitle else {
             try reject(transport, reason: .calledAENotRecognized)
+            refused(.calledAETitleNotRecognized)
             return
         }
-        guard config.allowedCallingAETitles.isEmpty || config.allowedCallingAETitles.contains(request.callingAETitle) else {
+        let allowedCallers = allowedCallingAETitles?() ?? config.allowedCallingAETitles
+        guard DicomStorageSCPConfiguration.accepts(callingAETitle: request.callingAETitle, in: allowedCallers) else {
             try reject(transport, reason: .callingAENotRecognized)
+            refused(.callingAETitleNotAllowed)
             return
         }
         var supported: Set<String> = [DicomNetworkUID.verificationSOPClass]
@@ -379,7 +418,9 @@ public final class DicomDIMSEServer: @unchecked Sendable {
             preferredTransferSyntaxes: config.transferSyntaxes, maximumPDULength: config.maximumPDULength,
             supportedSCUAbstractSyntaxUIDs: outgoing, sendsAnyStorageSOPClass: anyStorage && retrieve != nil,
             supportedAsynchronousOperationsWindow: configuration.asynchronousOperationsWindow,
-            supportedExtendedNegotiations: configuration.extendedNegotiations)
+            supportedExtendedNegotiations: configuration.extendedNegotiations.map(Self.withoutUnimplementedMatching))
+        accept.implementationClassUID = config.implementationIdentity.classUID
+        accept.implementationVersionName = config.implementationIdentity.versionName
         for index in accept.presentationContexts.indices {
             if let proposed = request.presentationContexts.first(where: { $0.id == accept.presentationContexts[index].id }),
                printProvider != nil, printConfiguration?.capabilities.acceptedSOPClassUIDs.contains(proposed.abstractSyntaxUID) == true {
@@ -413,7 +454,11 @@ public final class DicomDIMSEServer: @unchecked Sendable {
         }
         var principal = DicomPrincipal.anonymous
         if let identity {
-            guard let credentials = request.userIdentity else { try reject(transport); return }
+            guard let credentials = request.userIdentity else {
+                try reject(transport)
+                refused(.userIdentityMissing)
+                return
+            }
             do {
                 let response = try identity.authenticate(credentials)
                 // The successful authenticator owns verification. Never log credential or response bytes.
@@ -425,23 +470,42 @@ public final class DicomDIMSEServer: @unchecked Sendable {
                 if credentials.positiveResponseRequested {
                     accept.userIdentityServerResponse = response ?? DicomUserIdentityServerResponse(data: Data())
                 }
-            } catch { try reject(transport); return }
+            } catch {
+                try reject(transport)
+                refused(.userIdentityRejected)
+                return
+            }
         }
         if principal.kind == .anonymous, let peerPrincipalResolver {
             principal = try DicomIngestBlockingResult.run {
                 await peerPrincipalResolver(request.calledAETitle, request.callingAETitle, peerAddress) ?? .anonymous
             }
         }
-        let associationContext = DicomAssociationContext(principal: principal,
-            access: .init(callingAETitle: request.callingAETitle, calledAETitle: request.calledAETitle,
-                peerAddress: peerAddress.isEmpty ? nil : peerAddress,
-                transportSecured: config.tls.mode == .enabled, protocol: .dimse))
+        var access = DicomAccessContext(callingAETitle: request.callingAETitle, calledAETitle: request.calledAETitle,
+            peerAddress: peerAddress.isEmpty ? nil : peerAddress,
+            transportSecured: config.tls.mode == .enabled, protocol: .dimse)
+        #if canImport(Network)
+        access.tlsSession = (transport as? DicomTCPAssociationTransport)?.tlsSession
+        #endif
+        let associationContext = DicomAssociationContext(principal: principal, access: access)
         let encodedAccept: Data
         do {
             encodedAccept = try DicomPDUCodec.encode(.associationAccept(accept))
-        } catch { try reject(transport); return }
+        } catch {
+            try reject(transport)
+            refused(.acceptanceNotEncodable, detail: (error as? LocalizedError)?.errorDescription ?? String(describing: error))
+            return
+        }
         try transport.writePDU(encodedAccept)
         progress?(.associationAccepted(callingAETitle: request.callingAETitle))
+        let refusedContexts = accept.presentationContexts.filter { $0.result != .acceptance }.compactMap { answer in
+            request.presentationContexts.first { $0.id == answer.id }.map {
+                DicomRefusedPresentationContext(abstractSyntaxUID: $0.abstractSyntaxUID, result: answer.result)
+            }
+        }
+        if !refusedContexts.isEmpty {
+            progress?(.presentationContextsRefused(callingAETitle: request.callingAETitle, contexts: refusedContexts))
+        }
         let session = DicomDIMSEServerSession(transport: transport,
             association: DicomAssociation(request: request, accept: accept), timeout: config.timeout,
             governor: resourceGovernor, maximumOutstanding: configuration.maximumOutstandingOperations, auditLogger: auditLogger,
@@ -509,11 +573,13 @@ public final class DicomDIMSEServer: @unchecked Sendable {
                         DicomNetworkUID.basicColorImageBoxSOPClass].contains(printSOP)
                     // Pixel admission happens in the PDV wrapper. The message
                     // accumulator also bounds the metadata envelope independently.
+                    // Every request read here is held in memory, so the staging budget bounds it, not the
+                    // association's, which counts stored objects received to disk.
                     let maximumLength = printRequest
                         ? min(config.maximumBytesPerAssociation, printImage
                             ? Int64(min(Int.max - 65536, printConfiguration?.limits.bytesPerImageBox ?? 0) + 65536)
                             : 65536)
-                        : config.maximumBytesPerAssociation
+                        : min(config.maximumBytesPerAssociation, config.maximumStagedBytes)
                     let payload: DicomDIMSEMessage
                     do { payload = try reader.readMessage(from: incoming, maximumDataLength: maximumLength) }
                     catch is DicomStorageSCPAdmissionError where printRequest {
@@ -562,11 +628,23 @@ public final class DicomDIMSEServer: @unchecked Sendable {
             result: .rejectedPermanent, source: .serviceUser, reason: reason))))
     }
 
-    func sourceResource(_ instanceUID: String) async throws -> DicomResourceRef {
-        if let resource = await resourceResolver?(instanceUID), resource.kind == .instance,
+    /// The resource of an instance the host knows, nil for any other. Without an authorizer every instance is known.
+    /// A lookup that fails is a processing failure (PS3.7 Annex C), since it does not say that the instance is unknown.
+    func knownResource(_ instanceUID: String) async throws -> DicomResourceRef? {
+        let known: DicomResourceRef?
+        do {
+            known = try await resourceResolver?(instanceUID)
+        } catch let error where !(error is CancellationError) {
+            throw DicomDIMSEProviderError(status: 0x0110, errorComment: "Referenced instance lookup failed")
+        }
+        if let resource = known, resource.kind == .instance,
            resource.id == instanceUID, resource.ancestry.contains(where: { $0.kind == .study }) { return resource }
-        if authorizer != nil { throw DicomDIMSEProviderError(status: 0xA900) }
-        return .init(kind: .instance, id: instanceUID)
+        return authorizer == nil ? .init(kind: .instance, id: instanceUID) : nil
+    }
+
+    func sourceResource(_ instanceUID: String) async throws -> DicomResourceRef {
+        guard let resource = try await knownResource(instanceUID) else { throw DicomDIMSEProviderError(status: 0xA900) }
+        return resource
     }
 
     func enforcement(_ session: DicomDIMSEServerSession) -> DicomEnforcement {
@@ -663,8 +741,19 @@ public final class DicomDIMSEServer: @unchecked Sendable {
             let failure = error as? DicomDIMSEProviderError
             let isPrint = session.printState != nil && printConfiguration?.permits(
                 command.affectedSOPClassUID ?? command.requestedSOPClassUID ?? "") == true
+            // 0xC000 and 0xA702 are statuses of the composite services; the normalized ones answer Not authorized to a
+            // refusal and Processing failure to any other error, such as a policy or an audit that fails (PS3.7 Annex C).
+            let isNormalized = (DicomDIMSECommandField.nEventReportRQ...DicomDIMSECommandField.nDeleteRQ)
+                .contains(command.commandField)
+            let access = error as? DicomWebServerFailure
+            let unspecified: UInt16
+            if isPrint || isNormalized {
+                unspecified = access?.status == 401 || access?.status == 403 ? 0x0124 : 0x0110
+            } else {
+                unspecified = access != nil || error is DicomAuditError ? 0xA702 : 0xC000
+            }
             try? session.reply(command, contextID: context.id,
-                status: error is CancellationError ? 0xFE00 : failure?.status ?? (error is DicomWebServerFailure || error is DicomAuditError ? 0xA702 : (isPrint ? 0x0110 : 0xC000)),
+                status: error is CancellationError ? 0xFE00 : failure?.status ?? unspecified,
                 errorComment: failure?.errorComment, errorID: failure?.errorID)
         }
     }
@@ -683,10 +772,19 @@ final class DicomDIMSEServerSession: @unchecked Sendable {
     private let lock = NSCondition()
     private let writer = NSLock()
     private let group = DispatchGroup()
-    private var operations: [UInt16: (UInt8, Task<Void, Never>)] = [:]
+    /// The requests without a final response yet. An operation leaves with that response, before its task ends.
+    private var operations: [UInt16: (contextID: UInt8, token: UInt64, task: Task<Void, Never>)] = [:]
+    private var nextToken: UInt64 = 0
+    private var runningTasks = 0
     private var nextID: UInt16 = 1
     private var expectedResponses: [UInt16: UInt16] = [:]
     private var responses: [UInt16: DicomDIMSECommandSet] = [:]
+    /// Sub-operations sent whose response the peer still owes.
+    private var awaitedResponses = 0
+    /// Storage Commitment reports only this association can take, still waiting for the host.
+    private var pendingReports = 0
+    private let auditStartsLock = NSLock()
+    private var auditStarts: [UInt16: DispatchTime] = [:]
 
     init(transport: DicomAssociationTransport, association: DicomAssociation, timeout: TimeInterval,
          governor: DicomStorageSCPResourceGovernor, maximumOutstanding: Int,
@@ -721,11 +819,37 @@ final class DicomDIMSEServerSession: @unchecked Sendable {
         }
         audit(command, outcome: .started)
         group.enter()
+        let token = nextToken
+        nextToken += 1
         let task = Task.detached { [self] in
             await body()
-            finish(id)
+            finish(id, token: token)
         }
-        operations[id] = (contextID, task)
+        operations[id] = (contextID, token, task)
+        runningTasks += 1
+        updateIdleDeadlineLocked()
+    }
+
+    /// A peer waiting for the answer to its request, or for its commitment report, sends nothing, so its silence
+    /// counts only while neither is due, or while one waits for the peer's response to a sub-operation.
+    private func updateIdleDeadlineLocked() {
+        (transport as? DicomIdleDeadlineSuspending)?
+            .setIdleDeadlineSuspended((runningTasks > 0 || pendingReports > 0) && awaitedResponses == 0)
+    }
+
+    /// Called before the request's operation ends, so its idle time never starts; balanced by `endPendingReport()`.
+    func beginPendingReport() {
+        lock.withLock {
+            pendingReports += 1
+            updateIdleDeadlineLocked()
+        }
+    }
+
+    func endPendingReport() {
+        lock.withLock {
+            pendingReports -= 1
+            updateIdleDeadlineLocked()
+        }
     }
 
     func performSynchronousOperation(_ command: DicomDIMSECommandSet, body: () throws -> Void) throws {
@@ -744,9 +868,21 @@ final class DicomDIMSEServerSession: @unchecked Sendable {
         try body()
     }
 
-    private func finish(_ id: UInt16) {
+    /// Admits the next request in place of `id`, whose final response is about to be written: a peer that reads it may
+    /// send another at once, with the same Message ID too, while the task that wrote the response has still to end.
+    /// Returns when the operation started.
+    private func retire(_ id: UInt16?) -> DispatchTime? {
+        guard let id else { return nil }
+        lock.withLock { _ = operations.removeValue(forKey: id) }
+        return auditStartsLock.withLock { auditStarts.removeValue(forKey: id) }
+    }
+
+    private func finish(_ id: UInt16, token: UInt64) {
         lock.lock()
-        operations.removeValue(forKey: id)
+        // After its final response the Message ID may already belong to a newer operation.
+        if operations[id]?.token == token { operations.removeValue(forKey: id) }
+        runningTasks -= 1
+        updateIdleDeadlineLocked()
         lock.unlock()
         governor.endOperation()
         group.leave()
@@ -755,12 +891,12 @@ final class DicomDIMSEServerSession: @unchecked Sendable {
     func cancel(_ id: UInt16?, contextID: UInt8) {
         lock.lock()
         defer { lock.unlock() }
-        if let id, let operation = operations[id], operation.0 == contextID { operation.1.cancel() }
+        if let id, let operation = operations[id], operation.contextID == contextID { operation.task.cancel() }
     }
 
     func cancelAll() {
         lock.lock()
-        operations.values.forEach { $0.1.cancel() }
+        operations.values.forEach { $0.task.cancel() }
         lock.broadcast()
         lock.unlock()
     }
@@ -819,13 +955,19 @@ final class DicomDIMSEServerSession: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(timeout)
         lock.lock()
         defer { lock.unlock() }
+        // A response that never comes stays awaited, so the reader's deadline ends the association instead of every
+        // remaining sub-operation waiting for its own.
+        awaitedResponses += 1
+        updateIdleDeadlineLocked()
         while responses[id] == nil {
             guard lock.wait(until: deadline) else { throw DicomNetworkError.networkTimeout("DIMSE suboperation") }
         }
+        awaitedResponses -= 1
+        updateIdleDeadlineLocked()
         return responses[id]!
     }
 
-    func audit(_ command: DicomDIMSECommandSet, outcome: DicomNetworkAuditEvent.Outcome) {
+    func audit(_ command: DicomDIMSECommandSet, outcome: DicomNetworkAuditEvent.Outcome, since start: DispatchTime? = nil) {
         let operation: DicomDIMSEOperation
         switch command.commandField & 0x7FFF {
         case DicomDIMSECommandField.cEchoRQ: operation = .verification
@@ -841,12 +983,17 @@ final class DicomDIMSEServerSession: @unchecked Sendable {
         case DicomDIMSECommandField.nEventReportRQ: operation = .storageCommitmentReport
         default: return
         }
+        if outcome == .started, let id = command.messageID { auditStartsLock.withLock { auditStarts[id] = .now() } }
         auditLogger?.record(DicomNetworkAuditEvent(operation: operation, outcome: outcome, host: "", port: 0,
-            calledAETitle: association.request.calledAETitle, attempt: 1, status: command.status))
+            calledAETitle: association.request.calledAETitle, attempt: 1, status: command.status,
+            duration: start?.secondsElapsed))
     }
 
     func send(_ command: DicomDIMSECommandSet, contextID: UInt8, bytes: Data? = nil,
               attributeIdentifierList: [Int] = []) throws {
+        let isFinalResponse = command.commandField & 0x8000 != 0
+            && command.status.map { $0 != 0xFF00 && $0 != 0xFF01 } == true
+        var start: DispatchTime?
         try writer.withLock {
             var encoded = try command.encoded()
             if !attributeIdentifierList.isEmpty {
@@ -863,18 +1010,17 @@ final class DicomDIMSEServerSession: @unchecked Sendable {
                 let groupLength = UInt32(encoded.count - 12)
                 for index in 0..<4 { encoded[8 + index] = UInt8(truncatingIfNeeded: groupLength >> (index * 8)) }
             }
+            if isFinalResponse { start = retire(command.messageIDBeingRespondedTo) }
             try fragments(encoded, contextID: contextID, command: true)
             if let bytes { try fragments(bytes, contextID: contextID, command: false) }
         }
-        if command.commandField & 0x8000 != 0, let status = command.status, status != 0xFF00 && status != 0xFF01 {
-            audit(command, outcome: status == 0 ? .succeeded : .failed)
-        }
+        if isFinalResponse { audit(command, outcome: command.status == 0 ? .succeeded : .failed, since: start) }
     }
 
     private func fragments(_ bytes: Data, contextID: UInt8, command: Bool) throws {
-        let maximum = association.request.maximumPDULength
-        guard maximum == 0 || maximum > 6 else { throw DicomNetworkError.malformedCommandSet("PDU limit too small") }
-        let length = maximum == 0 ? max(1, bytes.count) : Int(maximum) - 6
+        guard let length = DicomPDV.maximumFragmentLength(peerMaximumPDULength: association.request.maximumPDULength) else {
+            throw DicomNetworkError.malformedCommandSet("PDU limit too small")
+        }
         for offset in stride(from: 0, to: max(1, bytes.count), by: length) {
             let end = min(bytes.count, offset + length)
             try transport.writePDU(DicomPDUCodec.encode(.pData([DicomPDV(presentationContextID: contextID,

@@ -59,6 +59,35 @@ final class DicomPrintLimitsTests: XCTestCase {
         XCTAssertThrowsError(try DicomPrintBatch(jobs: [printTestJob(), printTestJob()], limits: .init(bytesPerJob: 23)))
         XCTAssertNoThrow(try DicomPrintJob(films: films, limits: .init(bytesPerJob: 24)))
     }
+    /// The refusal says what the whole job, film or image asks for, not what had been counted when it passed the limit.
+    func test_limitRefusals_carryWhatTheJobAsksForAndTheLimit() throws {
+        func input(layout: String = "STANDARD\\1,1", images: Int = 1, width: Int = 2, height: Int = 2) -> DicomPrintFilmInput {
+            var filmBox = DicomFilmBox()
+            filmBox.imageDisplayFormat = layout
+            return DicomPrintFilmInput(filmBox: filmBox, images: (0..<images).map { _ in
+                DicomPrintImageInput(width: width, height: height) { throw DicomPrintManagementError.unsupportedSnapshotData }
+            })
+        }
+        let films = [input(), input(), input()]
+        let cases: [(DicomPrintLimits, [DicomPrintFilmInput], DicomPrintLimitViolation)] = [
+            (.init(maximumFilmsPerJob: 1), films, .filmsPerJob(requested: 3, limit: 1)),
+            (.init(bytesPerJob: 13), films, .bytesPerJob(requested: 36, limit: 13)),
+            (.init(bytesPerFilm: 13), [input(layout: "STANDARD\\1,3", images: 3)], .bytesPerFilm(requested: 36, limit: 13)),
+            (.init(bytesPerImageBox: 11), films, .bytesPerImageBox(requested: 12, limit: 11)),
+            (.init(), [input(width: 65536, height: 1)], .imageDimensions(width: 65536, height: 1)),
+            (.init(), [input(layout: "STANDARD\\11,10")], .imageBoxesPerFilm(requested: 110, limit: 100))
+        ]
+        for (limits, inputs, violation) in cases {
+            XCTAssertThrowsError(try limits.validate(inputs: inputs)) {
+                XCTAssertEqual($0 as? DicomPrintManagementError, .limitExceeded(violation))
+            }
+        }
+        XCTAssertThrowsError(try DicomPrintLimits().validate(inputs: [])) {
+            XCTAssertEqual($0 as? DicomPrintManagementError, .emptyImageList)
+        }
+        XCTAssertEqual(DicomPrintManagementError.limitExceeded(.filmsPerJob(requested: 3, limit: 1)).errorDescription,
+                       "Print limit exceeded: 3 films in the job, maximum 1.")
+    }
     func test_lutDescriptor_validatedBeforeUse() throws {
         XCTAssertThrowsError(try DicomPresentationLUT(descriptor: [256, 1, 10], values: Array(repeating: 0, count: 256)))
         XCTAssertThrowsError(try DicomPresentationLUT(descriptor: [256, 0, 9], values: Array(repeating: 0, count: 256)))

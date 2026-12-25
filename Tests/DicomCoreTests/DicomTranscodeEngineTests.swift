@@ -171,6 +171,72 @@ final class DicomTranscodeEngineTests: XCTestCase {
         XCTAssertEqual(try transcoder.plan(noPixels, to: .implicitVRLittleEndian).cost.frameCount, 0)
     }
 
+    // MARK: - Counts and sizes the source cannot back
+
+    func test_declaredFramesBeyondThePixelData_areRefusedByEveryRoute() async throws {
+        let transcoder = DicomTranscoder()
+        let native = try source(frames: 2)
+        let rle = try transcoder.transcode(native, to: .rleLossless)
+        for (data, syntax) in [(native, DicomTransferSyntax.explicitVRLittleEndian), (rle, .rleLossless)] {
+            var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: data))
+            for declared in ["3000000000", "999999999999"] {
+                dataSet.set(str(.numberOfFrames, .IS, [declared]))
+                let forged = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: syntax))
+                for destination in [DicomTransferSyntax.explicitVRLittleEndian, .implicitVRLittleEndian, .jpeg2000Lossless, .rleLossless] {
+                    let label = "\(syntax) to \(destination), \(declared) frames"
+                    let plan = try transcoder.plan(forged, to: destination)
+                    XCTAssertEqual(plan.cost.frameCount, 2, label)
+                    XCTAssertEqual(plan.cost.sourceFrameByteCounts.count, 2, label)
+                    do {
+                        _ = try await DicomCodecWorkflowEngine().transcode(forged, to: destination)
+                        XCTFail("\(label) was written")
+                    } catch {
+                        XCTAssertTrue(error is DicomCodecWorkflowError, "\(label): \(error)")
+                    }
+                }
+                XCTAssertThrowsError(try transcoder.transcode(forged, to: .deflatedImageFrameCompression), "\(syntax), \(declared) frames")
+            }
+        }
+    }
+
+    /// Three 16-bit frames of synthetic Rows and Columns: 26754 a side is 4,294,659,096 bytes and 26755 passes the 32 bits
+    /// of a native value length (issue #4339).
+    func test_decodedFramesLongerThanAPixelDataValue_areRefusedByThePlan() async throws {
+        let transcoder = DicomTranscoder()
+        for syntax in [DicomTransferSyntax.rleLossless, .deflatedImageFrameCompression] {
+            var dataSet = try DicomPart10PixelDataPreserver.dataSet(
+                from: DCMDecoder(data: transcoder.transcode(try source(frames: 3), to: syntax)))
+            func forged(side: UInt) throws -> Data {
+                dataSet.set(num(.rows, side))
+                dataSet.set(num(.columns, side))
+                return try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: syntax))
+            }
+            let fitting = try transcoder.plan(try forged(side: 26_754), to: .explicitVRLittleEndian)
+            XCTAssertEqual(fitting.kind, .decode, syntax.rawValue)
+            XCTAssertEqual(fitting.cost.decodedFrameBytes * fitting.cost.frameCount, 4_294_659_096, syntax.rawValue)
+
+            let tooLong = try forged(side: 26_755)
+            for destination in [DicomTransferSyntax.explicitVRLittleEndian, .implicitVRLittleEndian, .deflatedExplicitVRLittleEndian] {
+                let label = "\(syntax.rawValue) to \(destination.rawValue)"
+                func assertRefused(_ operation: () throws -> Void) {
+                    XCTAssertThrowsError(try operation(), label) { error in
+                        guard case DicomTranscoder.TranscodeError.unsupportedPixelShape = error else { return XCTFail("\(label): \(error)") }
+                    }
+                }
+                assertRefused { _ = try transcoder.plan(tooLong, to: destination) }
+                // The synchronous in-memory route.
+                if destination == .explicitVRLittleEndian { assertRefused { _ = try transcoder.transcode(tooLong, to: destination) } }
+                XCTAssertFalse(try transcoder.preflight(tooLong, to: destination, verifyDecodedPixels: false).canExecute, label)
+                do {
+                    _ = try await DicomCodecWorkflowEngine().transcode(tooLong, to: destination)
+                    XCTFail("\(label) was written")
+                } catch {
+                    guard case DicomCodecWorkflowError.unsupported = error else { return XCTFail("\(label): \(error)") }
+                }
+            }
+        }
+    }
+
     // MARK: - Streaming execution
 
     func test_execute_rejectsMismatchedSourceBeforePublishing() async throws {
@@ -279,6 +345,371 @@ final class DicomTranscodeEngineTests: XCTestCase {
         let deflatedBytes = try Data(contentsOf: deflated.outputURL!)
         XCTAssertEqual(try DCMDecoder(data: deflatedBytes).info(for: .transferSyntaxUID), DicomTransferSyntax.deflatedExplicitVRLittleEndian.rawValue)
         XCTAssertEqual(try decodedFrames(deflatedBytes), try decodedFrames(gray))
+    }
+
+    /// Issue #4338: private elements after Pixel Data go through every route, streamed or in memory.
+    func test_everyRoute_keepsTheElementsAfterPixelData() async throws {
+        let transcoder = DicomTranscoder()
+        let movieGroup = [
+            DicomDataElement(tag: 0x7FE1_0010, vr: .LO, value: .strings(["GEMS_Ultrasound_MovieGroup_001"])),
+            DicomDataElement(tag: 0x7FE1_1057, vr: .LT, value: .strings(["Fluxo a\u{E9}reo"])),
+            DicomDataElement(tag: 0x7FE1_1060, vr: .OB, value: .bytes(Data((0..<200).map { UInt8($0) })))
+        ]
+        var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: try source(frames: 2)))
+        dataSet.set(str(.specificCharacterSet, .CS, ["ISO_IR 100"]))
+        for element in movieGroup { dataSet.set(element) }
+        let native = try DicomDataSetWriter.part10Data(from: dataSet)
+        func trailing(_ file: Data) throws -> [DicomDataElement] {
+            try DicomDataSetParser.dataSet(from: file, startingAt: DicomPart10FileMetaParser.parse(file).dataSetOffset)
+                .elements.filter { $0.tag > DicomTag.pixelData.rawValue }
+        }
+        XCTAssertEqual(try trailing(native), movieGroup)
+
+        var compressed: [DicomTransferSyntax: Data] = [:]
+        for destination in [DicomTransferSyntax.rleLossless, .jpegLSLossless, .jpeg2000Lossless, .deflatedImageFrameCompression] {
+            let streamed = try await transcoder.execute(try transcoder.plan(native, to: destination), source: native)
+            let output = try XCTUnwrap(streamed.data)
+            XCTAssertEqual(try trailing(output), movieGroup, "\(destination)")
+            let inMemory = try await transcoder.transcode(native, to: destination, intent: .reversible)
+            XCTAssertEqual(try trailing(inMemory), movieGroup, "\(destination) in memory")
+            compressed[destination] = output
+        }
+        for (syntax, file) in compressed {
+            let plan = try transcoder.plan(file, to: .explicitVRLittleEndian)
+            let decoded = try await transcoder.execute(plan, source: file)
+            let output = try XCTUnwrap(decoded.data)
+            XCTAssertEqual(try trailing(output), movieGroup, "\(syntax) to native")
+            XCTAssertEqual(try decodedFrames(output), try decodedFrames(native), "\(syntax) to native")
+            XCTAssertEqual(try trailing(try transcoder.transcode(file, to: .explicitVRLittleEndian)), movieGroup, "\(syntax) in memory")
+            let same = try await transcoder.execute(try transcoder.plan(file, to: syntax), source: file)
+            XCTAssertEqual(try trailing(try XCTUnwrap(same.data)), movieGroup, "\(syntax) passed through")
+        }
+        let lossless = try XCTUnwrap(compressed[.jpeg2000Lossless])
+        let rewrap = try transcoder.plan(lossless, to: .jpeg2000)
+        XCTAssertEqual(rewrap.kind, .rewrap)
+        let rewrapped = try await transcoder.execute(rewrap, source: lossless)
+        XCTAssertEqual(try trailing(try XCTUnwrap(rewrapped.data)), movieGroup)
+        // The last element ends after the file does: nothing is written without it.
+        let cut = Data(native.dropLast(10))
+        do {
+            _ = try await transcoder.execute(try transcoder.plan(cut, to: .rleLossless), source: cut)
+            XCTFail("a file was written without its last element")
+        } catch {
+            XCTAssertEqual(error as? DicomPart10RewriteError, .elementAfterPixelDataUnreadable)
+        }
+        // More frames declared than the Pixel Data has: the third would be made of the elements' bytes.
+        dataSet.set(str(.numberOfFrames, .IS, ["3"]))
+        let overrun = try DicomDataSetWriter.part10Data(from: dataSet)
+        do {
+            _ = try await transcoder.execute(try transcoder.plan(overrun, to: .rleLossless), source: overrun)
+            XCTFail("the elements after Pixel Data were compressed as a frame")
+        } catch {
+            XCTAssertEqual(error as? DicomPart10RewriteError, .elementAfterPixelDataUnreadable)
+        }
+    }
+
+    /// Issue #4422: the sizes of the groups in the source's encoding are not those of the converted file.
+    func test_everyRoute_leavesOutTheGroupLengthsOfTheSource() async throws {
+        let transcoder = DicomTranscoder()
+        func length(_ group: Int) -> DicomDataElement { DicomDataElement(tag: group << 16, vr: .UL, value: .unsignedIntegers([42])) }
+        var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: try source(frames: 2)))
+        for group in [0x0008, 0x0010, 0x0028] { dataSet.set(length(group)) }
+        dataSet.set(DicomDataElement(tag: 0x0008_1140, vr: .SQ, value: .sequence([DicomSequenceItem(dataSet: DicomDataSet(elements: [
+            length(0x0008), str(.referencedSOPInstanceUID, .UI, ["2.25.44220001"])
+        ]))])))
+        let implicit = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: .implicitVRLittleEndian))
+        XCTAssertNotNil(try DCMDecoder(data: implicit).dataSet[0x0028_0000])
+
+        func check(_ file: Data, _ label: String) throws {
+            let written = try DCMDecoder(data: file).dataSet
+            XCTAssertEqual(written.elements.filter { $0.element == 0 && $0.group != 0x0002 }.map(\.tag), [], label)
+            let item = try XCTUnwrap(written.sequenceItems(for: 0x0008_1140).first, label)
+            XCTAssertEqual(item.dataSet.elements.map(\.tag), [DicomTag.referencedSOPInstanceUID.rawValue], label)
+            XCTAssertEqual(try decodedFrames(file), try decodedFrames(implicit), label)
+        }
+        for destination in [DicomTransferSyntax.explicitVRLittleEndian, .rleLossless, .jpegLSLossless, .deflatedImageFrameCompression] {
+            let streamed = try await transcoder.execute(try transcoder.plan(implicit, to: destination), source: implicit)
+            let output = try XCTUnwrap(streamed.data)
+            try check(output, "\(destination)")
+            try check(try await transcoder.transcode(implicit, to: destination, intent: .reversible), "\(destination) in memory")
+        }
+        // From a compressed file, which has them in Explicit VR.
+        let compressed = try transcoder.transcode(implicit, to: .rleLossless)
+        var encapsulated = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: compressed))
+        encapsulated.set(length(0x0028))
+        let rle = try DicomDataSetWriter.part10Data(from: encapsulated, options: .init(transferSyntax: .rleLossless))
+        for destination in [DicomTransferSyntax.explicitVRLittleEndian, .rleLossless] {
+            let streamed = try await transcoder.execute(try transcoder.plan(rle, to: destination), source: rle)
+            try check(try XCTUnwrap(streamed.data), "RLE to \(destination)")
+        }
+    }
+
+    /// Issue #4492: samples whose top bit is not the last of the stored ones are written at bit 0, and High Bit says so.
+    func test_samplesAboveBitZero_areWrittenAtBitZeroUnderTheirHighBit() async throws {
+        let transcoder = DicomTranscoder()
+        func highBit(_ file: Data) throws -> Int? { try DCMDecoder(data: file).dataSet.int(for: .highBit) }
+        func samples(_ file: Data) throws -> [Data] {
+            let reader = DicomDecodedFrameReader(decoder: try DCMDecoder(data: file))
+            return try (0..<reader.frameCount).map { try reader.frame(at: $0).storedSampleData() }
+        }
+        for pixelRepresentation in [UInt(0), 1] {
+            var words = Data()
+            for value in 0..<24 {
+                let word = UInt16(truncatingIfNeeded: (value * 83 - (pixelRepresentation == 1 ? 1900 : 0)) << 4)
+                words.append(contentsOf: [UInt8(word & 0xFF), UInt8(word >> 8)])
+            }
+            var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: source(frames: 1)))
+            for (tag, value) in [(DicomTag.bitsStored, UInt(12)), (.highBit, 15), (.pixelRepresentation, pixelRepresentation)] {
+                dataSet.set(num(tag, value))
+            }
+            dataSet.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OW, value: .bytes(words)))
+            let native = try DicomDataSetWriter.part10Data(from: dataSet)
+            let fragment = try DicomRLECodec.encodeFrame(words, width: 6, height: 4, samplesPerPixel: 1, bytesPerSample: 2)
+            dataSet.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(DicomInstanceSplitter.encapsulate(fragment))))
+            let rle = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: .rleLossless))
+            let expected = try samples(native)
+            XCTAssertEqual(expected.first?.prefix(4), pixelRepresentation == 0 ? Data([0, 0, 83, 0]) : Data([0x94, 0xF8, 0xE7, 0xF8]))
+            XCTAssertEqual(try samples(rle), expected)
+
+            for (input, destination) in [(native, DicomTransferSyntax.rleLossless), (rle, .explicitVRLittleEndian),
+                                         (rle, .implicitVRLittleEndian), (rle, .deflatedImageFrameCompression)] {
+                let label = "to \(destination), Pixel Representation \(pixelRepresentation)"
+                let streamed = try await transcoder.execute(try transcoder.plan(input, to: destination), source: input).data
+                let inMemory = try await transcoder.transcode(input, to: destination, intent: .reversible)
+                for output in [try XCTUnwrap(streamed), inMemory] {
+                    XCTAssertEqual(try highBit(output), 11, label)
+                    XCTAssertEqual(try samples(output), expected, label)
+                }
+                XCTAssertEqual(try DCMDecoder(data: XCTUnwrap(streamed)).dataSetWithoutPixelData,
+                               try DCMDecoder(data: inMemory).dataSetWithoutPixelData, label)
+            }
+            // These copy the words as they are.
+            for destination in [DicomTransferSyntax.implicitVRLittleEndian, .deflatedImageFrameCompression] {
+                let copied = try transcoder.transcode(native, to: destination)
+                XCTAssertEqual(try highBit(copied), 15, "\(destination)")
+                XCTAssertEqual(try samples(copied), expected, "\(destination)")
+            }
+        }
+    }
+
+    /// Issue #4367: the compressed image of a Sequence Item is decoded for another codec. One that cannot be decoded
+    /// takes the icon with it, which is reported, and stops the conversion in any other sequence.
+    func test_conversion_decodesTheCompressedImageOfASequenceItem() async throws {
+        let transcoder = DicomTranscoder()
+        let native = try source(frames: 1, monochrome1: true)
+        let nativePixels = try XCTUnwrap(DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: native))[.pixelData]?.bytesValue)
+        let image = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: transcoder.transcode(native, to: .rleLossless)))
+        let fragments = try XCTUnwrap(image[.pixelData]?.bytesValue)
+        func file(_ tag: Int, fragments: Data) throws -> Data {
+            var item = DicomDataSet(elements: image.elements.filter { $0.group == 0x0028 && $0.tag != DicomTag.numberOfFrames.rawValue })
+            item.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(fragments), hasUndefinedLengthFragments: true))
+            var dataSet = image
+            if tag == 0x0009_1001 { dataSet.set(DicomDataElement(tag: 0x0009_0010, vr: .LO, value: .strings(["ISIS TEST"]))) }
+            dataSet.set(DicomDataElement(tag: tag, vr: .SQ, value: .sequence([DicomSequenceItem(dataSet: item)])))
+            return try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: .rleLossless))
+        }
+        func nestedPixels(_ data: Data, _ tag: Int) throws -> DicomDataElement? {
+            try DCMDecoder(data: data).dataSet[tag]?.sequenceItems.first?.dataSet[.pixelData]
+        }
+        let broken = DicomInstanceSplitter.encapsulate(Data([1, 2, 3, 4]))
+
+        for tag in [0x0088_0200, 0x0009_1001] {
+            let input = try file(tag, fragments: fragments)
+            for destination in [DicomTransferSyntax.explicitVRLittleEndian, .jpegLSLossless, .jpeg2000Lossless] {
+                let streamed = try await transcoder.execute(try transcoder.plan(input, to: destination), source: input)
+                let inMemory = try await transcoder.transcode(input, to: destination, intent: .reversible)
+                for output in [try XCTUnwrap(streamed.data), inMemory] {
+                    let pixels = try XCTUnwrap(try nestedPixels(output, tag), "\(destination)")
+                    XCTAssertEqual(pixels.value, .bytes(nativePixels), "\(destination)")
+                    XCTAssertFalse(pixels.hasUndefinedLengthFragments, "\(destination)")
+                }
+            }
+            let same = try await transcoder.execute(try transcoder.plan(input, to: .rleLossless), source: input)
+            XCTAssertEqual(try nestedPixels(try XCTUnwrap(same.data), tag)?.value, .bytes(fragments))
+        }
+
+        let removed = try await DicomCodecWorkflowEngine().transcode(try file(0x0088_0200, fragments: broken), to: .explicitVRLittleEndian)
+        XCTAssertFalse(try DCMDecoder(data: removed.data).dataSet.contains(0x0088_0200))
+        XCTAssertTrue(removed.report.diagnostics.contains { $0.code == "codec.transcode.iconImageRemoved" })
+        let kept = try await DicomCodecWorkflowEngine().transcode(try file(0x0088_0200, fragments: fragments), to: .explicitVRLittleEndian)
+        XCTAssertFalse(kept.report.diagnostics.contains { $0.code == "codec.transcode.iconImageRemoved" })
+
+        let refused = try file(0x0009_1001, fragments: broken)
+        do {
+            _ = try await transcoder.transcode(refused, to: .explicitVRLittleEndian, intent: .reversible)
+            XCTFail("a private image was lost")
+        } catch {
+            guard case .unsupportedPixelShape(let reason)? = error as? DicomTranscoder.TranscodeError else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(reason.contains("(0009,1001)"), reason)
+        }
+    }
+
+    /// Issue #4492: the decoded image of an item has its samples at bit 0, and the item's High Bit says so.
+    func test_conversion_describesTheSamplesOfASequenceItemThatItMovesToBitZero() async throws {
+        let transcoder = DicomTranscoder()
+        let values = (0..<24).map { UInt16($0 * 83) }
+        func bytes(_ words: [UInt16]) -> Data { Data(words.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }) }
+        var image = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: source(frames: 1)))
+        for (tag, value) in [(DicomTag.bitsStored, UInt(12)), (.highBit, 15), (.pixelRepresentation, 0)] { image.set(num(tag, value)) }
+        let fragment = try DicomRLECodec.encodeFrame(bytes(values.map { $0 << 4 }), width: 6, height: 4, samplesPerPixel: 1, bytesPerSample: 2)
+        image.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(DicomInstanceSplitter.encapsulate(fragment)),
+                                   hasUndefinedLengthFragments: true))
+        var dataSet = image
+        let item = DicomDataSet(elements: image.elements.filter {
+            ($0.group == 0x0028 || $0.group == 0x7FE0) && $0.tag != DicomTag.numberOfFrames.rawValue
+        })
+        dataSet.set(DicomDataElement(tag: 0x0088_0200, vr: .SQ, value: .sequence([DicomSequenceItem(dataSet: item)])))
+        let input = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: .rleLossless))
+        let streamed = try await transcoder.execute(try transcoder.plan(input, to: .explicitVRLittleEndian), source: input).data
+        for output in [try XCTUnwrap(streamed), try transcoder.transcode(input, to: .explicitVRLittleEndian)] {
+            let converted = try XCTUnwrap(DCMDecoder(data: output).dataSet[0x0088_0200]?.sequenceItems.first?.dataSet)
+            XCTAssertEqual(converted[.pixelData]?.bytesValue, bytes(values))
+            XCTAssertEqual(converted.int(for: .highBit), 11)
+            XCTAssertEqual(converted.int(for: .bitsStored), 12)
+            XCTAssertEqual(converted.int(for: .bitsAllocated), 16)
+        }
+    }
+
+    /// Issue #4341: the bytes of a damaged sequence are in the encoding of their file, so another syntax is refused.
+    func test_conversion_ofAFileWithADamagedSequence_isRefusedAndTheSameSyntaxKeepsItsBytes() async throws {
+        let transcoder = DicomTranscoder()
+        let input = try DicomPart10RewriterTests.damagingFirstItem(
+            of: DicomDataSetWriter.part10Data(from: DicomPart10RewriterTests.nativeDataSetWithReference()))
+        for destination in [DicomTransferSyntax.implicitVRLittleEndian, .deflatedExplicitVRLittleEndian, .rleLossless] {
+            do {
+                _ = try await transcoder.transcode(input, to: destination, intent: .reversible)
+                XCTFail("\(destination)")
+            } catch {
+                XCTAssertEqual(error as? DicomPart10RewriteError, .unreadableSequence(tag: 0x0008_1140), "\(destination)")
+            }
+        }
+        let same = try await transcoder.transcode(input, to: .explicitVRLittleEndian, intent: .reversible)
+        let item = try XCTUnwrap(input.range(of: Data([0xFE, 0xFF, 0x00, 0xE0])))
+        // The header of the sequence, that of its item, and a UI value of 14 bytes.
+        XCTAssertNotNil(same.range(of: input[(item.lowerBound - 12)..<(item.lowerBound + 30)]))
+    }
+
+    /// 12-bit samples of 4 rows and 6 columns, with an overlay in bit 12, another in bit 15 and one with its own data.
+    private func embeddedOverlayImage(frames: Int, overlayRows: UInt = 4) throws -> (file: Data, samples: Data, masks: [Int: [Data]]) {
+        var words = Data(), samples = Data()
+        var masks: [Int: [Data]] = [0x6000: [], 0x6002: []]
+        for frame in 0..<frames {
+            var low = Data(), high = Data()
+            for pixel in 0..<24 {
+                let sample = (pixel * 97 + frame * 13) % 4096
+                let first = (pixel + frame).isMultiple(of: 3), second = pixel % 5 == frame
+                let word = sample | (first ? 1 << 12 : 0) | (second ? 1 << 15 : 0)
+                samples.append(contentsOf: [UInt8(sample & 0xFF), UInt8(sample >> 8)])
+                words.append(contentsOf: [UInt8(word & 0xFF), UInt8(word >> 8)])
+                low.append(first ? 1 : 0)
+                high.append(second ? 1 : 0)
+            }
+            masks[0x6000]?.append(low)
+            masks[0x6002]?.append(high)
+        }
+        var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: source(frames: frames)))
+        for (tag, value) in [(DicomTag.bitsStored, UInt(12)), (.highBit, 11), (.pixelRepresentation, 0)] { dataSet.set(num(tag, value)) }
+        dataSet.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OW, value: .bytes(words)))
+        for (group, bitsAllocated, bitPosition) in [(0x6000, UInt(16), UInt(12)), (0x6002, 16, 15), (0x6004, 1, 0)] {
+            func us(_ element: Int, _ value: UInt) -> DicomDataElement {
+                DicomDataElement(tag: group << 16 | element, vr: .US, value: .unsignedIntegers([value]))
+            }
+            dataSet.set(us(0x0010, overlayRows))
+            dataSet.set(us(0x0011, 6))
+            dataSet.set(DicomDataElement(tag: group << 16 | 0x0040, vr: .CS, value: .strings(["G"])))
+            dataSet.set(DicomDataElement(tag: group << 16 | 0x0050, vr: .SS, value: .signedIntegers([1, 1])))
+            dataSet.set(us(0x0100, bitsAllocated))
+            dataSet.set(us(0x0102, bitPosition))
+        }
+        dataSet.set(DicomDataElement(tag: 0x6004_3000, vr: .OW, value: .bytes(Data([0x0F, 0xF0, 0x55, 0]))))
+        return (try DicomDataSetWriter.part10Data(from: dataSet), samples, masks)
+    }
+
+    /// Issue #3849: an overlay in spare bits of Pixel Data is shown from the compressed file, and from the file
+    /// decompressed from it, on the same frames. The samples and an overlay with its own data do not change.
+    func test_compression_keepsTheOverlaysInSpareBitsOfPixelData() async throws {
+        let transcoder = DicomTranscoder()
+        for frames in [1, 3] {
+            let (little, samples, masks) = try embeddedOverlayImage(frames: frames)
+            func check(_ file: Data, _ label: String) throws {
+                let decoder = try DCMDecoder(data: file)
+                for frame in 0..<frames {
+                    let planes = decoder.overlayPlanes(forFrame: frame)
+                    XCTAssertEqual(planes.map(\.group), [0x6000, 0x6002, 0x6004], label)
+                    for group in [0x6000, 0x6002] {
+                        XCTAssertEqual(planes.first { $0.group == group }?.mask, masks[group]?[frame], "\(label), frame \(frame)")
+                    }
+                }
+            }
+            try check(little, "source")
+            let ownOverlay = try DCMDecoder(data: little).dataSet.elements.filter { $0.group == 0x6004 }
+            for source in [little, try transcoder.transcode(little, to: .explicitVRBigEndian)] {
+                for destination in [DicomTransferSyntax.rleLossless, .jpegLSLossless, .jpeg2000Lossless, .deflatedImageFrameCompression] {
+                    let streamed = try await transcoder.execute(try transcoder.plan(source, to: destination), source: source)
+                    let inMemory = try await transcoder.transcode(source, to: destination, intent: .reversible)
+                    for output in [try XCTUnwrap(streamed.data), inMemory] {
+                        try check(output, "\(destination)")
+                        let dataSet = try DCMDecoder(data: output).dataSet
+                        XCTAssertEqual(dataSet.elements.filter { $0.group == 0x6004 }, ownOverlay, "\(destination)")
+                        XCTAssertEqual(dataSet.int(for: 0x6000_0015), frames > 1 ? frames : nil, "\(destination)")
+
+                        let restored = try transcoder.transcode(output, to: .explicitVRLittleEndian)
+                        try check(restored, "\(destination) decompressed")
+                        if destination != .deflatedImageFrameCompression { // It carries the whole words.
+                            let pixels = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: restored))[.pixelData]
+                            XCTAssertEqual(pixels?.bytesValue, samples, "\(destination)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #4491: the words of an RLE frame, and of a fragment with native frame bytes, can hold an overlay outside
+    /// their samples too. A conversion that writes the samples only gives it as Overlay Data.
+    func test_conversionOfCompressedWords_keepsTheOverlaysInTheirSpareBits() async throws {
+        let transcoder = DicomTranscoder()
+        let (native, samples, masks) = try embeddedOverlayImage(frames: 1)
+        var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: DCMDecoder(data: native))
+        let words = try XCTUnwrap(dataSet[.pixelData]?.bytesValue)
+        let fragments: [(DicomTransferSyntax, Data)] = [
+            (.rleLossless, try DicomRLECodec.encodeFrame(words, width: 6, height: 4, samplesPerPixel: 1, bytesPerSample: 2)),
+            (.encapsulatedUncompressedExplicitVRLittleEndian, words)
+        ]
+        for (syntax, fragment) in fragments {
+            dataSet.set(DicomDataElement(tag: DicomTag.pixelData.rawValue, vr: .OB, value: .bytes(DicomInstanceSplitter.encapsulate(fragment))))
+            let source = try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: syntax))
+            for destination in [DicomTransferSyntax.explicitVRLittleEndian, .jpegLSLossless] {
+                let label = "\(syntax) to \(destination)"
+                let streamed = try await transcoder.execute(try transcoder.plan(source, to: destination), source: source).data
+                let inMemory = try await transcoder.transcode(source, to: destination, intent: .reversible)
+                for output in [try XCTUnwrap(streamed), inMemory] {
+                    let decoder = try DCMDecoder(data: output)
+                    let planes = decoder.overlayPlanes(forFrame: 0)
+                    for group in [0x6000, 0x6002] {
+                        XCTAssertEqual(planes.first { $0.group == group }?.mask, masks[group]?[0], label)
+                    }
+                    let frame = try await DicomDecodedFrameReader(decoder: decoder).frame(at: 0)
+                    XCTAssertEqual(frame.storedSampleData(), samples, label)
+                }
+            }
+            // The same syntax keeps its frames, and the overlay in them.
+            let same = try transcoder.transcode(source, to: syntax)
+            XCTAssertEqual(try pixelRegion(same), try pixelRegion(source), "\(syntax)")
+            XCTAssertNil(try DCMDecoder(data: same).dataSet[0x6000_3000], "\(syntax)")
+        }
+    }
+
+    func test_compression_refusesAnOverlayItCannotReadOutOfPixelData() throws {
+        let file = try embeddedOverlayImage(frames: 1, overlayRows: 5).file
+        let preflight = try DicomTranscoder().preflight(file, to: .rleLossless)
+        XCTAssertFalse(preflight.canExecute)
+        XCTAssertTrue(preflight.unavailableReason?.contains("6000") == true, preflight.unavailableReason ?? "")
+        XCTAssertThrowsError(try DicomTranscoder().transcode(file, to: .rleLossless))
+        // Another native syntax carries the words as they are.
+        XCTAssertNoThrow(try DicomTranscoder().transcode(file, to: .implicitVRLittleEndian))
     }
 
     func test_execute_failuresLeaveNoArtifactAndTruncatedInputIsTyped() async throws {

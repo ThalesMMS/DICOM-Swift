@@ -17,6 +17,14 @@ public enum DicomPart10RewriteError: Error, Equatable, Sendable {
     case disallowedElement(tag: Int)
     /// Pixel Data exists but its complete original value cannot be recovered.
     case pixelDataUnavailable
+    /// An element header follows Pixel Data and its value cannot be read, or the declared frames go on into it, so it
+    /// cannot be written back either.
+    case elementAfterPixelDataUnreadable
+    /// The items of a sequence cannot be parsed whole, so the operation cannot be applied to what it holds.
+    case unreadableSequence(tag: Int)
+    /// The header parse stopped at damage before Pixel Data or the end of the file: a rewrite would drop all that
+    /// comes after it.
+    case dataSetNotReadWhole
     /// One or more properties changed while the file was reserialized.
     case preservationFailed([DicomPart10PreservationFailure])
     /// UI values changed at one or more dataset paths after reopening.
@@ -39,6 +47,13 @@ extension DicomPart10RewriteError: LocalizedError {
             return String(format: "Element %08X cannot be changed by a safe metadata rewrite.", tag)
         case .pixelDataUnavailable:
             return "The original Pixel Data value could not be recovered safely."
+        case .elementAfterPixelDataUnreadable:
+            return "An element after Pixel Data could not be read, so it could not be preserved."
+        case .unreadableSequence(let tag):
+            return String(format: "The sequence (%04X,%04X) is damaged and could not be read whole, so the file was left as it is.",
+                          tag >> 16, tag & 0xFFFF)
+        case .dataSetNotReadWhole:
+            return "The file is damaged and could not be read whole, so it was left as it is."
         case .preservationFailed(let fields):
             return "The rewritten file changed: \(fields.map(Self.failureDescription).joined(separator: ", "))."
         case .uidRoundTripFailed:
@@ -62,6 +77,10 @@ extension DicomPart10RewriteError: LocalizedError {
             return "MediaStorageSOPInstanceUID"
         case .pixelData(let beforeByteCount, let afterByteCount):
             return "PixelData length \(beforeByteCount ?? -1)->\(afterByteCount ?? -1)"
+        case .element(let tag):
+            return String(format: "(%04X,%04X)", tag >> 16, tag & 0xFFFF)
+        case .unreadableDataSet:
+            return "a data set that cannot be read whole"
         }
     }
 }

@@ -294,6 +294,38 @@ final class DicomJPEGLSCodecTests: XCTestCase {
         XCTAssertThrowsError(try JPEGLSDecoder().decodeSingleComponent(rgbEncoded, as: UInt8.self))
     }
 
+    /// Issue #3742: LIMIT follows MAXVAL and not the precision of the frame (T.87 4.4). P = 16 with an LSE segment of
+    /// MAXVAL 4095, and edges that need escape codes. FFmpeg 9.0.2 reads both streams: the first exactly, the second within
+    /// NEAR.
+    func test_maximumValueBelowThePrecision_setsTheLimitOfTheEscapeCodes() throws {
+        let rows: [[Int]] = (0..<16).map { (y: Int) -> [Int] in
+            (0..<32).map { (x: Int) -> Int in
+                (10..<14).contains(x) && (5..<11).contains(y) ? 2000 - (x + y) % 3 : 20 + (x * 7 + y * 13) % 4
+            }
+        }
+        let streams: [(near: Int, base64: String)] = [
+            (near: 0, base64: "/9j/9wALEAAQACABAREA//gADQEP/wASAEMBFABA/9oACAEBAAAAAGeLEiirKUq1VbVVtVW1Vbtl2hRosCBEhwQRQwQRQwhCMIQj"
+                + "CEIwhCMD4iMRExETERMRExETERMREX4kTJJkkySZJMkmSWSHLJLJLJLJLJLJLJLIPLJLUAAAAAB9ygQIYAAAAAPt9SBUgVIFUCAd"
+                + "QKoFAhSOFGgVQKoFUCqEdUCqBBA3CgoFUCqBVAqGgVQKokJyIsKoFUCqBVAoOgVQKlhyOGWqBVAqgVQIDqCqCgg3JJBVB0HQdEfQ"
+                + "dBAAAAAAH3SaLChUHQdB0HGg6DweDweDweDAcHg8Hg8Hg8HggA8Hg8Hg8PDw8QHw8PDw8PDw4v/Z"),
+            (near: 2, base64: "/9j/9wALEAAQACABAREA//gADQEP/wASAEMBFABA/9oACAEBAAIAAF41EklVV/9/CUZaMQjT/zmQmREbwtEqUgvfKI0iTYGXhbJK"
+                + "SAAAAAAOKwlAAAAAABxUpByUAQlAUHUFUBSDlDsFgqCqCodRyV8o6qHlGoVQKh/8/9k=")
+        ]
+        let preset = try JPEGLSPresetParameters(maxValue: 4095, threshold1: 18, threshold2: 67, threshold3: 276, reset: 64)
+        let image = try MultiComponentImageData.grayscale(pixels: rows, bitsPerSample: 16)
+        for (near, base64) in streams {
+            let stream = try XCTUnwrap(Data(base64Encoded: base64))
+            let decoded = try JPEGLSDecoder().decode(stream).components[0].pixels.flatMap { $0 }
+            XCTAssertEqual(decoded.count, 512)
+            let differences = zip(decoded, rows.flatMap { $0 }).map { abs($0 - $1) }
+            XCTAssertLessThanOrEqual(try XCTUnwrap(differences.max()), near)
+            let plane = try JPEGLSDecoder().decodeSingleComponent(stream, as: UInt16.self).samples
+            XCTAssertEqual(plane.withUnsafeBytes { $0.bindMemory(to: UInt16.self).map(Int.init) }, decoded)
+            // The encoder writes the stream that was read outside this module.
+            XCTAssertEqual(try JPEGLSEncoder().encode(image, configuration: .init(near: near, presetParameters: preset)), stream)
+        }
+    }
+
     /// Issue #2904: real CharLS streams (DCMTK 3.7.0 `dcmcjpls`, 1×3 8-bit lossless) that end their entropy data in
     /// 0xFF and write a fill byte before EOI, plus a stream whose last entropy byte is ≥ 0x80. The byte arrays come
     /// from JLSwift `Tests/JPEGLSTests/JPEGLSFillByteTests.swift` (commit 803b279, Apache-2.0).
@@ -419,6 +451,182 @@ final class DicomJPEGLSCodecTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// The LSE segment (types 2 and 3) of mapping table 1; `width` is the entry width a type 2 segment states.
+    private static func mappingSegment(_ type: UInt8, width: UInt8? = nil, entries: [UInt8]) -> Data {
+        let body = [type, 1] + (width.map { [$0] } ?? []) + entries
+        return Data([0xFF, 0xF8, UInt8((body.count + 2) >> 8), UInt8((body.count + 2) & 0xFF)] + body)
+    }
+
+    func test_mappingTableContinuations_joinTheirEntriesInOrderAndRefuseAPartialEntry() throws {
+        let image = try MultiComponentImageData.grayscale(pixels: [[0, 1], [2, 3]], bitsPerSample: 8)
+        let plain = try JPEGLSEncoder().encode(image, configuration: .init())
+        let start = Self.mappingSegment(2, width: 2, entries: [0, 1, 1, 0])
+        let stream = plain.prefix(2) + start + Self.mappingSegment(3, entries: [2, 0, 0, 7]) + Self.mappingSegment(3, entries: [])
+            + Self.mappingSegment(3, entries: [0xFF, 0xFF]) + plain.dropFirst(2)
+        XCTAssertEqual(try JPEGLSParser(data: Data(stream)).parse().mappingTables,
+                       [1: try JPEGLSMappingTable(id: 1, entryWidth: 2, entries: [1, 256, 512, 7, 65535])])
+        XCTAssertThrowsError(try JPEGLSParser(data: plain.prefix(2) + start + Self.mappingSegment(3, entries: [5]) + plain.dropFirst(2)).parse()) { error in
+            guard case JPEGLSError.invalidBitstreamStructure(let reason) = error else { return XCTFail("\(error)") }
+            XCTAssertTrue(reason.contains("continuation data length 1"), reason)
+        }
+    }
+
+    /// Each continuation copied and checked the whole table again, so a file of a few megabytes took minutes to open.
+    func test_mappingTableContinuations_areNotReadAgainAtEachSegment() throws {
+        let image = try MultiComponentImageData.grayscale(pixels: [[0, 1], [2, 3]], bitsPerSample: 8)
+        let plain = try JPEGLSEncoder().encode(image, configuration: .init())
+        let table = Self.mappingSegment(2, width: 1, entries: [UInt8](repeating: 9, count: 65_530))
+        let continuation = Self.mappingSegment(3, entries: [])
+        // A comment segment of the same length costs the parser the same, without touching the table.
+        let comment = Data([0xFF, 0xFE, 0, UInt8(continuation.count - 2)] + continuation.dropFirst(4))
+        func parseTime(repeating segment: Data) throws -> UInt64 {
+            let stream = plain.prefix(2) + table + Data([Data](repeating: segment, count: 300).joined()) + plain.dropFirst(2)
+            return try (0..<3).map { _ in
+                let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                XCTAssertEqual(try JPEGLSParser(data: Data(stream)).parse().mappingTables[1]?.count, 65_530)
+                return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start
+            }.min() ?? 0
+        }
+        XCTAssertLessThan(try parseTime(repeating: continuation), try parseTime(repeating: comment) * 10)
+    }
+
+    /// Issue #3648: the identifiers only name the components; the scan still lists them in the frame's order.
+    func test_decoder_repeatedComponentIdentifiers_decodesEveryInterleaveModeByPosition() throws {
+        let width = 5, height = 4
+        let rgb = Self.samples(width: width, height: height, precision: 8, components: 3)
+        let descriptor = Self.descriptor(width: width, height: height, bitsStored: 8, samples: 3)
+        let image = try Self.rgbImage(rgb, width: width, height: height)
+        for mode: JPEGLSInterleaveMode in [.none, .line, .sample] {
+            let encoded = try JPEGLSEncoder().encode(image, configuration: .init(interleaveMode: mode))
+            for identifiers: [UInt8] in [[1, 1, 1], [1, 1, 2], [1, 2, 1]] {
+                let stream = try Self.settingComponentIdentifiers(encoded, frame: identifiers, scan: identifiers)
+                XCTAssertEqual(try JPEGLSParser(data: stream).parse().frameHeader.components.map(\.id), identifiers)
+                XCTAssertEqual(try JPEGLSDecoder().decode(stream).components.map(\.pixels), image.components.map(\.pixels),
+                               "\(mode) \(identifiers)")
+                XCTAssertEqual(try DicomJLSwiftBackend.decodeSynchronously(stream, descriptor: descriptor).buffer.data, Data(rgb.map(UInt8.init)))
+            }
+        }
+    }
+
+    /// Issue #3648: in another order, a repeated identifier does not say which component each line belongs to.
+    func test_decoder_repeatedComponentIdentifiersInAnotherScanOrder_isRefusedTyped() throws {
+        let image = try Self.rgbImage(Self.samples(width: 5, height: 4, precision: 8, components: 3), width: 5, height: 4)
+        let encoded = try JPEGLSEncoder().encode(image, configuration: .init(interleaveMode: .line))
+        let ambiguous = try Self.settingComponentIdentifiers(encoded, frame: [1, 1, 2], scan: [1, 2, 1])
+        XCTAssertThrowsError(try JPEGLSDecoder().decode(ambiguous)) { error in
+            guard let error = error as? JPEGLSError, case .parameterMismatch(let reason) = error else {
+                return XCTFail("Expected typed component-mapping rejection, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("repeated component"), reason)
+        }
+        // Distinct identifiers name their component in any order, as before.
+        let reordered = try Self.settingComponentIdentifiers(encoded, frame: [1, 2, 3], scan: [3, 1, 2])
+        XCTAssertEqual(try JPEGLSDecoder().decode(reordered).components.map(\.pixels), image.components.map(\.pixels))
+    }
+
+    /// A sampling factor other than 1 sends the decoded planes through the checks of `MultiComponentImageData`, which
+    /// took a repeated identifier for a programming error and stopped the process.
+    func test_decoder_repeatedComponentIdentifiersWithAnotherSamplingFactor_decodesOrFailsTyped() throws {
+        let width = 5, height = 4
+        let rgb = Self.samples(width: width, height: height, precision: 8, components: 3)
+        let descriptor = Self.descriptor(width: width, height: height, bitsStored: 8, samples: 3)
+        let image = try Self.rgbImage(rgb, width: width, height: height)
+        for mode: JPEGLSInterleaveMode in [.none, .line, .sample] {
+            let encoded = try JPEGLSEncoder().encode(image, configuration: .init(interleaveMode: mode))
+            let repeated = try Self.settingComponentIdentifiers(encoded, frame: [1, 1, 1], scan: [1, 1, 1])
+            // The three components at 2x1 are as full as at 1x1.
+            var uniform = repeated
+            for component in 0..<3 { uniform = try Self.settingSamplingFactors(uniform, component: component, to: 0x21) }
+            XCTAssertEqual(try DicomJLSwiftBackend.decodeSynchronously(uniform, descriptor: descriptor).buffer.data, Data(rgb.map(UInt8.init)), "\(mode)")
+            guard mode == .line else { continue }
+            // Two components of half the width: not the RGB frame the attributes describe.
+            let subsampled = try Self.settingSamplingFactors(repeated, component: 0, to: 0x21)
+            XCTAssertThrowsError(try DicomJLSwiftBackend.decodeSynchronously(subsampled, descriptor: descriptor)) { error in
+                XCTAssertTrue(error is DicomJLSwiftBackendError, "\(error)")
+            }
+        }
+    }
+
+    /// Issue #4063: a line-interleaved scan takes the length of its lines from the sampling factors, and zero, which no
+    /// encoder writes, gave a component without samples.
+    func test_decoder_lineInterleavedFrameWithAnInvalidSamplingFactor_isRefusedTyped() throws {
+        let width = 11, height = 7
+        for precision in [8, 12, 16] {
+            let rgb = Self.samples(width: width, height: height, precision: precision, components: 3)
+            let descriptor = Self.descriptor(width: width, height: height, bitsStored: precision, samples: 3)
+            let image = try Self.rgbImage(rgb, width: width, height: height, precision: precision)
+            let expected = Self.littleEndian(rgb, bitsAllocated: descriptor.bitsAllocated)
+            for mode: JPEGLSInterleaveMode in [.none, .line, .sample] {
+                let encoded = try JPEGLSEncoder().encode(image, configuration: .init(interleaveMode: mode))
+                XCTAssertEqual(try DicomJLSwiftBackend.decodeSynchronously(encoded, descriptor: descriptor).buffer.data, expected,
+                               "P\(precision) \(mode)")
+                guard mode == .line else { continue }
+                for component in 0..<3 {
+                    for sampling: UInt8 in [0x01, 0x10, 0x00, 0x51, 0x15, 0xF1] {
+                        let name = "P\(precision) component \(component) sampling \(String(sampling, radix: 16))"
+                        let stream = try Self.settingSamplingFactors(encoded, component: component, to: sampling)
+                        XCTAssertThrowsError(try JPEGLSDecoder().decode(stream), name) { error in
+                            guard let error = error as? JPEGLSError, case .invalidFrameHeader(let reason) = error else {
+                                return XCTFail("\(name): expected a typed sampling rejection, got \(error)")
+                            }
+                            XCTAssertTrue(reason.contains("Sampling factors"), reason)
+                        }
+                        XCTAssertThrowsError(try DicomJLSwiftBackend.decodeSynchronously(stream, descriptor: descriptor), name) { error in
+                            guard case DicomJLSwiftBackendError.codestreamRejected = error else { return XCTFail("\(name): \(error)") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #4063: one component has the size of the frame whatever its sampling byte says, so the frame still opens.
+    func test_decoder_grayscaleFrameWithAnInvalidSamplingFactor_keepsItsPixels() throws {
+        let width = 11, height = 7
+        for precision in [8, 12, 16] {
+            let gray = Self.samples(width: width, height: height, precision: precision, components: 1)
+            let descriptor = Self.descriptor(width: width, height: height, bitsStored: precision)
+            let rows = stride(from: 0, to: gray.count, by: width).map { gray[$0..<($0 + width)].map(Int.init) }
+            let encoded = try JPEGLSEncoder().encode(.grayscale(pixels: rows, bitsPerSample: precision), configuration: .init(interleaveMode: .none))
+            let expected = Self.littleEndian(gray, bitsAllocated: descriptor.bitsAllocated)
+            for sampling: UInt8 in [0x11, 0x01, 0x10, 0x00, 0x51, 0xFF] {
+                let stream = try Self.settingSamplingFactors(encoded, component: 0, to: sampling)
+                XCTAssertEqual(try DicomJLSwiftBackend.decodeSynchronously(stream, descriptor: descriptor).buffer.data, expected,
+                               "P\(precision) sampling \(String(sampling, radix: 16))")
+            }
+        }
+    }
+
+    private static func settingSamplingFactors(_ encoded: Data, component: Int, to sampling: UInt8) throws -> Data {
+        var stream = encoded
+        let sof = try XCTUnwrap(encoded.range(of: Data([0xFF, 0xF7]))).lowerBound
+        stream[sof + 11 + 3 * component] = sampling
+        return stream
+    }
+
+    private static func rgbImage(_ rgb: [UInt16], width: Int, height: Int, precision: Int = 8) throws -> MultiComponentImageData {
+        func rows(_ component: Int) -> [[Int]] {
+            (0..<height).map { row in (0..<width).map { Int(rgb[(row * width + $0) * 3 + component]) } }
+        }
+        return try .rgb(redPixels: rows(0), greenPixels: rows(1), bluePixels: rows(2), bitsPerSample: precision)
+    }
+
+    private static func settingComponentIdentifiers(_ encoded: Data, frame: [UInt8], scan: [UInt8]) throws -> Data {
+        let parsed = try JPEGLSParser(data: encoded).parse()
+        var stream = encoded
+        let sof = try XCTUnwrap(encoded.range(of: Data([0xFF, 0xF7]))).lowerBound
+        for (index, identifier) in frame.enumerated() { stream[sof + 10 + 3 * index] = identifier }
+        var component = 0
+        for (header, range) in zip(parsed.scanHeaders, parsed.scanDataRanges) {
+            let sos = range.lowerBound - (8 + 2 * header.componentCount)
+            for index in 0..<header.componentCount {
+                stream[sos + 5 + 2 * index] = scan[component]
+                component += 1
+            }
+        }
+        return stream
     }
 
     // MARK: - DICOM-forbidden features, truncation and malformed input

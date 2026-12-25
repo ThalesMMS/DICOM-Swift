@@ -362,13 +362,6 @@ enum DicomSurfaceSegmentationParser {
         for tag: DicomTag,
         limitsLargeValues: Bool = false
     ) -> [DicomSequenceItem] {
-        guard let metadata = decoder.tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= decoder.dicomData.count else {
-            return []
-        }
-        let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) ?? .explicitVRLittleEndian
         let limit: DicomSequenceValueParser.ValueLengthLimit?
         if limitsLargeValues {
             limit = { nestedTag, _, _ in
@@ -387,15 +380,7 @@ enum DicomSurfaceSegmentationParser {
         } else {
             limit = nil
         }
-        return (try? DicomSequenceValueParser.parseItems(
-            in: decoder.dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: decoder.littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: decoder.activeCharacterSet,
-            valueLengthLimit: limit
-        )) ?? []
+        return decoder.sequenceItemsUnsafe(for: tag, valueLengthLimit: limit)
     }
 
     private static func uint32Value(in decoder: DCMDecoder, for tag: DicomTag) -> Int? {

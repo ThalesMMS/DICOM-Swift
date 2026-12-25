@@ -539,9 +539,15 @@ extension DCMDecoder {
     /// RGB8 display samples of a frame already decoded to interleaved stored samples (issue #2821): PALETTE COLOR
     /// indices through the object's palette (segmented palettes included), YBR_FULL and YBR_FULL_422 through the
     /// same YBR conversion as native frames, RGB as it is. A decoded YBR_FULL_422 frame carries a full sample triplet
-    /// per pixel, so it converts like YBR_FULL.
+    /// per pixel, so it converts like YBR_FULL. A MONOCHROME2 frame with a supplemental palette (issue #3427) takes
+    /// the palette's colours from its first mapped value up and the gray of its own window below it, unless the
+    /// frame's own Pixel Presentation is MONOCHROME (issue #3433).
     public func displayRGB8(decodedFrame: DicomDecodedFrame) throws -> Data {
         try synchronized {
+            if !decodedFrame.pixels.isColor, let palette = supplementalPaletteColorLookupTable,
+               DicomSupplementalPaletteColor.isDeclared(in: dataSet, frameIndex: decodedFrame.index) {
+                return supplementalPaletteDisplayRGB8(decodedFrame: decodedFrame, palette: palette)
+            }
             var stored = decodedFrame.storedSampleData()
             let metadata = makeNativeColorMetadataUnsafe(descriptor: nil)
             // Issue #3117: signed palette indices (Pixel Representation 1) are read as their unsigned bit pattern,
@@ -692,7 +698,8 @@ extension DCMDecoder {
 
     private func makePaletteColorLookupTableUnsafe() -> DicomPaletteColorLookupTable? {
         guard let reds, let greens, let blues else {
-            return nil
+            // No tables: the well-known palette named by Palette Color Lookup Table UID (issue #3403).
+            return Self.wellKnownPaletteColorLookupTable(in: dataSet)
         }
 
         let count = min(reds.count, greens.count, blues.count)

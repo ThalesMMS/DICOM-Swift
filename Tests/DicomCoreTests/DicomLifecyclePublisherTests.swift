@@ -147,6 +147,46 @@ final class DicomLifecyclePublisherTests: XCTestCase {
         XCTAssertTrue(items.filter { $0.destinationID != "d0" }.allSatisfy { $0.priority == .routine })
     }
 
+    func test_mixedSubjects_enqueueOneObligationPerDestinationWithOnlyTheirObjects() async throws {
+        let ct = try deliveryPart10("2.25.2358010"), pt = try deliveryPart10("2.25.2358011")
+        let sr = try deliveryPart10("2.25.2358012")
+        defer { for file in [ct, pt, sr] { try? FileManager.default.removeItem(at: file) } }
+        let files = ["ct": [ct], "pt": [pt], "sr": [sr]]
+        let destinations = [
+            DicomRoutingDestination(id: "archive", kind: .dimseStore, displayName: "test", acceptsLossy: false),
+            DicomRoutingDestination(id: "nuclear", kind: .stowRS, displayName: "test", acceptsLossy: false),
+            DicomRoutingDestination(id: "hook", kind: .webhook, displayName: "test", acceptsLossy: false)
+        ]
+        func rule(_ id: String, _ modalities: Set<String>, _ destination: String,
+                  priority: DicomRoutingPriority = .routine) -> DicomRoutingRule {
+            .init(id: id, name: id, criteria: [.modality(in: modalities)], destinationID: destination,
+                  priority: priority, requiresPHIAuthorization: false,
+                  createdAt: .distantPast, updatedAt: .distantPast)
+        }
+        let subjects = ["CT", "PT", "SR"].map {
+            DicomRoutingSubject(sopInstanceUID: $0.lowercased(), sopClassUID: "2", studyInstanceUID: "3",
+                seriesInstanceUID: "4", modality: $0, transferSyntaxUID: "1.2.840.10008.1.2.1")
+        }
+        let outbox = DicomInMemoryDeliveryOutbox()
+        let publisher = DicomLifecyclePublisher(sink: DicomInMemoryLifecycleEventSink(outbox: outbox),
+            evaluator: .init(rules: [rule("ct", ["CT"], "archive"), rule("pt", ["PT"], "archive", priority: .stat),
+                rule("nuclear", ["PT"], "nuclear"), rule("hook", ["CT", "PT"], "hook")],
+                destinations: DicomRoutingDestinationCatalog(destinations: destinations)),
+            destinations: Dictionary(uniqueKeysWithValues: destinations.map { ($0.id, $0) }),
+            objectURLs: { _, subject in files[subject.sopInstanceUID] ?? [] }, subjectsProvider: { _ in subjects })
+
+        let publication = try await publisher.publish(event())
+
+        XCTAssertEqual(publication.plans.map(\.subject), subjects)
+        let items = try await outbox.fetch(states: [.pending])
+        XCTAssertEqual(items.count, 3)
+        let archive = try XCTUnwrap(items.first { $0.destinationID == "archive" })
+        XCTAssertEqual(archive.payload, .objects([ct, pt]))
+        XCTAssertEqual(archive.priority, .stat)
+        XCTAssertEqual(items.first { $0.destinationID == "nuclear" }?.payload, .objects([pt]))
+        XCTAssertEqual(items.filter { $0.destinationID == "hook" }.count, 1)
+    }
+
     func test_publication_accountsForPayloadBytesBeforeLimitedDelivery() async throws {
         let files = try ["2.25.2358002", "2.25.2358003"].map(deliveryPart10)
         defer { for file in files { try? FileManager.default.removeItem(at: file) } }

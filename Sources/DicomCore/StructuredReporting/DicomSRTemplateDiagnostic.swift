@@ -15,6 +15,8 @@ public struct DicomSRTemplateDiagnostic: Equatable, Sendable {
         case unitsMismatch, conditionViolated, notExtensibleExtraItem, byReferenceNotPermitted
         case byReferenceUnresolved, includeMissing, templateUnknown, contextGroupNotChecked
         case customConditionNotEvaluated, definedTermSubstituted, extraItem
+        /// The code is not among those the generated PS3.16 table lists for the row's context group.
+        case contextGroupValueNotListed
     }
     public let templateIdentifier: String
     public let rowID: String

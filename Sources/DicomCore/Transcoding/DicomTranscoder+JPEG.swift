@@ -25,6 +25,7 @@ extension DicomTranscoder {
             throw TranscodeError.routeUnsupported(sourceUID: source.rawValue, destinationUID: destination.rawValue,
                                                   diagnostics: [(error as? LocalizedError)?.errorDescription ?? "\(error)"])
         }
+        try Self.requireRGBSamples(decoder: decoder, destination: destination, intent: intent)
         return descriptor
     }
 
@@ -43,7 +44,8 @@ extension DicomTranscoder {
         var encodedByteCount = 0
         var uncompressedByteCount = 0
         for index in 0..<frameCount {
-            let storedBytes = try await storedFrameBytes(frameReader: frameReader, decoder: decoder, frameIndex: index, source: source, environment: environment)
+            let storedBytes = try await storedFrameBytes(frameReader: frameReader, decoder: decoder, frameIndex: index, source: source,
+                                                         destination: destination, environment: environment)
             uncompressedByteCount += storedBytes.count
             let frame = DicomCodecDecodedFrame(buffer: .owned(storedBytes), width: descriptor.columns, height: descriptor.rows,
                                                bitsPerSample: descriptor.bitsStored, componentCount: descriptor.samplesPerPixel)
@@ -59,9 +61,9 @@ extension DicomTranscoder {
                                                   reason: (error as? LocalizedError)?.errorDescription ?? "\(error)")
             }
         }
-        var dataSet = decoder.dataSet
+        var dataSet = try Self.dataSet(of: decoder, for: destination)
         Self.replaceEncapsulatedPixelData(in: &dataSet, with: try Self.encapsulate(fragments: fragments))
-        Self.applyDestinationPixelMetadata(to: &dataSet, destination: destination, descriptor: descriptor, intent: intent)
+        try Self.applyDestinationPixelMetadata(to: &dataSet, destination: destination, descriptor: descriptor, intent: intent, decoder: decoder)
         var outputSOPInstanceUID: String?
         if intent.isLossy {
             let derived = DicomDataSetWriter.makeUID()

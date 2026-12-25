@@ -25,7 +25,9 @@ public actor DicomBackupVerifier {
         }
     }
     public init() {}
-    /// The provider root is the inventory's destination prefix. Head checks do not earn verification.
+    /// The provider root is the inventory's destination prefix. Each object is read there once. Throws
+    /// `.unreachable` when the provider is lost on the way, and `.io` when an object cannot be read or `scratch` has no
+    /// space for it, which say nothing about the objects. Only bytes that were read and differ are a mismatch.
     public func verify(inventory: DicomBackupInventory, at destination: any DicomStorageProvider,
                        scratch: URL, isCancelled: @Sendable () -> Bool = { false }) async throws -> VerifyReport {
         try inventory.validate()
@@ -46,9 +48,6 @@ public actor DicomBackupVerifier {
             let temp = work.appendingPathComponent(UUID().uuidString)
             defer { try? fs.remove(temp) }
             do {
-                guard try await destination.head(object.objectKey) != nil else {
-                    missing.append(object.objectKey); continue
-                }
                 _ = try await destination.get(object.objectKey, to: temp, expectedSHA256: object.sha256,
                                               isCancelled: isCancelled)
                 let info = try StoragePath.info(temp, locator: object.objectKey, fileSystem: fs)
@@ -56,15 +55,19 @@ public actor DicomBackupVerifier {
                     throw DicomStorageProviderError.integrity(object.objectKey)
                 }
                 if object.objectKey != DicomBackupInventory.fileName { verified += 1 }
-            } catch DicomStorageProviderError.cancelled { throw DicomStorageProviderError.cancelled }
-            catch DicomStorageProviderError.notFound { missing.append(object.objectKey) }
-            catch { mismatched.append(object.objectKey) }
+            } catch DicomStorageProviderError.notFound { missing.append(object.objectKey) }
+            catch DicomStorageProviderError.integrity { mismatched.append(object.objectKey) }
+            catch DicomStudyPackageError.cancelled { throw DicomStorageProviderError.cancelled }
+            // A package finds the damage of a member while it reads it.
+            catch is DicomStudyPackageError { mismatched.append(object.objectKey) }
+            catch { throw StoragePath.mapped(error) }
         }
         let expected = Set(inventory.objects.map(\.objectKey) + [DicomBackupInventory.fileName])
         var unexpected: [String] = []
-        for info in try await destination.list(prefix: "") where !expected.contains(info.locator) {
+        for locator in try await destination.listLocators(prefix: "") where !expected.contains(locator)
+            && !locator.split(separator: "/").contains(where: { StoragePath.isSystemMetadata(String($0)) }) {
             try StoragePath.checkCancellation(isCancelled)
-            if try await destination.head(info.locator) != nil { unexpected.append(info.locator) }
+            if try await destination.exists(locator) { unexpected.append(locator) }
         }
         try StoragePath.checkCancellation(isCancelled)
         return .init(verifiedObjects: verified, mismatched: mismatched, missing: missing,

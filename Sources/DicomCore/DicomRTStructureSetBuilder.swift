@@ -37,6 +37,10 @@ public enum DicomRTStructureSetBuilder {
         ]
         if let name = structureSet.name { elements.append(text(0x30060004, .LO, name)) }
         if let description = structureSet.description { elements.append(text(0x30060006, .ST, description)) }
+        if let status = structureSet.approvalStatus { elements.append(text(0x300E0002, .CS, status)) }
+        if let date = structureSet.reviewDate { elements.append(text(0x300E0004, .DA, date)) }
+        if let time = structureSet.reviewTime { elements.append(text(0x300E0005, .TM, time)) }
+        if let name = structureSet.reviewerName { elements.append(text(0x300E0008, .PN, name)) }
         if !structureSet.referencedFramesOfReference.isEmpty {
             elements.append(sequence(0x30060010, structureSet.referencedFramesOfReference.map { frame in
                 var item = [text(0x00200052, .UI, frame.frameOfReferenceUID)]
@@ -172,14 +176,11 @@ public enum DicomRTStructureSetBuilder {
     }
 
     static func code(in data: DicomDataSet, tag: Int) -> DicomCodedConcept? {
-        guard let item = data.sequenceItems(for: tag).first?.dataSet,
-              let value = item.string(for: 0x00080100), let scheme = item.string(for: 0x00080102) else { return nil }
-        return DicomCodedConcept(codeValue: value, codingSchemeDesignator: scheme,
-            codeMeaning: item.string(for: 0x00080104), codingSchemeVersion: item.string(for: 0x00080103))
+        data.sequenceItems(for: tag).first.flatMap { DicomCodedConcept(dataSet: $0.dataSet) }
     }
 
     static func codeDataSet(_ code: DicomCodedConcept) -> DicomDataSet {
-        var elements = [text(0x00080100, .SH, code.codeValue), text(0x00080102, .SH, code.codingSchemeDesignator)]
+        var elements = code.codeElements
         if let meaning = code.codeMeaning { elements.append(text(0x00080104, .LO, meaning)) }
         if let version = code.codingSchemeVersion { elements.append(text(0x00080103, .SH, version)) }
         return DicomDataSet(elements: elements)

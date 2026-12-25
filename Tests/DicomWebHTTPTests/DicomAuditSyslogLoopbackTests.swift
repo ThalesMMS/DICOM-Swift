@@ -31,6 +31,35 @@ final class DicomAuditSyslogLoopbackTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(message.event, event()); XCTAssertEqual(message.messageID, "DICOM")
         XCTAssertEqual(message.priority, 86)
     }
+    /// Issue #3414: one unframed message per UDP datagram (RFC 5426).
+    func test_datagramLoopback_deliversOneUnframedMessagePerDatagram() async throws {
+        let receiver = DicomAuditSyslogReceiver(transport: .datagram)
+        let port = try await receiver.start(); defer { receiver.stop() }
+        let sink = try DicomAuditSyslogSink(host: "127.0.0.1", port: port, transport: .datagram)
+        try await sink.record(event())
+        try await sink.record(event())
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while receiver.received.count < 2 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(receiver.received.map(\.event), [event(), event()])
+        XCTAssertEqual(receiver.received.first?.priority, 86)
+    }
+    func test_datagramTransport_refusesTLSAndAMessageBeyondOneDatagram() async throws {
+        XCTAssertThrowsError(try DicomAuditSyslogSink(host: "127.0.0.1", port: 514, tls: .init(mode: .enabled),
+                                                      transport: .datagram)) {
+            XCTAssertEqual($0 as? DicomAuditError, .invalidConfiguration)
+        }
+        do {
+            _ = try await DicomAuditSyslogReceiver(tls: .init(mode: .enabled), transport: .datagram).start()
+            XCTFail("a datagram receiver has no TLS")
+        } catch { XCTAssertEqual(error as? DicomAuditError, .invalidConfiguration) }
+        let resources = (0..<4000).map { DicomResourceRef(kind: .study, id: "1.2.840.99999.\($0)") }
+        let large = DicomAuditMessages.dicomInstancesAccessed(principal: nil,
+            context: .init(protocol: .local, at: Date(timeIntervalSince1970: 0)), resources: resources)
+        XCTAssertGreaterThan(try DicomAuditSyslogFraming.message(large).count, DicomAuditSyslogTransport.maximumDatagramBytes)
+        let sink = try DicomAuditSyslogSink(host: "127.0.0.1", port: 514, transport: .datagram)
+        do { try await sink.record(large); XCTFail("the message does not fit one datagram") }
+        catch { XCTAssertEqual(error as? DicomAuditError, .invalidFrame) }
+    }
     func test_fragmentedAndCoalescedFrames_countUTF8Octets() throws {
         let message = try DicomAuditSyslogFraming.message(event())
         let framed = DicomAuditSyslogFraming.frame(message)

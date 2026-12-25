@@ -66,11 +66,10 @@ public final class DicomFileSetExporter: @unchecked Sendable {
             case .missingAttribute(let file, let attribute):
                 return "\(file) is missing the required \(attribute)."
             case .unsupportedSOPClass(let file, let uid):
-                return "\(file) uses SOP Class \(uid), which is not supported by " +
-                    "\(DicomFileSetExporter.applicationProfile)."
+                return DicomFileSet.unsupportedKindDescription(of: file, uid: uid)
             case .unsupportedTransferSyntax(let file, let uid):
-                return "\(file) uses transfer syntax \(uid), which is not supported by " +
-                    "\(DicomFileSetExporter.applicationProfile)."
+                return "\(file) is stored in a compression that a DICOMDIR archive does not allow. " +
+                    "To include it, export a DICOM ZIP without DICOMDIR. (Transfer Syntax \(uid))"
             case .duplicateSOPInstanceUID(let uid):
                 return "The selection contains duplicate SOP Instance UID \(uid)."
             case .inconsistentHierarchy(let reason):
@@ -107,24 +106,18 @@ public final class DicomFileSetExporter: @unchecked Sendable {
     private struct Source {
         let url: URL
         let fileSize: Int64
-        let patientID: String
-        let patientName: String
-        let studyInstanceUID: String
-        let studyID: String?
-        let studyDate: String?
-        let studyTime: String?
-        let studyDescription: String?
-        let accessionNumber: String?
-        let seriesInstanceUID: String
+        var study: DicomFileSetStudyValues
         let modality: String
         let seriesNumber: Int?
         let sopClassUID: String
-        let sopInstanceUID: String
         let transferSyntaxUID: String
-        let instanceNumber: Int?
         var referencedFileID: [String]
         /// Leaf record with the PS3.3 F.5 keys of the instance's record type.
         let record: DicomDirectoryImage
+
+        var studyInstanceUID: String { study.studyInstanceUID }
+        var seriesInstanceUID: String { study.seriesInstanceUID }
+        var sopInstanceUID: String { study.sopInstanceUID }
     }
 
     private let fileManager: FileManager
@@ -166,6 +159,7 @@ public final class DicomFileSetExporter: @unchecked Sendable {
 
         var sources = try files.map(parseSource)
         try validateHierarchy(sources)
+        sources = try Self.takingStudyValues(sources)
         sources.sort(by: Self.sourceOrder)
         var counters: [String: Int] = [:]
         for index in sources.indices {
@@ -257,7 +251,10 @@ public final class DicomFileSetExporter: @unchecked Sendable {
         let fileMeta = try DicomPart10FileMetaParser.parse(try Data(contentsOf: url, options: .mappedIfSafe))
         let record: DicomDirectoryImage
         do {
-            record = try DicomFileSet.leafRecord(for: try DicomPart10PixelDataPreserver.dataSet(from: decoder), fileMeta: fileMeta, fileID: [])
+            // The record takes its keys from the header; the Pixel Data only has to be there whole.
+            let dataSet = decoder.dataSet
+            if dataSet.contains(.pixelData) { _ = try DicomPart10PixelDataPreserver.pixelDataElement(from: decoder) }
+            record = try DicomFileSet.leafRecord(for: dataSet, fileMeta: fileMeta, fileID: [])
         } catch DicomFileSet.Error.unsupportedSOPClass(let uid) {
             throw ExportError.unsupportedSOPClass(file: fileName, uid: uid)
         } catch DicomFileSet.Error.inconsistentFileSet(let issues) {
@@ -272,21 +269,23 @@ public final class DicomFileSetExporter: @unchecked Sendable {
         return Source(
             url: url,
             fileSize: fileSize,
-            patientID: try required(.patientID, "Patient ID"),
-            patientName: optional(.patientName) ?? "",
-            studyInstanceUID: try required(.studyInstanceUID, "Study Instance UID"),
-            studyID: optional(.studyID),
-            studyDate: optional(.studyDate),
-            studyTime: optional(.studyTime),
-            studyDescription: optional(.studyDescription),
-            accessionNumber: optional(.accessionNumber),
-            seriesInstanceUID: try required(.seriesInstanceUID, "Series Instance UID"),
+            study: DicomFileSetStudyValues(
+                patientID: optional(.patientID),
+                patientName: optional(.patientName),
+                studyID: optional(.studyID),
+                studyDate: optional(.studyDate),
+                studyTime: optional(.studyTime),
+                studyDescription: optional(.studyDescription),
+                accessionNumber: optional(.accessionNumber),
+                studyInstanceUID: try required(.studyInstanceUID, "Study Instance UID"),
+                seriesInstanceUID: try required(.seriesInstanceUID, "Series Instance UID"),
+                sopInstanceUID: try required(.sopInstanceUID, "SOP Instance UID"),
+                isImage: record.recordType == "IMAGE"
+            ),
             modality: try required(.modality, "Modality"),
             seriesNumber: decoder.intValue(for: .seriesNumber),
             sopClassUID: sopClassUID,
-            sopInstanceUID: try required(.sopInstanceUID, "SOP Instance UID"),
             transferSyntaxUID: transferSyntaxUID,
-            instanceNumber: decoder.intValue(for: .instanceNumber),
             referencedFileID: [],
             record: record
         )
@@ -294,7 +293,6 @@ public final class DicomFileSetExporter: @unchecked Sendable {
 
     private func validateHierarchy(_ sources: [Source]) throws {
         var seenSOPInstanceUIDs: Set<String> = []
-        var patientByStudy: [String: String] = [:]
         var studyBySeries: [String: String] = [:]
         var seriesByInstance: [String: String] = [:]
         var directoryValues: [String: String] = [:]
@@ -303,51 +301,12 @@ public final class DicomFileSetExporter: @unchecked Sendable {
             guard seenSOPInstanceUIDs.insert(source.sopInstanceUID).inserted else {
                 throw ExportError.duplicateSOPInstanceUID(source.sopInstanceUID)
             }
-            try Self.assign(source.patientID, to: source.studyInstanceUID, in: &patientByStudy, label: "study")
             try Self.assign(source.studyInstanceUID, to: source.seriesInstanceUID, in: &studyBySeries, label: "series")
             try Self.assign(
                 source.seriesInstanceUID,
                 to: source.sopInstanceUID,
                 in: &seriesByInstance,
                 label: "instance"
-            )
-            // Scoped to the study: one Patient ID may carry different names across
-            // studies, and each name then gets its own PATIENT record.
-            try Self.validateDirectoryValue(
-                source.patientName,
-                field: "Patient Name",
-                scope: source.studyInstanceUID,
-                values: &directoryValues
-            )
-            try Self.validateDirectoryValue(
-                source.studyID,
-                field: "Study ID",
-                scope: source.studyInstanceUID,
-                values: &directoryValues
-            )
-            try Self.validateDirectoryValue(
-                source.studyDate,
-                field: "Study Date",
-                scope: source.studyInstanceUID,
-                values: &directoryValues
-            )
-            try Self.validateDirectoryValue(
-                source.studyTime,
-                field: "Study Time",
-                scope: source.studyInstanceUID,
-                values: &directoryValues
-            )
-            try Self.validateDirectoryValue(
-                source.studyDescription,
-                field: "Study Description",
-                scope: source.studyInstanceUID,
-                values: &directoryValues
-            )
-            try Self.validateDirectoryValue(
-                source.accessionNumber,
-                field: "Accession Number",
-                scope: source.studyInstanceUID,
-                values: &directoryValues
             )
             try Self.validateDirectoryValue(
                 source.modality,
@@ -361,6 +320,18 @@ public final class DicomFileSetExporter: @unchecked Sendable {
                 scope: source.seriesInstanceUID,
                 values: &directoryValues
             )
+        }
+    }
+
+    /// The sources with one set of patient and study values per study.
+    private static func takingStudyValues(_ sources: [Source]) throws -> [Source] {
+        let resolved: [DicomFileSetStudyValues]
+        do { resolved = try DicomFileSetStudyValues.resolved(sources.map(\.study)) }
+        catch let conflict as DicomFileSetStudyValues.Conflict { throw ExportError.inconsistentHierarchy(conflict.reason) }
+        return zip(sources, resolved).map { source, study in
+            var source = source
+            source.study = study
+            return source
         }
     }
 
@@ -391,14 +362,8 @@ public final class DicomFileSetExporter: @unchecked Sendable {
     }
 
     private static func makeDirectory(fileSetID: String, sources: [Source]) -> DicomDirectory {
-        // A study takes the one name its files carry: a file without the name
-        // must not split the study into a second PATIENT record.
-        var studyPatientNames: [String: String] = [:]
-        for source in sources where !source.patientName.isEmpty {
-            studyPatientNames[source.studyInstanceUID] = source.patientName
-        }
         func directoryPatientKey(of source: Source) -> [String] {
-            [source.patientID, studyPatientNames[source.studyInstanceUID] ?? ""]
+            [source.study.patientID ?? "", source.study.patientName ?? ""]
         }
         let patientKeys = Dictionary(grouping: sources, by: directoryPatientKey).keys
         let patients = patientKeys.sorted { $0.lexicographicallyPrecedes($1) }.map { patientKey in
@@ -419,14 +384,14 @@ public final class DicomFileSetExporter: @unchecked Sendable {
                                 referencedSOPClassUID: $0.sopClassUID,
                                 referencedSOPInstanceUID: $0.sopInstanceUID,
                                 referencedTransferSyntaxUID: $0.transferSyntaxUID,
-                                instanceNumber: $0.instanceNumber,
+                                instanceNumber: $0.record.instanceNumber,
                                 recordType: $0.record.recordType,
                                 keys: $0.record.keys
                             )
                         }
                     )
                 }
-                let first = studySources[0]
+                let first = studySources[0].study
                 return DicomDirectoryStudy(
                     studyInstanceUID: studyUID,
                     studyID: first.studyID,
@@ -443,12 +408,12 @@ public final class DicomFileSetExporter: @unchecked Sendable {
                 studies: studies
             )
         }
-        return DicomDirectory(fileSetID: fileSetID, patients: patients)
+        return DicomFileSet.numberingInstances(in: DicomDirectory(fileSetID: fileSetID, patients: patients))
     }
 
     private static func sourceOrder(_ lhs: Source, _ rhs: Source) -> Bool {
-        let left = [lhs.patientID, lhs.studyInstanceUID, lhs.seriesInstanceUID, lhs.sopInstanceUID]
-        let right = [rhs.patientID, rhs.studyInstanceUID, rhs.seriesInstanceUID, rhs.sopInstanceUID]
+        let left = [lhs.study.patientID ?? "", lhs.studyInstanceUID, lhs.seriesInstanceUID, lhs.sopInstanceUID]
+        let right = [rhs.study.patientID ?? "", rhs.studyInstanceUID, rhs.seriesInstanceUID, rhs.sopInstanceUID]
         return left.lexicographicallyPrecedes(right)
     }
 

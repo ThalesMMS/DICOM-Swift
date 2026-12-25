@@ -206,14 +206,17 @@ public struct DicomInstanceMerger: Sendable {
         let spacing: [Double]?
 
         init(decoder: DCMDecoder) throws {
+            try decoder.requireReadableSequences()
             encapsulated = decoder.compressedImage
             frameCount = max(decoder.nImages, Int(decoder.info(for: .numberOfFrames).trimmingCharacters(in: .whitespaces)) ?? 1)
-            // Pixel bytes are recovered only for the single-frame native sources the merge accepts.
-            dataSet = encapsulated || frameCount != 1 ? decoder.dataSet : try DicomPart10PixelDataPreserver.dataSet(from: decoder)
+            // What a source has after Pixel Data (signatures, padding, raw data) describes that source alone.
+            dataSet = DicomPart10PixelDataPreserver.describingPixelWords(of: decoder, in: decoder.dataSet)
             sopClassUID = decoder.info(for: .sopClassUID)
             sopInstanceUID = decoder.info(for: .sopInstanceUID)
             transferSyntaxUID = decoder.info(for: .transferSyntaxUID)
-            pixelBytes = encapsulated || frameCount != 1 ? Data() : (dataSet.element(for: .pixelData)?.bytesValue ?? Data())
+            // Pixel bytes are recovered only for the single-frame native sources the merge accepts.
+            pixelBytes = encapsulated || frameCount != 1 || !dataSet.contains(.pixelData)
+                ? Data() : (try DicomPart10PixelDataPreserver.pixelDataElement(from: decoder).bytesValue ?? Data())
             let position = dataSet.decimalStrings(for: .imagePositionPatient), orientation = dataSet.decimalStrings(for: .imageOrientationPatient)
             let spacing = dataSet.decimalStrings(for: .pixelSpacing)
             self.position = position.count == 3 ? position : nil

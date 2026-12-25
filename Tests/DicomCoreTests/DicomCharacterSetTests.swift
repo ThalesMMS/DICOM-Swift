@@ -165,6 +165,62 @@ final class DicomCharacterSetTests: XCTestCase {
         }
     }
 
+    /// Issue #4206: text without a declared set, or not valid in it.
+    func test_fallbackCharacterSet_readsOnlyTextThatNeitherItsDeclarationNorUTF8Explains() throws {
+        let name = "ИВАНОВ^ИВАН"
+        let cyrillic = Data(name.unicodeScalars.map { UInt8($0.value < 0x80 ? $0.value : $0.value - 0x0410 + 0xB0) })
+        let latin1 = try XCTUnwrap(String(data: cyrillic, encoding: .isoLatin1))
+        let fallback = DicomSpecificCharacterSet(definedTerms: ["ISO_IR 144"])
+        let cases: [(declared: String?, bytes: Data, read: String, readWithout: String)] = [
+            (nil, cyrillic, name, latin1),
+            ("ISO_IR 192", cyrillic, name, latin1),
+            (nil, Data(name.utf8), name, name),
+            ("ISO_IR 192", Data(name.utf8), name, name),
+            ("ISO_IR 100", Data([0x4A, 0x4F, 0x53, 0xC9]), "JOSÉ", "JOSÉ"),
+            (nil, Data("DOE^JANE".utf8), "DOE^JANE", "DOE^JANE")
+        ]
+        for (declared, bytes, read, readWithout) in cases {
+            let label = "\(declared ?? "none"): \(read)"
+            let person = explicitElement(DicomTag.patientName.rawValue, "PN", bytes)
+            let comment = explicitElement(0x0010_4000, "LT", bytes)
+            var item = Data([0xFE, 0xFF, 0x00, 0xE0])
+            item.append(length32(person.count))
+            item.append(person)
+            var data = Data()
+            if let declared { data.append(explicitElement(DicomTag.specificCharacterSet.rawValue, "CS", Data(declared.utf8))) }
+            for element in [person, comment, explicitElement(0x0040_0275, "SQ", item)] { data.append(element) }
+
+            let found = try DicomDataSetParser.dataSet(from: data, startingAt: 0, fallbackCharacterSet: fallback)
+            let without = try DicomDataSetParser.dataSet(from: data, startingAt: 0)
+
+            for (dataSet, expected) in [(found, read), (without, readWithout)] {
+                XCTAssertEqual(dataSet.string(for: DicomTag.patientName.rawValue), expected, label)
+                XCTAssertEqual(dataSet.string(for: 0x0010_4000), expected, label)
+                let item = dataSet.element(for: 0x0040_0275)?.sequenceItems.first?.dataSet
+                XCTAssertEqual(item?.string(for: DicomTag.patientName.rawValue), expected, label)
+            }
+        }
+    }
+
+    private func explicitElement(_ tag: Int, _ vr: String, _ value: Data) -> Data {
+        let padded = value.count.isMultiple(of: 2) ? value : value + Data([0x20])
+        var element = Data()
+        for shift in [16, 24, 0, 8] { element.append(UInt8(truncatingIfNeeded: tag >> shift)) }
+        element.append(Data(vr.utf8))
+        if vr == "SQ" {
+            element.append(Data([0, 0]))
+            element.append(length32(padded.count))
+        } else {
+            element.append(length32(padded.count).prefix(2))
+        }
+        element.append(padded)
+        return element
+    }
+
+    private func length32(_ count: Int) -> Data {
+        Data([UInt8(truncatingIfNeeded: count), UInt8(truncatingIfNeeded: count >> 8), 0, 0])
+    }
+
     func testSanitizedDisplayTextRemovesControlsWithoutRedactingContent() {
         let element = DicomDataElement(tag: DicomTag.patientName.rawValue,
                                        vr: .PN,

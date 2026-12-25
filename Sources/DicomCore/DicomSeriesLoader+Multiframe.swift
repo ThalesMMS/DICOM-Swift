@@ -22,12 +22,24 @@ extension DicomSeriesLoaderError {
         public let frameCount: Int
         public let transferSyntaxUID: String
         public let reason: String
+        /// Set when the pixels are supported and the refusal is of the geometry of the frames.
+        public let geometryFault: GeometryFault?
 
-        public init(sopClassUID: String, frameCount: Int, transferSyntaxUID: String, reason: String) {
+        public enum GeometryFault: Equatable, Sendable {
+            /// A frame states no position, orientation or pixel spacing.
+            case missing
+            case inconsistentPixelSpacing
+            /// The frame origins do not follow one line at even steps.
+            case irregularStack
+        }
+
+        public init(sopClassUID: String, frameCount: Int, transferSyntaxUID: String, reason: String,
+                    geometryFault: GeometryFault? = nil) {
             self.sopClassUID = sopClassUID
             self.frameCount = frameCount
             self.transferSyntaxUID = transferSyntaxUID
             self.reason = reason
+            self.geometryFault = geometryFault
         }
     }
 }
@@ -79,7 +91,8 @@ extension DicomSeriesLoader {
 
         guard let groups = decoder.enhancedMultiframeFunctionalGroups else {
             throw enhancedError(format, sopClassUID: sopClassUID,
-                                reason: "the object carries no Shared or Per-Frame Functional Groups Sequence.")
+                                reason: "the object carries no Shared or Per-Frame Functional Groups Sequence.",
+                                geometryFault: .missing)
         }
         guard groups.perFrame.isEmpty || groups.perFrame.count == format.numberOfFrames else {
             throw enhancedError(format, sopClassUID: sopClassUID,
@@ -217,23 +230,26 @@ extension DicomSeriesLoader {
         }
         var referenceOrientation: DicomPlaneOrientation?
         var referenceSpacing: SIMD2<Double>?
-        var referencePosition: SIMD3<Double>?
         var positions = [Double]()
+        var framePositions = [SIMD3<Double>]()
 
         for frame in orderedFrames {
             let functionalGroups = frame.functionalGroups
             guard let orientation = functionalGroups.planeOrientation else {
                 throw enhancedError(format, sopClassUID: sopClassUID,
-                                    reason: "frame \(frame.index) has no Plane Orientation Functional Group.")
+                                    reason: "frame \(frame.index) has no Plane Orientation Functional Group.",
+                                    geometryFault: .missing)
             }
             guard let position = functionalGroups.planePosition else {
                 throw enhancedError(format, sopClassUID: sopClassUID,
-                                    reason: "frame \(frame.index) has no Plane Position Functional Group.")
+                                    reason: "frame \(frame.index) has no Plane Position Functional Group.",
+                                    geometryFault: .missing)
             }
             guard let spacing = functionalGroups.pixelMeasures?.pixelSpacing,
                   spacing.x.isFinite, spacing.y.isFinite, spacing.x > 0, spacing.y > 0 else {
                 throw enhancedError(format, sopClassUID: sopClassUID,
-                                    reason: "frame \(frame.index) has no Pixel Measures Functional Group with Pixel Spacing.")
+                                    reason: "frame \(frame.index) has no Pixel Measures Functional Group with Pixel Spacing.",
+                                    geometryFault: .missing)
             }
             // Issue #3362: cosines rounded to three decimals are neither unit within 1e-4 nor equal from frame to
             // frame within 1e-4; they are taken as the classic path takes them (issue #3324).
@@ -245,7 +261,8 @@ extension DicomSeriesLoader {
             }
             if let referenceSpacing, simd_length(referenceSpacing - spacing) > 1e-6 {
                 throw enhancedError(format, sopClassUID: sopClassUID,
-                                    reason: "the selected frames have inconsistent in-plane pixel spacing.")
+                                    reason: "the selected frames have inconsistent in-plane pixel spacing.",
+                                    geometryFault: .inconsistentPixelSpacing)
             }
             if referenceSpacing == nil { referenceSpacing = spacing }
             if let reference = referenceOrientation {
@@ -257,15 +274,7 @@ extension DicomSeriesLoader {
             }
             // Every frame is projected with the normal of the first one, as the classic path projects its slices.
             let normal = simd_normalize((referenceOrientation ?? unit).normal)
-            if let referencePosition {
-                let displacement = position.imagePositionPatient - referencePosition
-                guard simd_length(displacement - simd_dot(displacement, normal) * normal) <= 0.01 else {
-                    throw enhancedError(format, sopClassUID: sopClassUID,
-                                        reason: "the selected frame origins do not form a regular orthogonal stack.")
-                }
-            } else {
-                referencePosition = position.imagePositionPatient
-            }
+            framePositions.append(position.imagePositionPatient)
             positions.append(simd_dot(position.imagePositionPatient, normal))
         }
 
@@ -274,7 +283,8 @@ extension DicomSeriesLoader {
               let firstPosition = firstFrame.functionalGroups.planePosition?.imagePositionPatient,
               let pixelSpacing = firstFrame.functionalGroups.pixelMeasures?.pixelSpacing else {
             throw enhancedError(format, sopClassUID: sopClassUID,
-                                reason: "the functional groups do not provide usable geometry.")
+                                reason: "the functional groups do not provide usable geometry.",
+                                geometryFault: .missing)
         }
 
         // Slice spacing from adjacent position deltas (ordering already
@@ -285,13 +295,16 @@ extension DicomSeriesLoader {
             guard deltas.allSatisfy({ $0 > 1e-9 }) else {
                 throw DicomSeriesLoaderError.duplicateSlicePosition
             }
-            let median = deltas.sorted()[deltas.count / 2]
-            let maxDeviation = deltas.map { abs($0 - median) }.max() ?? 0
-            guard maxDeviation <= max(0.01, median * 0.05) else {
-                throw DicomSeriesLoaderError.variableSliceSpacing(median: median, maxDeviation: maxDeviation)
-            }
-            zSpacing = median
+            zSpacing = try Self.sliceSpacing(deltas: deltas, projections: positions,
+                                             normal: simd_normalize(orientation.normal)) { max(0.01, $0 * 0.05) }
         }
+        guard let stacking = Self.stackingDirection(of: framePositions, projections: positions,
+                                                    normal: simd_normalize(orientation.normal)) else {
+            throw enhancedError(format, sopClassUID: sopClassUID,
+                                reason: "the selected frame origins do not form a regular stack.",
+                                geometryFault: .irregularStack)
+        }
+        zSpacing *= stacking.lengthPerProjection
 
         // Decode frames one at a time, in spatial order, into the volume.
         let width = decoder.width
@@ -359,11 +372,10 @@ extension DicomSeriesLoader {
             }
         }
 
-        let normal = simd_normalize(orientation.normal)
         let orientationMatrix = simd_double3x3(columns: (
             simd_normalize(orientation.row),
             simd_normalize(orientation.column),
-            normal
+            stacking.direction
         ))
         let sliceVOIs = orderedFrames.map { $0.functionalGroups.frameVOI }
         let frameDefaultWindow = sliceVOIs.compactMap { $0?.windows.first }.first
@@ -403,12 +415,44 @@ extension DicomSeriesLoader {
         )
     }
 
+    /// The unit vector from one frame to the next and its length per millimetre along the normal: the normal itself
+    /// for frames stacked square to their plane, an oblique one for a tilted gantry (issue #3710). A line met within
+    /// 0.01 mm is preferred; then one met within the rounding of coordinates written with one decimal, which the
+    /// slice spacing accepts along the normal. Nil when the origins leave both by more, or by a quarter of the spacing.
+    private static func stackingDirection(
+        of positions: [SIMD3<Double>], projections: [Double], normal: SIMD3<Double>
+    ) -> (direction: SIMD3<Double>, lengthPerProjection: Double)? {
+        guard let first = positions.first, let last = positions.last,
+              let start = projections.first, let end = projections.last else { return nil }
+        func follows(_ step: SIMD3<Double>, within tolerance: Double) -> Bool {
+            zip(positions, projections).allSatisfy { simd_distance($0, first + ($1 - start) * step) <= tolerance }
+        }
+        if follows(normal, within: 0.01) { return (normal, 1) }
+        guard end > start else { return nil }
+        let step = (last - first) / (end - start)
+        let length = simd_length(step)
+        if follows(step, within: 0.01) { return (step / length, length) }
+        // The drift of one coordinate, on the three of them.
+        let spacing = (end - start) / Double(positions.count - 1)
+        let rounding = min(roundedPositionDriftMillimeters * 3.0.squareRoot(), spacing / 4)
+        if follows(normal, within: rounding) { return (normal, 1) }
+        return follows(step, within: rounding) ? (step / length, length) : nil
+    }
+
     /// Copies one decoded grayscale frame's stored values into `destination` from `base`; false for a colour frame.
     func storeGrayFrame(_ decoded: DicomDecodedFrame, format: DicomSeriesLoaderPixelFormat, count pixelsPerFrame: Int,
                         into destination: UnsafeMutableBufferPointer<Int16>, at base: Int, url: URL) throws -> Bool {
-        if decoded.metadata.photometricInterpretation == "MONOCHROME1" {
-            return try storeMonochrome1Frame(decoded, format: format, count: pixelsPerFrame, into: destination,
-                                             at: base, url: url)
+        let sampleWidth: Int
+        switch decoded.pixels {
+        case .gray16: sampleWidth = 16
+        case .gray8: sampleWidth = 8
+        case .rgb8, .rgb16: return false
+        }
+        // A word may hold more than its sample: a sign that is not extended, an overlay in the spare bits, or a High Bit
+        // above Bits Stored - 1 (PS3.5 8.1.1, issue #3733).
+        if decoded.metadata.photometricInterpretation == "MONOCHROME1" || !StoredBits(decoded.metadata, width: sampleWidth).isWholeWord {
+            return try storeStoredSamples(decoded, format: format, count: pixelsPerFrame, into: destination,
+                                          at: base, url: url)
         }
         switch decoded.pixels {
         case .gray16(let pixels):
@@ -441,12 +485,13 @@ extension DicomSeriesLoader {
         return true
     }
 
-    /// The decoded surface inverts MONOCHROME1 for display; the volume keeps the values written in the object, and the
-    /// inversion stays a display step after the modality rescale and VOI, as GDCM and the stream deliver them
-    /// (issue #3032). `storedSampleData()` undoes the display normalisation.
-    private func storeMonochrome1Frame(_ decoded: DicomDecodedFrame, format: DicomSeriesLoaderPixelFormat,
-                                       count pixelsPerFrame: Int, into destination: UnsafeMutableBufferPointer<Int16>,
-                                       at base: Int, url: URL) throws -> Bool {
+    /// Copies the samples as the 2D has them. The decoded surface inverts MONOCHROME1 for display; the volume keeps the
+    /// values written in the object, and the inversion stays a display step after the modality rescale and VOI, as GDCM
+    /// and the stream deliver them (issue #3032). `storedSampleData()` undoes the display normalisation and keeps only
+    /// the stored bits of each word, a signed sample extended from its top one.
+    private func storeStoredSamples(_ decoded: DicomDecodedFrame, format: DicomSeriesLoaderPixelFormat,
+                                    count pixelsPerFrame: Int, into destination: UnsafeMutableBufferPointer<Int16>,
+                                    at base: Int, url: URL) throws -> Bool {
         let bytesPerSample: Int
         switch decoded.pixels {
         case .gray16: bytesPerSample = 2
@@ -578,13 +623,15 @@ extension DicomSeriesLoader {
     private func enhancedError(
         _ format: DicomSeriesLoaderPixelFormat,
         sopClassUID: String,
-        reason: String
+        reason: String,
+        geometryFault: DicomSeriesLoaderError.EnhancedMultiframeContext.GeometryFault? = nil
     ) -> DicomSeriesLoaderError {
         .unsupportedEnhancedMultiframe(DicomSeriesLoaderError.EnhancedMultiframeContext(
             sopClassUID: sopClassUID.isEmpty ? "<unknown>" : sopClassUID,
             frameCount: format.numberOfFrames,
             transferSyntaxUID: format.transferSyntaxUID,
-            reason: reason
+            reason: reason,
+            geometryFault: geometryFault
         ))
     }
 }

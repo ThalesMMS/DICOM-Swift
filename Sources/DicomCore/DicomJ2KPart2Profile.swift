@@ -52,7 +52,7 @@ enum DicomJ2KPart2Profile {
     }
 
     /// The first violated PS3.5 rule of `uid` for a collection codestream, or nil. Wavelet-based collections are
-    /// permitted by PS3.5 and reported by `unsupportedReason` instead.
+    /// permitted by PS3.5 with the 9-7 and 5-3 filters of Part 1 only.
     static func violation(of uid: String, in inspection: DicomJ2KCodestreamInspector.Inspection) -> String? {
         guard isPart2(uid) else { return nil }
         guard inspection.capabilities & part2Flag != 0 else {
@@ -78,19 +78,20 @@ enum DicomJ2KPart2Profile {
                 return "a lossless-only transfer syntax requires reversible multiple component transformations"
             }
         }
+        guard annexJ.arbitraryKernelCollections == 0 else {
+            return "a wavelet-based multiple component transformation uses an arbitrary transformation kernel, which the .92/.93 syntaxes do not permit"
+        }
         if inspection.usesMultipleComponentTransform {
             return "the Annex G RCT/ICT (SGcod 1) cannot be combined with the Annex J transformation of the .92/.93 syntaxes"
         }
         return nil
     }
 
-    /// Why the own codec cannot decode a PS3.5-conformant collection (wavelet-based transformations, oversized
-    /// collections). Array-based dependency and decorrelation transformations, reversible or not, are decoded (#3246).
+    /// Why the own codec cannot decode a PS3.5-conformant collection (oversized collections, a reconstructed
+    /// component count other than the coded one). Array-based dependency and decorrelation transformations (#3246)
+    /// and wavelet-based ones (#3396), reversible or not, are decoded.
     static func unsupportedReason(_ inspection: DicomJ2KCodestreamInspector.Inspection) -> String? {
         guard let annexJ = inspection.annexJ else { return nil }
-        if annexJ.waveletBasedCollections > 0 {
-            return "wavelet-based multiple component transformations (T.801 J.3) are not implemented by the own codec"
-        }
         if annexJ.componentCount > maximumCollectionComponents {
             return "a collection of \(annexJ.componentCount) components exceeds the \(maximumCollectionComponents)-component bound"
         }

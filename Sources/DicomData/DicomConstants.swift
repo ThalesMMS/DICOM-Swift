@@ -1767,6 +1767,20 @@ public enum DicomVR: Int, Sendable {
 ///
 /// - ``jpegBaseline``
 /// - ``jpegExtended``
+/// - ``jpegSpectralSelection``
+/// - ``jpegFullProgression``
+/// - ``jpegExtendedArithmetic``
+/// - ``jpegSpectralSelectionArithmetic``
+/// - ``jpegFullProgressionArithmetic``
+/// - ``jpegLosslessArithmetic``
+/// - ``jpegExtendedHierarchical``
+/// - ``jpegExtendedHierarchicalArithmetic``
+/// - ``jpegSpectralSelectionHierarchical``
+/// - ``jpegSpectralSelectionHierarchicalArithmetic``
+/// - ``jpegFullProgressionHierarchical``
+/// - ``jpegFullProgressionHierarchicalArithmetic``
+/// - ``jpegLosslessHierarchical``
+/// - ``jpegLosslessHierarchicalArithmetic``
 /// - ``jpegLossless``
 /// - ``jpegLosslessFirstOrder``
 ///
@@ -1844,6 +1858,62 @@ public enum DicomTransferSyntax: String, CaseIterable, Sendable {
     /// Lossy JPEG 12 Bit Image Compression
     /// UID: 1.2.840.10008.1.2.4.51
     case jpegExtended = "1.2.840.10008.1.2.4.51"
+
+    /// JPEG Spectral Selection, Non-Hierarchical (Process 6 & 8) (Retired): progressive DCT, Huffman coding
+    /// UID: 1.2.840.10008.1.2.4.53
+    case jpegSpectralSelection = "1.2.840.10008.1.2.4.53"
+
+    /// JPEG Full Progression, Non-Hierarchical (Process 10 & 12) (Retired): progressive DCT, Huffman coding
+    /// UID: 1.2.840.10008.1.2.4.55
+    case jpegFullProgression = "1.2.840.10008.1.2.4.55"
+
+    /// JPEG Extended, Non-Hierarchical (Process 3 & 5) (Retired): sequential DCT, arithmetic coding
+    /// UID: 1.2.840.10008.1.2.4.52
+    case jpegExtendedArithmetic = "1.2.840.10008.1.2.4.52"
+
+    /// JPEG Spectral Selection, Non-Hierarchical (Process 7 & 9) (Retired): progressive DCT, arithmetic coding
+    /// UID: 1.2.840.10008.1.2.4.54
+    case jpegSpectralSelectionArithmetic = "1.2.840.10008.1.2.4.54"
+
+    /// JPEG Full Progression, Non-Hierarchical (Process 11 & 13) (Retired): progressive DCT, arithmetic coding
+    /// UID: 1.2.840.10008.1.2.4.56
+    case jpegFullProgressionArithmetic = "1.2.840.10008.1.2.4.56"
+
+    /// JPEG Lossless, Non-Hierarchical (Process 15) (Retired): predictive, arithmetic coding (SOF11); decoded, never written
+    /// UID: 1.2.840.10008.1.2.4.58
+    case jpegLosslessArithmetic = "1.2.840.10008.1.2.4.58"
+
+    /// JPEG Extended, Hierarchical (Process 16 & 18) (Retired): not decoded
+    /// UID: 1.2.840.10008.1.2.4.59
+    case jpegExtendedHierarchical = "1.2.840.10008.1.2.4.59"
+
+    /// JPEG Extended, Hierarchical (Process 17 & 19) (Retired): not decoded
+    /// UID: 1.2.840.10008.1.2.4.60
+    case jpegExtendedHierarchicalArithmetic = "1.2.840.10008.1.2.4.60"
+
+    /// JPEG Spectral Selection, Hierarchical (Process 20 & 22) (Retired): not decoded
+    /// UID: 1.2.840.10008.1.2.4.61
+    case jpegSpectralSelectionHierarchical = "1.2.840.10008.1.2.4.61"
+
+    /// JPEG Spectral Selection, Hierarchical (Process 21 & 23) (Retired): not decoded
+    /// UID: 1.2.840.10008.1.2.4.62
+    case jpegSpectralSelectionHierarchicalArithmetic = "1.2.840.10008.1.2.4.62"
+
+    /// JPEG Full Progression, Hierarchical (Process 24 & 26) (Retired): not decoded
+    /// UID: 1.2.840.10008.1.2.4.63
+    case jpegFullProgressionHierarchical = "1.2.840.10008.1.2.4.63"
+
+    /// JPEG Full Progression, Hierarchical (Process 25 & 27) (Retired): not decoded
+    /// UID: 1.2.840.10008.1.2.4.64
+    case jpegFullProgressionHierarchicalArithmetic = "1.2.840.10008.1.2.4.64"
+
+    /// JPEG Lossless, Hierarchical (Process 28) (Retired): not decoded
+    /// UID: 1.2.840.10008.1.2.4.65
+    case jpegLosslessHierarchical = "1.2.840.10008.1.2.4.65"
+
+    /// JPEG Lossless, Hierarchical (Process 29) (Retired): not decoded
+    /// UID: 1.2.840.10008.1.2.4.66
+    case jpegLosslessHierarchicalArithmetic = "1.2.840.10008.1.2.4.66"
 
     /// JPEG Lossless, Non-Hierarchical (Process 14)
     /// UID: 1.2.840.10008.1.2.4.57
@@ -2022,6 +2092,20 @@ public enum DicomTransferSyntax: String, CaseIterable, Sendable {
             return false
         case .jpegBaseline,
              .jpegExtended,
+             .jpegSpectralSelection,
+             .jpegFullProgression,
+             .jpegExtendedArithmetic,
+             .jpegSpectralSelectionArithmetic,
+             .jpegFullProgressionArithmetic,
+             .jpegLosslessArithmetic,
+             .jpegExtendedHierarchical,
+             .jpegExtendedHierarchicalArithmetic,
+             .jpegSpectralSelectionHierarchical,
+             .jpegSpectralSelectionHierarchicalArithmetic,
+             .jpegFullProgressionHierarchical,
+             .jpegFullProgressionHierarchicalArithmetic,
+             .jpegLosslessHierarchical,
+             .jpegLosslessHierarchicalArithmetic,
              .jpegLossless,
              .jpegLosslessFirstOrder,
              .jpegLSLossless,

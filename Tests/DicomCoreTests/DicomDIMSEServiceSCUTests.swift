@@ -902,6 +902,107 @@ final class DicomDIMSEServiceSCUTests: XCTestCase {
         XCTAssertNotNil(transport.writtenDataSets[0].element(for: DicomWorkflowTag.scheduledStepAttributesSequence))
     }
 
+    /// Issue #3956: the text of the three workflow messages is Unicode, so each declares the character set it needs.
+    func test_worklistAndMPPS_accentedText_declareTheCharacterSet() throws {
+        let transport = DIMSEScriptedTransport(supportedAbstractSyntaxUIDs: [
+            DicomNetworkUID.modalityWorklistInformationModelFind,
+            DicomNetworkUID.modalityPerformedProcedureStepSOPClass
+        ])
+        let service = makeService()
+        let item = DicomModalityWorklistItem(dataSet: DicomDataSet(elements: [
+            element(DicomWorkflowTag.requestedProcedureDescription, .LO, "Tórax"),
+            DicomDataElement(tag: DicomWorkflowTag.scheduledProcedureStepSequence, vr: .SQ, value: .sequence([
+                DicomSequenceItem(dataSet: DicomDataSet(elements: [
+                    element(DicomWorkflowTag.scheduledProcedureStepDescription, .LO, "TC de crânio"),
+                    element(DicomWorkflowTag.scheduledProcedureStepID, .SH, "SPS-1")
+                ]))
+            ]))
+        ]))
+
+        _ = try service.findModalityWorklist(query: DicomModalityWorklistQuery(patientName: "João*"), using: transport)
+        _ = try service.createMPPS(DicomMPPSCreateRequest(sopInstanceUID: "2.25.3956", worklistItem: item), using: transport)
+        _ = try service.updateMPPS(DicomMPPSUpdateRequest(sopInstanceUID: "2.25.3956", status: .discontinued,
+                                                          comments: "Paciente não colaborou"), using: transport)
+
+        XCTAssertEqual(transport.writtenDataSets.count, 3)
+        for dataSet in transport.writtenDataSets {
+            XCTAssertEqual(dataSet.string(for: .specificCharacterSet), "ISO_IR 100")
+        }
+        XCTAssertEqual(transport.writtenDataSets[0].string(for: DicomTag.patientName), "João*")
+        XCTAssertEqual(transport.writtenDataSets[1].string(for: DicomWorkflowTag.performedProcedureStepDescription),
+                       "TC de crânio")
+        let scheduled = transport.writtenDataSets[1].element(for: DicomWorkflowTag.scheduledStepAttributesSequence)?
+            .sequenceItems.first?.dataSet
+        XCTAssertEqual(scheduled?.string(for: DicomWorkflowTag.scheduledProcedureStepDescription), "TC de crânio")
+        XCTAssertEqual(scheduled?.string(for: DicomWorkflowTag.requestedProcedureDescription), "Tórax")
+        XCTAssertEqual(transport.writtenDataSets[2].string(for: DicomWorkflowTag.commentsOnPerformedProcedureStep),
+                       "Paciente não colaborou")
+    }
+
+    /// Issue #3973: the worklist answers only the keys asked for, and the MPPS repeats them.
+    func test_worklistIdentifier_asksForTheStudyAndThePatientDemographics() {
+        let identifier = DicomModalityWorklistQuery(patientName: "DOE*").identifier
+        for tag in [DicomTag.studyInstanceUID.rawValue, DicomWorkflowTag.patientBirthDate, DicomTag.patientSex.rawValue] {
+            XCTAssertNotNil(identifier.element(for: tag))
+            XCTAssertNil(identifier.string(for: tag)?.nilWhenEmpty)
+        }
+    }
+
+    /// Issue #3973: PS3.4 Table F.7.2-1, attributes of type 1 with a value and those of type 2 present even when empty.
+    func test_mppsCreate_carriesThePatientTheStudyAndEmptyType2Attributes() throws {
+        let transport = DIMSEScriptedTransport(supportedAbstractSyntaxUIDs: [
+            DicomNetworkUID.modalityPerformedProcedureStepSOPClass
+        ])
+        var worklist = worklistDataSet()
+        worklist.set(element(DicomTag.studyInstanceUID.rawValue, .UI, "2.25.3973"))
+        worklist.set(element(DicomWorkflowTag.patientBirthDate, .DA, "19700131"))
+        worklist.set(element(DicomTag.patientSex.rawValue, .CS, "F"))
+        worklist.remove(DicomWorkflowTag.accessionNumber)
+
+        _ = try makeService().createMPPS(
+            DicomMPPSCreateRequest(sopInstanceUID: "2.25.39730", performedStationAETitle: "VIEWER", startDate: "20260529",
+                                   startTime: "120000", worklistItem: DicomModalityWorklistItem(dataSet: worklist)),
+            using: transport)
+
+        let sent = try XCTUnwrap(transport.writtenDataSets.first)
+        XCTAssertEqual(sent.string(for: DicomWorkflowTag.modality), "CT")
+        XCTAssertEqual(sent.string(for: DicomTag.patientName), "DOE^JANE")
+        XCTAssertEqual(sent.string(for: DicomTag.patientID), "P-1")
+        XCTAssertEqual(sent.string(for: DicomWorkflowTag.patientBirthDate), "19700131")
+        XCTAssertEqual(sent.string(for: DicomTag.patientSex), "F")
+        XCTAssertEqual(sent.string(for: DicomWorkflowTag.performedProcedureStepID), "SPS-1")
+        for tag in [DicomWorkflowTag.referencedPatientSequence, DicomTag.studyID.rawValue,
+                    DicomWorkflowTag.performedStationName, DicomWorkflowTag.performedLocation,
+                    DicomWorkflowTag.performedProcedureTypeDescription, DicomWorkflowTag.procedureCodeSequence,
+                    DicomWorkflowTag.performedProcedureStepEndDate, DicomWorkflowTag.performedProcedureStepEndTime,
+                    DicomWorkflowTag.performedProtocolCodeSequence, DicomWorkflowTag.performedSeriesSequence] {
+            let element = try XCTUnwrap(sent.element(for: tag), String(tag, radix: 16))
+            XCTAssertTrue(element.sequenceItems.isEmpty)
+            XCTAssertNil(element.stringValue?.nilWhenEmpty)
+        }
+        let scheduled = try XCTUnwrap(sent.element(for: DicomWorkflowTag.scheduledStepAttributesSequence)?
+            .sequenceItems.first?.dataSet)
+        XCTAssertEqual(scheduled.string(for: DicomTag.studyInstanceUID), "2.25.3973")
+        for tag in [DicomWorkflowTag.accessionNumber, DicomWorkflowTag.referencedStudySequence,
+                    DicomWorkflowTag.scheduledProtocolCodeSequence] {
+            XCTAssertNotNil(scheduled.element(for: tag), String(tag, radix: 16))
+        }
+    }
+
+    func test_mppsCreate_withoutAScheduledStepID_sendsAPerformedStepID() {
+        let request = DicomMPPSCreateRequest(sopInstanceUID: "2.25.12345678901234567890")
+        XCTAssertEqual(request.dataSet.string(for: DicomWorkflowTag.performedProcedureStepID), "5678901234567890")
+    }
+
+    func test_worklistAndMPPS_asciiText_declareNoCharacterSet() {
+        let item = DicomModalityWorklistItem(dataSet: worklistDataSet())
+        XCTAssertNil(DicomModalityWorklistQuery(patientName: "DOE*").identifier.element(for: .specificCharacterSet))
+        XCTAssertNil(DicomMPPSCreateRequest(sopInstanceUID: "2.25.3956", worklistItem: item).dataSet
+            .element(for: .specificCharacterSet))
+        XCTAssertNil(DicomMPPSUpdateRequest(sopInstanceUID: "2.25.3956", status: .completed, comments: "done").dataSet
+            .element(for: .specificCharacterSet))
+    }
+
     func testStorageCommitmentReportNegotiatesReverseRoleAndSendsPartialResult() throws {
         let sopClassUID = DicomNetworkUID.storageCommitmentPushModelSOPClass
         let transport = DIMSEScriptedTransport(supportedAbstractSyntaxUIDs: [sopClassUID])
@@ -1434,7 +1535,7 @@ final class DicomDIMSEServiceSCUTests: XCTestCase {
         let job = try annotatedJob()
 
         XCTAssertThrowsError(try service.sendPrintJob(job, using: transport)) { error in
-            guard case DicomNetworkError.dimseStatusFailure(let status)? = error as? DicomNetworkError else {
+            guard case DicomNetworkError.dimseStatusFailure(let status, _)? = error as? DicomNetworkError else {
                 return XCTFail("expected a DIMSE status failure, got \(error)")
             }
             XCTAssertEqual(status, 0x0106)
@@ -1509,6 +1610,21 @@ final class DicomDIMSEServiceSCUTests: XCTestCase {
         XCTAssertFalse(transport.writtenCommands.contains {
             $0.commandField == DicomDIMSECommandField.nActionRQ
         }, "the film's N-ACTION was never sent")
+    }
+
+    /// Issue #3803: text outside ASCII declares the set it is written in and is read back whole.
+    func test_annotationOutsideASCII_declaresItsCharacterSet() throws {
+        for (text, expected) in [("DOE JANE - MR", nil), ("João Conceição", "ISO_IR 100"), ("Joa\u{303}o", "ISO_IR 100"),
+                                 ("山田太郎", "ISO_IR 192")] as [(String, String?)] {
+            let annotation = try DicomPrintAnnotation(position: 1, text: text)
+            XCTAssertEqual(annotation.dataSet.string(for: .specificCharacterSet), expected, text)
+            let written = try DicomDataSetWriter.dataSetData(from: annotation.dataSet, transferSyntax: .explicitVRLittleEndian)
+            let read = try DicomDataSetParser.dataSet(from: written, transferSyntax: .explicitVRLittleEndian)
+            XCTAssertEqual(read.string(for: DicomPrintTag.textString), text)
+        }
+        for text in ["A\\B", "A\u{1B}B"] {
+            XCTAssertThrowsError(try DicomPrintAnnotation(position: 1, text: text))
+        }
     }
 
     func test_annotationModelRefusesMalformedInput() throws {
@@ -1734,6 +1850,36 @@ final class DicomDIMSEServiceSCUTests: XCTestCase {
         XCTAssertEqual(transport.writtenDataSets.first?.string(for: .sopInstanceUID), sopInstanceUID)
     }
 
+    /// Issue #4165: 0 means that the peer sets no limit.
+    func test_store_toAPeerWithoutAUsefulLimit_fragmentsAtTheOwnCeiling() throws {
+        let ceiling = 256 * 1_024
+        let pixelData = Data((0..<(2 * ceiling + 1_000)).map { UInt8(truncatingIfNeeded: $0 / 7) })
+        let dataSet = writableStorageDataSet(sopInstanceUID: "2.25.4165", pixelData: pixelData)
+        let expected = try DicomDataSetWriter.dataSetData(from: dataSet, transferSyntax: .explicitVRLittleEndian)
+        for (limit, longest) in [(0, ceiling), (.max, ceiling), (UInt32(ceiling), ceiling), (16_384, 16_384)] as [(UInt32, Int)] {
+            let transport = DIMSEScriptedTransport(supportedAbstractSyntaxUIDs: [
+                DicomDataSetWriter.defaultSecondaryCaptureImageStorageSOPClassUID
+            ])
+            transport.maximumPDULength = limit
+
+            _ = try DicomDIMSEServiceSCU(configuration: makeConfiguration()).store(dataSet: dataSet, using: transport)
+
+            let frames = transport.writtenPDataFrames.filter { $0.pdvs.allSatisfy { !$0.isCommand } }
+            XCTAssertEqual(frames.map { $0.byteCount - 6 }.max(), longest, "limit \(limit)")
+            let pdvs = frames.flatMap(\.pdvs)
+            XCTAssertEqual(pdvs.reduce(into: Data()) { $0.append($1.data) }, expected)
+            XCTAssertEqual(pdvs.filter(\.isLastFragment).count, 1)
+            XCTAssertEqual(pdvs.last?.isLastFragment, true)
+        }
+    }
+
+    func test_maximumFragmentLength_leavesRoomForTheHeaderOrIsNil() {
+        XCTAssertEqual(DicomPDV.maximumFragmentLength(peerMaximumPDULength: 7), 1)
+        for limit in [1, 6] as [UInt32] {
+            XCTAssertNil(DicomPDV.maximumFragmentLength(peerMaximumPDULength: limit))
+        }
+    }
+
     func testStoreSCUProposesOnlyRequestTransferSyntaxForRawPayload() throws {
         let storageUID = DicomDataSetWriter.defaultSecondaryCaptureImageStorageSOPClassUID
         let dataSet = writableStorageDataSet(sopInstanceUID: "2.25.1001")
@@ -1928,6 +2074,28 @@ final class DicomDIMSEServiceSCUTests: XCTestCase {
             .succeeded
         ])
         XCTAssertFalse(auditLog.events.compactMap(\.errorDescription).contains { $0.contains("DOE") })
+    }
+
+    func test_audit_attemptOutcomes_carryTheDurationSinceTheAttemptStarted() throws {
+        let auditLog = DicomInMemoryNetworkAuditLog()
+        var attempt = 0
+        let service = DicomDIMSEServiceSCU(
+            configuration: makeConfiguration(retryPolicy: DicomNetworkRetryPolicy(maxAttempts: 2)),
+            auditLogger: auditLog,
+            transportFactory: {
+                attempt += 1
+                if attempt == 1 {
+                    return FailingReadTransport(error: DicomNetworkError.malformedCommandSet("scripted"))
+                }
+                return DIMSEScriptedTransport(supportedAbstractSyntaxUIDs: [DicomNetworkUID.verificationSOPClass])
+            }
+        )
+
+        _ = try service.verify()
+
+        XCTAssertEqual(auditLog.events.map(\.outcome), [.started, .retrying, .started, .succeeded])
+        XCTAssertEqual(auditLog.events.map { $0.duration == nil }, [true, false, true, false])
+        XCTAssertTrue(auditLog.events.compactMap(\.duration).allSatisfy { $0 >= 0 && $0 < 60 })
     }
 
     func testDefaultSCURetriesTimeoutAssociationRejectionAndDIMSEFailure() throws {
@@ -2501,11 +2669,84 @@ final class DicomDIMSEServiceSCUTests: XCTestCase {
             .recycled,
             .reused,
             .recycled,
+            .closedIdle,
             .created,
-            .evicted,
             .recycled
         ])
     }
+
+    /// Issue #4515: a peer that serves one association at a time refuses the C-GET that follows a C-FIND or a C-ECHO
+    /// while the pool still holds theirs.
+    func test_newAssociation_releasesThePeersIdleOnesFirst_andLeavesOtherPeersAndActiveOnesAlone() throws {
+        let supported: Set<String> = [
+            DicomNetworkUID.verificationSOPClass, DicomNetworkUID.studyRootQueryRetrieveGet,
+            DicomDataSetWriter.defaultSecondaryCaptureImageStorageSOPClassUID
+        ]
+        let factory = ScriptedTransportFactory(supportedAbstractSyntaxUIDs: supported)
+        var releasedBeforeOpening: [Int] = []
+        let pool = DicomDIMSEAssociationPool(transportFactory: { configuration in
+            releasedBeforeOpening = factory.transports.map(\.releaseRequestCount)
+            return factory.makeTransport(configuration: configuration)
+        })
+        defer { pool.closeAll() }
+        let query = makeConfiguration(timeout: 60, transferSyntaxes: [.explicitVRLittleEndian, .implicitVRLittleEndian])
+        let otherPeer = makeConfiguration(host: "192.0.2.10")
+        let retrieve = makeConfiguration(timeout: 30)
+        XCTAssertNotEqual(DicomDIMSEAssociationPool.key(for: query), DicomDIMSEAssociationPool.key(for: retrieve))
+        _ = try pool.service(for: otherPeer).verify()
+        _ = try pool.service(for: query).verify()
+        let request = try XCTUnwrap(factory.transports.last?.associationRequests.first)
+        let active = try pool.checkoutSession(for: query, request: request, transportFactory: {
+            throw DicomNetworkError.networkUnavailable("the idle association is reused")
+        })
+        let secondQuery = makeConfiguration(timeout: 61)
+        _ = try pool.service(for: secondQuery).verify()
+
+        let result = try pool.service(for: retrieve).get(identifier: retrieveIdentifier())
+
+        XCTAssertEqual(result.operation.status, 0)
+        XCTAssertEqual(releasedBeforeOpening, [0, 0, 1], "only the idle association of this peer ends, and it ends first")
+        XCTAssertTrue(active.isOpen)
+        XCTAssertEqual(pool.idleCount(for: secondQuery), 0)
+        XCTAssertEqual(pool.idleCount(for: otherPeer), 1)
+        pool.discardSession(active, error: nil)
+    }
+
+    func test_newAssociation_doesNotWaitTheWholeReleaseTimeoutOfAnIdleOne() throws {
+        var configuration = makeConfiguration()
+        configuration.releaseTimeout = 60
+        let stalled = ReleaseStallingTransport(supportedAbstractSyntaxUIDs: [DicomNetworkUID.verificationSOPClass],
+                                               readDelay: 20, returnsPData: false)
+        defer { stalled.close() }
+        let pool = DicomDIMSEAssociationPool(transportFactory: { _ in stalled })
+        _ = try pool.service(for: configuration).verify()
+        var request = try XCTUnwrap(stalled.associationRequests.first)
+        request.maximumPDULength += 1
+        let start = Date()
+
+        let fresh = try pool.checkoutSession(for: configuration, request: request, transportFactory: {
+            DIMSEScriptedTransport(supportedAbstractSyntaxUIDs: [DicomNetworkUID.verificationSOPClass])
+        })
+
+        pool.discardSession(fresh, error: nil)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+        XCTAssertFalse(stalled.isOpen)
+    }
+
+    #if canImport(Network)
+    func test_openFailure_isAConnectionThatDidNotOpen() throws {
+        let refused = DicomTCPAssociationTransport(host: "127.0.0.1", port: 1, timeout: 5)
+        XCTAssertThrowsError(try refused.open()) { error in
+            XCTAssertTrue(DicomTCPAssociationTransport.isOpenFailure(error), "\(error)")
+        }
+        XCTAssertTrue(DicomTCPAssociationTransport.isOpenFailure(DicomNetworkError.networkTimeout("opening TCP connection")))
+        XCTAssertTrue(DicomTCPAssociationTransport.isOpenFailure(DicomNetworkError.tlsTrustEvaluationFailed("untrusted")))
+        for error in [DicomNetworkError.networkTimeout("reading PDU"), .dimseStatusFailure(0xA900),
+                      .missingAcceptedPresentationContext("1.2"), .networkUnavailable("Peer closed the TCP connection.")] {
+            XCTAssertFalse(DicomTCPAssociationTransport.isOpenFailure(error), "\(error)")
+        }
+    }
+    #endif
 
     func test_getRetrieve_whenQueuedTwice_opensFreshAssociation() throws {
         let configuration = makeConfiguration()
@@ -2866,6 +3107,74 @@ final class DicomDIMSEServiceSCUTests: XCTestCase {
         })
     }
 
+    /// Issue #4166: nothing reads an idle association, so a peer that ends it is noticed by the next operation only.
+    func test_idleAssociationThePeerEnded_isReplacedByANewOneOnce() throws {
+        let factory = ScriptedTransportFactory(supportedAbstractSyntaxUIDs: [
+            DicomNetworkUID.verificationSOPClass, DicomNetworkUID.studyRootQueryRetrieveFind,
+            DicomDataSetWriter.defaultSecondaryCaptureImageStorageSOPClassUID
+        ])
+        let pool = DicomDIMSEAssociationPool(transportFactory: factory.makeTransport)
+        defer { pool.closeAll() }
+        let breaker = DicomNetworkCircuitBreaker(policy: .init(failureThreshold: 1))
+        let audit = DicomInMemoryNetworkAuditLog()
+        let service = pool.service(for: makeConfiguration(), auditLogger: audit, circuitBreaker: breaker)
+        let query = DicomDataSet(elements: [element(0x0008_0052, .CS, "STUDY")])
+        let operations: [() throws -> UInt16] = [
+            { try service.verify().status },
+            { try service.find(identifier: query).operation.status },
+            { try service.store(dataSet: storageDataSet()).status }
+        ]
+        for (index, operation) in operations.enumerated() {
+            XCTAssertEqual(try operation(), 0)
+            try XCTUnwrap(factory.transports.last).endsAssociationOnRequest = true
+            XCTAssertEqual(try operation(), 0)
+
+            XCTAssertEqual(factory.transports.count, 2 * (index + 1))
+            XCTAssertEqual(breaker.state, .closed)
+            XCTAssertEqual(audit.events.suffix(4).map(\.outcome), [.started, .retrying, .started, .succeeded])
+            XCTAssertTrue(audit.events.allSatisfy { $0.attempt == 1 })
+        }
+    }
+
+    func test_idleAssociationThePeerEnded_whoseReplacementFailsToo_isNotRepeatedAgain() throws {
+        let factory = ScriptedTransportFactory(supportedAbstractSyntaxUIDs: [DicomNetworkUID.verificationSOPClass])
+        var endsNewAssociations = false
+        let pool = DicomDIMSEAssociationPool(transportFactory: { configuration in
+            let transport = factory.makeTransport(configuration: configuration)
+            factory.transports.last?.endsAssociationOnRequest = endsNewAssociations
+            return transport
+        })
+        let breaker = DicomNetworkCircuitBreaker(policy: .init(failureThreshold: 1))
+        let service = pool.service(for: makeConfiguration(), circuitBreaker: breaker)
+        XCTAssertEqual(try service.verify().status, 0)
+        factory.transports.last?.endsAssociationOnRequest = true
+        endsNewAssociations = true
+
+        XCTAssertThrowsError(try service.verify()) { error in
+            XCTAssertEqual(error as? DicomNetworkError, .networkUnavailable("Peer closed the TCP connection."))
+        }
+        XCTAssertEqual(factory.transports.count, 2)
+        XCTAssertNotEqual(breaker.state, .closed)
+
+        // An association opened for the operation gets no second one.
+        XCTAssertThrowsError(try pool.service(for: makeConfiguration()).verify())
+        XCTAssertEqual(factory.transports.count, 3)
+    }
+
+    func test_operationThatIsNotIdempotent_isNotRepeatedAfterItsIdleAssociationEnded() throws {
+        let factory = ScriptedTransportFactory(supportedAbstractSyntaxUIDs: [
+            DicomNetworkUID.modalityPerformedProcedureStepSOPClass
+        ])
+        let service = DicomDIMSEAssociationPool(transportFactory: factory.makeTransport).service(for: makeConfiguration())
+        XCTAssertEqual(try service.createMPPS(.init(sopInstanceUID: "2.25.4166")).status, 0)
+        factory.transports.last?.endsAssociationOnRequest = true
+
+        XCTAssertThrowsError(try service.createMPPS(.init(sopInstanceUID: "2.25.4167"))) { error in
+            XCTAssertEqual(error as? DicomNetworkError, .outcomeUncertain("MPPS N-CREATE"))
+        }
+        XCTAssertEqual(factory.transports.count, 1)
+    }
+
     func testAssociationPoolHandlesConcurrentAccess() throws {
         let configuration = makeConfiguration()
         let factory = ScriptedTransportFactory(supportedAbstractSyntaxUIDs: [
@@ -2975,8 +3284,8 @@ final class DicomDIMSEServiceSCUTests: XCTestCase {
         XCTAssertGreaterThan(first.retrievedInstances.count, 0)
         XCTAssertEqual(second.retrievedInstances.count, first.retrievedInstances.count)
         XCTAssertEqual(second.operation.status, first.operation.status)
-        // One association shared by both C-FINDs plus one per retrieve:
-        // the C-FIND's idle entry stays in the pool, the two retrieve associations do not.
+        // One association shared by both C-FINDs plus one per retrieve: the first retrieve releases the C-FINDs' idle
+        // one, and neither retrieve hands its own back.
         XCTAssertEqual(poolLog.events.filter { $0.kind == .created }.count, 3)
         XCTAssertEqual(poolLog.events.filter { $0.kind == .reused }.count, 1)
     }
@@ -3317,6 +3626,10 @@ private func printerStatusDataSet(state: String, info: String, name: String = "D
     ])
 }
 
+private extension String {
+    var nilWhenEmpty: String? { isEmpty ? nil : self }
+}
+
 private func element(_ tag: Int, _ vr: DicomVR, _ value: String) -> DicomDataElement {
     DicomDataElement(tag: tag, vr: vr, value: .strings([value]))
 }
@@ -3546,6 +3859,7 @@ private final class DIMSEScriptedTransport: DicomCancellableAssociationTransport
     private let cancelBeforeReturningCommandFields: Set<UInt16>
     private let retrieveFinalStatus: UInt16
     private let retrieveFinalFailedSOPInstanceUIDs: [String]
+    private let retrieveFinalErrorComment: String?
     private let failBeforeRetrieveFinalResponse: Bool
     private let findResponseDataSet: DicomDataSet?
     private let grantedImageBoxCount: Int
@@ -3564,6 +3878,9 @@ private final class DIMSEScriptedTransport: DicomCancellableAssociationTransport
     var storeSOPInstanceUID = "2.25.instance"
     var trailingReleasePDUs = 0
     var acknowledgesRelease = true
+    /// The peer has already closed the connection: a request is written without an error and never answered.
+    var endsAssociationOnRequest = false
+    private var peerClosed = false
     private(set) var releaseResponseReadCount = 0
     private var responses: [Data] = []
     private var acceptedContextsByID: [UInt8: DicomAcceptedPresentationContext] = [:]
@@ -3592,6 +3909,7 @@ private final class DIMSEScriptedTransport: DicomCancellableAssociationTransport
         cancelBeforeReturningCommandFields: Set<UInt16> = [],
         retrieveFinalStatus: UInt16 = 0,
         retrieveFinalFailedSOPInstanceUIDs: [String] = [],
+        retrieveFinalErrorComment: String? = nil,
         failBeforeRetrieveFinalResponse: Bool = false,
         findResponseDataSet: DicomDataSet? = nil,
         grantedImageBoxCount: Int = 1,
@@ -3612,6 +3930,7 @@ private final class DIMSEScriptedTransport: DicomCancellableAssociationTransport
         self.cancelBeforeReturningCommandFields = cancelBeforeReturningCommandFields
         self.retrieveFinalStatus = retrieveFinalStatus
         self.retrieveFinalFailedSOPInstanceUIDs = retrieveFinalFailedSOPInstanceUIDs
+        self.retrieveFinalErrorComment = retrieveFinalErrorComment
         self.failBeforeRetrieveFinalResponse = failBeforeRetrieveFinalResponse
         self.findResponseDataSet = findResponseDataSet
         self.grantedImageBoxCount = grantedImageBoxCount
@@ -3656,6 +3975,8 @@ private final class DIMSEScriptedTransport: DicomCancellableAssociationTransport
                 )
             }
             responses.append(try DicomPDUCodec.encode(.associationAccept(accept)))
+        case .pData where endsAssociationOnRequest:
+            peerClosed = true
         case .pData(let pdvs):
             writtenPDataFrames.append((byteCount: data.count, pdvs: pdvs))
             try handlePData(pdvs)
@@ -3674,6 +3995,7 @@ private final class DIMSEScriptedTransport: DicomCancellableAssociationTransport
         if isClosed {
             throw DicomNetworkError.networkUnavailable("Transport closed.")
         }
+        if peerClosed { throw DicomNetworkError.networkUnavailable("Peer closed the TCP connection.") }
         guard !responses.isEmpty else {
             throw DicomNetworkError.invalidPDULength(expected: 1, actual: 0)
         }
@@ -3862,6 +4184,7 @@ private final class DIMSEScriptedTransport: DicomCancellableAssociationTransport
                 messageIDBeingRespondedTo: command.messageID,
                 commandDataSetType: finalRetrieveDataSetType,
                 status: retrieveFinalStatus,
+                errorComment: retrieveFinalErrorComment,
                 remainingSuboperations: 0,
                 completedSuboperations: 2,
                 failedSuboperations: UInt16(retrieveFinalFailedSOPInstanceUIDs.count),
@@ -3891,6 +4214,7 @@ private final class DIMSEScriptedTransport: DicomCancellableAssociationTransport
                 messageIDBeingRespondedTo: command.messageID,
                 commandDataSetType: finalRetrieveDataSetType,
                 status: retrieveFinalStatus,
+                errorComment: retrieveFinalErrorComment,
                 remainingSuboperations: 0,
                 completedSuboperations: 1,
                 failedSuboperations: UInt16(retrieveFinalFailedSOPInstanceUIDs.count),
@@ -4125,6 +4449,41 @@ extension DicomDIMSEServiceSCUTests {
         }
     }
 
+    /// Issue #3377: the peer's Error Comment (0000,0902) reaches the error the SCU throws.
+    func test_failedFinalResponse_carriesThePeersErrorComment() throws {
+        let comment = "Move destination VIEWER is not configured"
+        func peer(_ status: UInt16) -> DIMSEWindowTransport {
+            let peer = DIMSEWindowTransport()
+            peer.response = {
+                DicomDIMSECommandSet(commandField: $0.commandField | 0x8000, messageIDBeingRespondedTo: $0.messageID,
+                                     status: status, errorComment: comment)
+            }
+            return peer
+        }
+        let service = DicomDIMSEServiceSCU(configuration: .init(host: "fake", port: 1, calledAETitle: "SCP", callingAETitle: "SCU"))
+        let request = try DicomStoreRequest(sopClassUID: DicomDataSetWriter.defaultSecondaryCaptureImageStorageSOPClassUID,
+            sopInstanceUID: "2.25.3377", transferSyntax: .explicitVRLittleEndian, dataSetData: Data(repeating: 1, count: 64))
+        XCTAssertThrowsError(try service.store(request: request, using: peer(0xA700))) {
+            XCTAssertEqual($0 as? DicomNetworkError, .dimseStatusFailure(0xA700, comment: comment))
+            XCTAssertTrue($0.localizedDescription.contains(comment))
+        }
+        XCTAssertThrowsError(try service.find(identifier: retrieveIdentifier(), using: peer(0xA900))) {
+            XCTAssertEqual($0 as? DicomNetworkError, .dimseStatusFailure(0xA900, comment: comment))
+        }
+        XCTAssertThrowsError(try service.move(identifier: retrieveIdentifier(), moveDestinationAETitle: "VIEWER",
+                                              using: peer(0xA801))) {
+            XCTAssertEqual(($0 as? DicomRetrieveFailure)?.result.errorComment, comment)
+            XCTAssertTrue($0.localizedDescription.contains(comment))
+        }
+        let getTransport = DIMSEScriptedTransport(
+            supportedAbstractSyntaxUIDs: [DicomNetworkUID.studyRootQueryRetrieveGet,
+                                          DicomDataSetWriter.defaultSecondaryCaptureImageStorageSOPClassUID],
+            retrieveFinalStatus: 0xA702, retrieveFinalErrorComment: comment)
+        XCTAssertThrowsError(try makeService().get(identifier: retrieveIdentifier(), using: getTransport, onInstance: { _ in })) {
+            XCTAssertEqual(($0 as? DicomRetrieveFailure)?.result.errorComment, comment)
+        }
+    }
+
     func test_mppsCreateAndUpdate_attributeWarningStatuses_returnTheResult() throws {
         let service = DicomDIMSEServiceSCU(configuration: .init(host: "fake", port: 1, calledAETitle: "SCP", callingAETitle: "SCU"))
         for status: UInt16 in [0x0116, 0x0107, 0x0001] {
@@ -4135,6 +4494,28 @@ extension DicomDIMSEServiceSCUTests {
         }
         XCTAssertThrowsError(try service.createMPPS(.init(sopInstanceUID: "2.25.3346"), using: warningPeer(status: 0x0110))) {
             XCTAssertEqual($0 as? DicomNetworkError, .dimseStatusFailure(0x0110))
+        }
+    }
+
+    /// Issue #3974: 0x0110 means a closed step only with Error ID 0xA710, and the error reaches the caller through the
+    /// retry policy instead of becoming an uncertain outcome.
+    func test_mppsUpdate_ofAClosedStep_throwsItsOwnError() throws {
+        for (errorID, expected) in [(0xA710, true), (nil, false)] as [(UInt16?, Bool)] {
+            let peer = DIMSEWindowTransport()
+            peer.response = {
+                DicomDIMSECommandSet(commandField: $0.commandField | 0x8000, messageIDBeingRespondedTo: $0.messageID,
+                                     status: 0x0110, errorComment: "closed", errorID: errorID)
+            }
+            let service = DicomDIMSEServiceSCU(configuration: .init(host: "fake", port: 1, calledAETitle: "SCP",
+                                                                    callingAETitle: "SCU"), transportFactory: { peer })
+            XCTAssertThrowsError(try service.updateMPPS(.init(sopInstanceUID: "2.25.3974", status: .completed))) { error in
+                if expected {
+                    XCTAssertEqual(error as? DicomPerformedProcedureStepClosedError,
+                                   DicomPerformedProcedureStepClosedError(errorComment: "closed"))
+                } else {
+                    XCTAssertEqual(error as? DicomNetworkError, .dimseStatusFailure(0x0110, comment: "closed"))
+                }
+            }
         }
     }
 

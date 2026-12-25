@@ -426,9 +426,13 @@ enum HuffmanDecoder {
         }
     }
 
-    /// Decodes a DC coefficient from the bit stream.
+    /// Decodes a DC coefficient difference of a DCT scan from the bit stream. The largest category is 15 (T.81 Table
+    /// F.6, 12-bit samples); category 16 exists only in lossless scans, and libjpeg refuses it here (issue #3738).
     static func decodeDC(from reader: inout BitReader, table: HuffmanTable) throws -> Int32 {
         let cat = Int(try decodeSymbol(from: &reader, table: table))
+        guard cat <= 15 else {
+            throw JLIError.decodingFailed("invalid DC difference category \(cat)")
+        }
         return try decodeValue(from: &reader, category: cat)
     }
 

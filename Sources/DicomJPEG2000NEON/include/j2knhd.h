@@ -168,7 +168,7 @@ uint64_t dcmj2knhd_vlc_read(dcmj2knhd_vlc_t *dec, int count);
 /// Decode an HT-conformant Part-15 codeblock.
 ///
 /// - block / block_len: encoded block bytes (output of HTBlockLayoutConformant.assemble)
-/// - width / height: block sample dimensions, each in [1, 64]
+/// - width / height: block sample dimensions, each in [1, 1024]
 /// - missing_msbs: in [0, 29] per T.814 conformance
 /// - vlc_table0 / vlc_table1: 1024-entry decoder lookup tables (UInt16 each)
 /// - magsgn_use_swar4: when true, MagSgn refill uses v7.4 SWAR; else scalar

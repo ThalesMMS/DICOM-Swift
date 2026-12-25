@@ -58,7 +58,7 @@ private typealias Tag = DicomTag
 ///
 /// For Number of Frames (0028,0008):
 /// 1. Reads the frame count as a string from the DICOM stream
-/// 2. Converts the string to a Double, then to Int if > 1
+/// 2. Reads a decimal integer directly, without floating-point rounding
 /// 3. Updates `context.nImages` with the frame count (remains 1 if ≤ 1)
 /// 4. Adds the string value to the metadata dictionary for client access
 ///
@@ -72,7 +72,7 @@ private typealias Tag = DicomTag
 ///
 /// **Error Handling:**
 ///
-/// If Number of Frames string-to-double conversion fails or the value
+/// If Number of Frames integer conversion fails or the value
 /// is ≤ 1, `context.nImages` retains its default value of 1 (single-frame).
 internal final class ModalityTagHandler: TagHandler {
 
@@ -116,8 +116,8 @@ internal final class ModalityTagHandler: TagHandler {
             addInfo(tag, framesString)
 
             // Parse frame count and update context if > 1
-            if let frames = Double(framesString), frames > 1.0 {
-                context.nImages = Int(frames)
+            if let frames = Int(framesString.trimmingCharacters(in: .whitespaces)), frames > 1 {
+                context.nImages = frames
             }
 
         default:

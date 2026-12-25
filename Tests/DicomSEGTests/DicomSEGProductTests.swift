@@ -47,6 +47,26 @@ final class DicomSEGProductTests: XCTestCase {
         }
     }
 
+    /// A segment keeps codes of more than 16 characters and codes given as a URN without a scheme.
+    func test_segmentCodesInLongAndURNForm_roundTrip() throws {
+        let segment = DicomSegment(
+            number: 1, label: "Lesion", algorithmType: "MANUAL",
+            propertyCategory: DicomCodedConcept(codeValue: "urn:oid:2.16.840.1.113883.6.96", codingSchemeDesignator: "URN",
+                                                codeMeaning: "Category"),
+            propertyType: DicomCodedConcept(codeValue: "10190041000119107", codingSchemeDesignator: "SCT", codeMeaning: "Lesion"),
+            recommendedDisplayCIELabValue: [35_000, 60_000, 30_000],
+            anatomicRegion: DicomCodedConcept(codeValue: "10190041000119108", codingSchemeDesignator: "SCT", codeMeaning: "Region"))
+        let frame = DicomSegmentationFrame(
+            index: 0, segmentNumber: 1, geometry: Self.geometry(frame: 0, slice: 0),
+            sourceImageReferences: [Self.sourceImage(0)],
+            pixelData: .binary([UInt8](repeating: 1, count: Self.rows * Self.columns)))
+        let written = try part10(segmentation(.binary, segments: [segment], frames: [frame]), encoding: .native)
+
+        let parsed = try XCTUnwrap(DicomSegmentationReader.segmentation(fromPart10: written.bytes))
+
+        XCTAssertEqual(parsed.segments, [segment])
+    }
+
     func test_fractionalSegmentation_roundTripsInEveryEncoding() throws {
         let model = fractional()
         for encoding in DicomSegmentationPixelEncoding.allCases {

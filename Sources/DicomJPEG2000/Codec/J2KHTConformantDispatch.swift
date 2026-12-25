@@ -43,7 +43,7 @@ extension HTBlockEncoder {
         // (which is the only platform Swift supports).
         let input = coefficients.map { UInt32(bitPattern: $0) }
 
-        let (ms, mel, vlc) = HTBlockEncoderConformant.encode(
+        let (ms, mel, vlc) = try HTBlockEncoderConformant.encode(
             coefficients: input,
             width: width, height: height,
             missingMSBs: missingMSBs)

@@ -99,6 +99,22 @@ actor A2MPPSProvider: DicomModalityPerformedProcedureStepProviding {
     }
 }
 
+/// A host whose storage cannot be reached.
+private struct A2UnavailableMPPSProvider: DicomModalityPerformedProcedureStepProviding {
+    func create(sopInstanceUID: String, attributes: DicomDataSet) async throws -> DicomPerformedProcedureStepState {
+        throw URLError(.cannotOpenFile)
+    }
+    func set(sopInstanceUID: String, attributes: DicomDataSet) async throws -> DicomPerformedProcedureStepState {
+        throw URLError(.cannotOpenFile)
+    }
+}
+
+private struct A2UnavailableQueryProvider: DicomQueryProviding {
+    func matches(for request: DicomQueryRequest) -> AsyncThrowingStream<DicomDataSet, Error> {
+        AsyncThrowingStream { $0.finish(throwing: URLError(.cannotOpenFile)) }
+    }
+}
+
 actor A2DestinationResolver: DicomMoveDestinationResolving {
     var destinations: [String: DicomMoveDestination] = [:]
     func set(_ ae: String, port: UInt16) { destinations[ae] = DicomMoveDestination(host: "127.0.0.1", port: port) }
@@ -143,6 +159,24 @@ final class DicomDIMSEServerTests: XCTestCase {
         try DicomDIMSEServer(configuration: .init(aeTitle: "ISIS"), auditLogger: audit).handleAssociation(using: transport)
         XCTAssertEqual(try transport.commands().last?.status, 0)
         XCTAssertEqual(audit.events.map(\.outcome), [.started, .succeeded])
+    }
+
+    func test_echo_auditOutcome_carriesTheDurationSinceTheRequestStarted() throws {
+        let uid = DicomNetworkUID.verificationSOPClass
+        let transport = try A2Transport(uid: uid, commands: [(.init(affectedSOPClassUID: uid,
+            commandField: DicomDIMSECommandField.cEchoRQ, messageID: 7), nil)])
+        let audit = DicomInMemoryNetworkAuditLog()
+        try DicomDIMSEServer(configuration: .init(aeTitle: "ISIS"), auditLogger: audit).handleAssociation(using: transport)
+        XCTAssertEqual(audit.events.map(\.outcome), [.started, .succeeded])
+        XCTAssertNil(audit.events.first?.duration)
+        let duration = try XCTUnwrap(audit.events.last?.duration)
+        XCTAssertTrue(duration >= 0 && duration < 60)
+    }
+
+    func test_auditEvent_duration_roundTripsThroughCodable() throws {
+        let event = DicomNetworkAuditEvent(operation: .verification, outcome: .succeeded, host: "h", port: 104,
+                                           calledAETitle: "SCP", attempt: 1, duration: 0.25)
+        XCTAssertEqual(try JSONDecoder().decode(DicomNetworkAuditEvent.self, from: JSONEncoder().encode(event)), event)
     }
 
     func test_store_delegatesToExistingPersistencePath() throws {
@@ -194,6 +228,35 @@ final class DicomDIMSEServerTests: XCTestCase {
         try DicomDIMSEServer(configuration: .init(aeTitle: "ISIS"), query: A2QueryProvider(paddingLength: 4096))
             .handleAssociation(using: transport)
         XCTAssertEqual(try transport.commands().compactMap(\.status), [0xFF00, 0xFF00, 0xFF00, 0])
+    }
+
+    /// Issue #4165: 0 means that the peer sets no limit.
+    func test_reply_toAPeerWithoutAUsefulLimit_fragmentsAtTheOwnCeiling() throws {
+        let ceiling = 256 * 1_024
+        let identifier = DicomDataSet(elements: [a2String(0x0040A160, .UT, String(repeating: "A", count: 2 * ceiling + 1_000))])
+        let expected = try DicomDataSetWriter.dataSetData(from: identifier, transferSyntax: .explicitVRLittleEndian)
+        for (limit, longest) in [(0, ceiling), (.max, ceiling), (16_384, 16_384)] as [(UInt32, Int)] {
+            let uid = DicomNetworkUID.studyRootQueryRetrieveFind
+            let request = DicomAssociationRequest(calledAETitle: "ISIS", callingAETitle: "PEER",
+                presentationContexts: [.init(id: 1, abstractSyntaxUID: uid, transferSyntaxes: [.explicitVRLittleEndian])],
+                maximumPDULength: limit)
+            let accept = DicomAssociationAccept(calledAETitle: "ISIS", callingAETitle: "PEER",
+                presentationContexts: [.init(id: 1, result: .acceptance, transferSyntax: .explicitVRLittleEndian)])
+            let transport = PDVRecordingTransport()
+            let session = DicomDIMSEServerSession(transport: transport,
+                association: DicomAssociation(request: request, accept: accept), timeout: 1,
+                governor: DicomStorageSCPResourceGovernor(configuration: DicomDIMSEServerConfiguration(aeTitle: "ISIS").storage),
+                maximumOutstanding: 1, auditLogger: nil)
+
+            try session.reply(.init(affectedSOPClassUID: uid, commandField: DicomDIMSECommandField.cFindRQ, messageID: 1),
+                              contextID: 1, status: 0xFF00, identifier: identifier)
+
+            let pdvs = transport.pdvs.filter { !$0.isCommand }
+            XCTAssertEqual(pdvs.map { $0.data.count + 6 }.max(), longest, "limit \(limit)")
+            XCTAssertEqual(pdvs.reduce(into: Data()) { $0.append($1.data) }, expected)
+            XCTAssertEqual(pdvs.filter(\.isLastFragment).count, 1)
+            XCTAssertEqual(pdvs.last?.isLastFragment, true)
+        }
     }
 
     func test_store_sharedOperationLimitRepliesAndKeepsAssociationUsable() throws {
@@ -256,6 +319,95 @@ final class DicomDIMSEServerTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// Issue #3735: the peer sends its next request as soon as it reads the final response, while the task that wrote
+    /// it is still held.
+    func test_requestRightAfterTheFinalResponse_isAcceptedWithoutANegotiatedWindow() throws {
+        let storageClass = DicomStorageSOPClassUIDs.secondaryCaptureImageStorage
+        let findClass = DicomNetworkUID.studyRootQueryRetrieveFind
+        let level = DicomDataSet(elements: [a2String(0x00080052, .CS, "STUDY")])
+        let echo = PromptPeerTransport.Request(contextID: 1, command: .init(
+            affectedSOPClassUID: DicomNetworkUID.verificationSOPClass,
+            commandField: DicomDIMSECommandField.cEchoRQ, messageID: 1))
+        let store = PromptPeerTransport.Request(contextID: 3, command: .init(
+            affectedSOPClassUID: storageClass, commandField: DicomDIMSECommandField.cStoreRQ, messageID: 1,
+            commandDataSetType: DicomDIMSECommandDataSetType.hasDataSet, affectedSOPInstanceUID: "2.25.3735"),
+            dataSet: DicomDataSet(elements: [a2String(0x00080016, .UI, storageClass),
+                                             a2String(0x00080018, .UI, "2.25.3735")]))
+        let finds = [UInt16(1), 2, 2].map { id in
+            PromptPeerTransport.Request(contextID: 5, command: .init(
+                affectedSOPClassUID: findClass, commandField: DicomDIMSECommandField.cFindRQ, messageID: id,
+                commandDataSetType: DicomDIMSECommandDataSetType.hasDataSet), dataSet: level)
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("prompt-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let configuration = DicomDIMSEServerConfiguration(aeTitle: "ISIS")
+        let storage = DicomStorageSCPService(configuration: configuration.storage,
+                                             storage: try DicomFileStorageCache(directoryURL: directory))
+        for requests in [[echo, store], finds] {
+            let audit = DicomInMemoryNetworkAuditLog()
+            let transport = try PromptPeerTransport(sopClasses: [DicomNetworkUID.verificationSOPClass, storageClass, findClass],
+                                                    requests: requests)
+
+            try DicomDIMSEServer(configuration: configuration, storage: storage, query: A2QueryProvider(count: 0),
+                                 auditLogger: audit).handleAssociation(using: transport)
+
+            XCTAssertEqual(transport.finalStatuses, Array(repeating: 0, count: requests.count))
+            let ended = audit.events.filter { $0.outcome == .succeeded }
+            XCTAssertEqual(ended.count, requests.count)
+            XCTAssertTrue(ended.allSatisfy { $0.duration != nil })
+        }
+    }
+
+    func test_operationEndingAfterItsFinalResponse_leavesTheNewerOneOfItsMessageIDAndDelaysTheRelease() async throws {
+        let request = DicomAssociationRequest(calledAETitle: "ISIS", callingAETitle: "PEER", presentationContexts: [
+            .init(id: 1, abstractSyntaxUID: DicomNetworkUID.verificationSOPClass, transferSyntaxes: [.explicitVRLittleEndian])])
+        let accept = DicomAssociationAccept(calledAETitle: "ISIS", callingAETitle: "PEER", presentationContexts: [
+            .init(id: 1, result: .acceptance, transferSyntax: .explicitVRLittleEndian)])
+        let session = DicomDIMSEServerSession(
+            transport: try A2Transport(uid: DicomNetworkUID.verificationSOPClass, commands: []),
+            association: DicomAssociation(request: request, accept: accept), timeout: 1,
+            governor: DicomStorageSCPResourceGovernor(configuration: DicomDIMSEServerConfiguration(aeTitle: "ISIS").storage),
+            maximumOutstanding: 4, auditLogger: nil)
+        let echo = DicomDIMSECommandSet(affectedSOPClassUID: DicomNetworkUID.verificationSOPClass,
+                                        commandField: DicomDIMSECommandField.cEchoRQ, messageID: 1)
+        let (oldMayAnswer, answerOld) = AsyncStream<Void>.makeStream()
+        let (oldAnswered, didAnswerOld) = AsyncStream<Void>.makeStream()
+        let (oldMayEnd, endOld) = AsyncStream<Void>.makeStream()
+        let (oldEnded, didEndOld) = AsyncStream<Void>.makeStream()
+        let newerCancelled = expectation(description: "the newer operation is still known by its Message ID")
+        func refusesAnother(_ line: UInt = #line) {
+            XCTAssertThrowsError(try session.begin(command: echo, contextID: 1) {}, line: line)
+        }
+
+        try session.begin(command: echo, contextID: 1) {
+            for await _ in oldMayAnswer { break }
+            try? session.reply(echo, contextID: 1, status: 0)
+            didAnswerOld.yield()
+            for await _ in oldMayEnd { break }
+            didEndOld.finish()
+        }
+        refusesAnother()
+        answerOld.yield()
+        for await _ in oldAnswered { break }
+        try session.begin(command: echo, contextID: 1) {
+            await withTaskCancellationHandler {
+                _ = try? await Task.sleep(for: .seconds(60))
+            } onCancel: {
+                newerCancelled.fulfill()
+            }
+        }
+        refusesAnother()
+        let released = Task.detached { session.waitForOperations() }
+        endOld.yield()
+        for await _ in oldEnded {}
+        try await Task.sleep(for: .milliseconds(100))
+        refusesAnother()
+
+        session.cancel(1, contextID: 1)
+        await fulfillment(of: [newerCancelled], timeout: 10)
+        await released.value
     }
 
     func test_find_providerFailureRetainsStatusClass() throws {
@@ -346,6 +498,42 @@ final class DicomDIMSEServerTests: XCTestCase {
         XCTAssertEqual(try transport.commands().last?.status, 0x0106)
     }
 
+    /// An error with no status of its own: Processing failure in a normalized service, 0xC000 only in a composite one.
+    func test_providerErrorWithoutAStatus_answersProcessingFailureToNormalizedRequests() throws {
+        let mppsUID = DicomNetworkUID.modalityPerformedProcedureStepSOPClass
+        let create = DicomDIMSECommandSet(affectedSOPClassUID: mppsUID, commandField: DicomDIMSECommandField.nCreateRQ,
+            messageID: 1, commandDataSetType: DicomDIMSECommandDataSetType.hasDataSet, affectedSOPInstanceUID: "2.25.1")
+        let set = DicomDIMSECommandSet(requestedSOPClassUID: mppsUID, commandField: DicomDIMSECommandField.nSetRQ,
+            messageID: 1, commandDataSetType: DicomDIMSECommandDataSetType.hasDataSet, requestedSOPInstanceUID: "2.25.1")
+        for (command, state) in [(create, "IN PROGRESS"), (set, "COMPLETED")] {
+            let transport = try A2Transport(uid: mppsUID, commands: [
+                (command, DicomDataSet(elements: [a2String(0x00400252, .CS, state)]))
+            ])
+            try DicomDIMSEServer(configuration: .init(aeTitle: "ISIS"), mpps: A2UnavailableMPPSProvider())
+                .handleAssociation(using: transport)
+            XCTAssertEqual(try transport.commands().last?.status, 0x0110, state)
+        }
+
+        let commitmentUID = DicomNetworkUID.storageCommitmentPushModelSOPClass
+        let action = try A2Transport(uid: commitmentUID, commands: [(.init(requestedSOPClassUID: commitmentUID,
+            commandField: DicomDIMSECommandField.nActionRQ, messageID: 1,
+            commandDataSetType: DicomDIMSECommandDataSetType.hasDataSet,
+            requestedSOPInstanceUID: DicomNetworkUID.storageCommitmentPushModelSOPInstance, actionTypeID: 1),
+            DicomDataSet(elements: [a2String(0x00081195, .UI, "2.25.4713")]))])
+        try DicomDIMSEServer(configuration: .init(aeTitle: "ISIS"), commitment: A2CommitmentProvider())
+            .handleAssociation(using: action)
+        XCTAssertEqual(try action.commands().last?.status, 0x0110, "a request that names no instance")
+
+        let findUID = DicomNetworkUID.studyRootQueryRetrieveFind
+        let find = try A2Transport(uid: findUID, commands: [(.init(affectedSOPClassUID: findUID,
+            commandField: DicomDIMSECommandField.cFindRQ, messageID: 1,
+            commandDataSetType: DicomDIMSECommandDataSetType.hasDataSet),
+            DicomDataSet(elements: [a2String(0x00080052, .CS, "STUDY")]))])
+        try DicomDIMSEServer(configuration: .init(aeTitle: "ISIS"), query: A2UnavailableQueryProvider())
+            .handleAssociation(using: find)
+        XCTAssertEqual(try find.commands().last?.status, 0xC000)
+    }
+
     func test_find_hierarchyRequiresUniqueAncestorKey() throws {
         let uid = DicomNetworkUID.studyRootQueryRetrieveFind
         let transport = try A2Transport(uid: uid, commands: [(.init(affectedSOPClassUID: uid,
@@ -369,6 +557,71 @@ final class DicomDIMSEServerTests: XCTestCase {
         try DicomDIMSEServer(configuration: .init(aeTitle: "ISIS", asynchronousOperationsWindow: window),
             query: A2QueryProvider(count: 1, delay: 50_000_000)).handleAssociation(using: transport)
         XCTAssertEqual(try transport.commands().filter { $0.status == 0 }.count, 4)
+    }
+}
+
+/// A peer that sends each request once it has the final response to the one before, and whose reading is so prompt that
+/// the listener's writer is still inside the write of that response.
+private final class PromptPeerTransport: DicomAssociationTransport, @unchecked Sendable {
+    struct Request {
+        var contextID: UInt8
+        var command: DicomDIMSECommandSet
+        var dataSet: DicomDataSet?
+    }
+
+    private let condition = NSCondition()
+    /// Each PDU, with how many final responses have to be in before it is sent.
+    private var input: [(responses: Int, pdu: Data)]
+    private var statuses: [UInt16] = []
+
+    init(sopClasses: [String], requests: [Request]) throws {
+        input = [(0, try DicomPDUCodec.encode(.associationRequest(DicomAssociationRequest(
+            calledAETitle: "ISIS", callingAETitle: "PEER",
+            presentationContexts: sopClasses.enumerated().map { index, uid in
+                .init(id: UInt8(index * 2 + 1), abstractSyntaxUID: uid, transferSyntaxes: [.explicitVRLittleEndian])
+            }))))]
+        for (index, request) in requests.enumerated() {
+            input.append((index, try DicomPDUCodec.encode(.pData([DicomPDV(presentationContextID: request.contextID,
+                isCommand: true, isLastFragment: true, data: request.command.encoded())]))))
+            if let dataSet = request.dataSet {
+                input.append((index, try DicomPDUCodec.encode(.pData([DicomPDV(presentationContextID: request.contextID,
+                    isCommand: false, isLastFragment: true, data: DicomDataSetWriter.dataSetData(from: dataSet))]))))
+            }
+        }
+        input.append((requests.count, try DicomPDUCodec.encode(.releaseRequest)))
+    }
+
+    var finalStatuses: [UInt16] { condition.withLock { statuses } }
+
+    func readPDU() throws -> Data {
+        try condition.withLock {
+            guard let next = input.first else { throw DicomNetworkError.networkUnavailable("no more requests") }
+            let deadline = Date().addingTimeInterval(10)
+            while statuses.count < next.responses {
+                guard condition.wait(until: deadline) else { throw DicomNetworkError.networkTimeout("final response") }
+            }
+            input.removeFirst()
+            return next.pdu
+        }
+    }
+
+    func writePDU(_ data: Data) throws {
+        guard case .pData(let pdvs) = try DicomPDUCodec.decode(data), let pdv = pdvs.first, pdv.isCommand,
+              let status = try DicomDIMSECommandSet.decode(pdv.data).status, status != 0xFF00 else { return }
+        condition.withLock {
+            statuses.append(status)
+            condition.broadcast()
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+    }
+}
+
+/// Keeps the PDVs written to it.
+private final class PDVRecordingTransport: DicomAssociationTransport {
+    private(set) var pdvs: [DicomPDV] = []
+    func readPDU() throws -> Data { throw DicomNetworkError.networkUnavailable("write only") }
+    func writePDU(_ data: Data) throws {
+        if case .pData(let written) = try DicomPDUCodec.decode(data) { pdvs += written }
     }
 }
 

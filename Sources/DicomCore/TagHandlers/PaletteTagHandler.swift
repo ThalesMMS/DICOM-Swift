@@ -19,6 +19,7 @@
 //
 //  LUT data is stored as 8-bit or 16-bit entries according to the descriptor. Display output uses
 //  8-bit values, preserving 8-bit LUT entries directly and using the high byte of 16-bit entries.
+//  8-bit entries come one per byte, or one per 16-bit word in the files of some writers.
 //
 //  Color Mapping:
 //
@@ -224,6 +225,14 @@ internal final class PaletteTagHandler: TagHandler {
     ) -> [UInt8]? {
         guard let descriptor else {
             return reader.readLUT(length: length, location: &location)
+        }
+
+        if descriptor.bitsPerEntry <= 8, length == descriptor.entryCount * 2 {
+            // PS3.3 C.7.6.3.1.5: some writers give each 8-bit entry a 16-bit word, which the length tells (issue
+            // #3812). The entry is the low byte, or the high one when no word has anything in the low one.
+            let words = (0..<descriptor.entryCount).map { _ in reader.readShort(location: &location) }
+            let usesHighByte = words.allSatisfy { $0 & 0xFF == 0 }
+            return words.map { UInt8(truncatingIfNeeded: usesHighByte ? $0 >> 8 : $0) }
         }
 
         if descriptor.bitsPerEntry <= 8 {

@@ -161,6 +161,31 @@ final class DicomJPEGFrameValidatorTests: XCTestCase {
         XCTAssertEqual(mono[.pixelsAndGeometry], .failed, "a colour frame declared MONOCHROME2 is still an error")
     }
 
+    /// Issue #3434: a colour SOF1 frame under JPEG Extended is verified by the own DCT decoder, as a grayscale one is;
+    /// it used to be handed to the grayscale-only decoder and reported as an invalid codestream.
+    func test_colourExtendedFrame_passesTheCodestreamLayer() throws {
+        var pixels = [UInt8](repeating: 0, count: 16 * 16 * 3)
+        for index in pixels.indices { pixels[index] = UInt8(truncatingIfNeeded: index * 7) }
+        let image = try JLIImage(width: 16, height: 16, pixelFormat: .uint8, colorModel: .rgb, data: pixels)
+        var configuration = JLIEncoderConfiguration(quality: 90, chromaSubsampling: .yuv422, colorSpace: .yCbCr, progressive: false,
+                                                    restartInterval: 0, optimiseHuffman: true, adaptiveQuantization: false, perceptualQuantTables: false)
+        configuration.extendedSequential = true
+        let frame = Data(try JLIEncoder().encode(image, configuration: configuration))
+        let inspection = try DicomJPEGFrameInspector.inspect(frame)
+        XCTAssertEqual(inspection.startOfFrame, 0xC1, "the fixture is SOF1")
+        XCTAssertEqual(inspection.components.count, 3)
+        let colour = metadata(8).setting(number(0x00280010, 16)).setting(number(0x00280011, 16)).setting(number(0x00280002, 3))
+            .setting(text(0x00280004, "YBR_FULL_422", .CS)).setting(number(0x00280006, 0))
+        let report = DicomJPEGFrameValidator.validate(colour, frame: frame, transferSyntax: .jpegExtended)
+        XCTAssertEqual(report[.attributes], .passed)
+        XCTAssertEqual(report[.codestream], .passed)
+        XCTAssertFalse(report.diagnostics.contains { $0.severity == .error }, "\(report.diagnostics)")
+        // A damaged entropy-coded segment is still an invalid codestream.
+        var damaged = frame
+        damaged.removeSubrange((frame.count - 12)..<(frame.count - 2))
+        XCTAssertEqual(DicomJPEGFrameValidator.validate(colour, frame: damaged, transferSyntax: .jpegExtended)[.codestream], .failed)
+    }
+
     private func metadata(_ bits: UInt) -> DicomDataSet {
         .init(elements: [text(0x00080016, "1.2.840.10008.5.1.4.1.1.7", .UI), text(0x00080018, "2.25.23212301", .UI),
             number(0x00280010, 8), number(0x00280011, 8), number(0x00280002, 1), text(0x00280004, "MONOCHROME2", .CS),

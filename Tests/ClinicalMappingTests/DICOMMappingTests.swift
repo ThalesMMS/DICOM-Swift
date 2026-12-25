@@ -104,6 +104,52 @@ final class DICOMMappingTests: XCTestCase {
         XCTAssertThrowsError(try DICOMClinicalMapper.worklistItem(from: noIdentifiers, studyInstanceUID: "2.25.1"))
     }
 
+    /// Issue #4642: a code of more than 16 characters is in Long Code Value and a URN in URN Code Value (PS3.3 8.8).
+    func test_procedureCodes_useTheAttributeOfTheirForm_andAreReadBack() throws {
+        let long = "621566751000087104-CT"
+        let codes: [(code: ClinicalCode, tag: Int, scheme: String?)] = [
+            (.init(system: "SCT", code: "77477000", display: "CT"), 0x0008_0100, "SCT"),
+            (.init(system: "SCT", code: long, display: "CT"), 0x0008_0119, "SCT"),
+            (.init(code: "urn:oid:1.2.840.113619.2", display: "CT"), 0x0008_0120, nil),
+            (.init(system: "99ISIS", code: "urn:oid:1.2.840.113619.2", display: "CT"), 0x0008_0120, "99ISIS")
+        ]
+        for (code, tag, scheme) in codes {
+            var order = ClinicalOrder(patient: MappingFixtures.ana)
+            order.accessionNumber = AssignedIdentifier(value: "ACC-4642")
+            order.procedure = code
+            let item = try DICOMClinicalMapper.worklistItem(from: order, studyInstanceUID: "2.25.4642").value
+            // Through its encoded form, as a worklist provider sends it.
+            let encoded = try DicomDataSetWriter.dataSetData(from: item.dataSet)
+            let read = try DicomDataSetParser.dataSet(from: encoded, transferSyntax: .explicitVRLittleEndian)
+            let step = try XCTUnwrap(read.element(for: 0x0040_0100)?.sequenceItems.first?.dataSet)
+            for sequence in [read.element(for: 0x0032_1064), step.element(for: 0x0040_0008)] {
+                let written = try XCTUnwrap(sequence?.sequenceItems.first?.dataSet)
+                XCTAssertEqual([0x0008_0100, 0x0008_0119, 0x0008_0120].filter { written.element(for: $0) != nil }, [tag])
+                XCTAssertEqual(written.string(for: tag), code.code)
+                XCTAssertEqual(written.string(for: 0x0008_0102), scheme)
+            }
+            XCTAssertEqual(DICOMClinicalMapper.order(from: DicomModalityWorklistItem(dataSet: read)).value.procedure, code)
+        }
+    }
+
+    /// FHIR names a code system by a URI, which is not a Coding Scheme Designator and does not fit its 16 characters.
+    func test_procedureOfAFHIROrder_isWrittenWithTheDICOMDesignator() throws {
+        let schemes = [("http://snomed.info/sct", "SCT"), ("http://loinc.org", "LN"), ("SRT", "SRT"), ("C4", "C4"),
+                       ("https://hospital.example/procedures", "99ISIS")]
+        for (system, designator) in schemes {
+            var order = ClinicalOrder(patient: MappingFixtures.ana)
+            order.accessionNumber = AssignedIdentifier(value: "ACC-1")
+            order.procedure = .init(system: system, code: "77477000", display: "CT")
+            let item = try DICOMClinicalMapper.worklistItem(from: order, studyInstanceUID: "2.25.4705").value
+            let step = try XCTUnwrap(item.dataSet.element(for: 0x0040_0100)?.sequenceItems.first?.dataSet)
+            for sequence in [item.dataSet.element(for: 0x0032_1064), step.element(for: 0x0040_0008)] {
+                let written = try XCTUnwrap(sequence?.sequenceItems.first?.dataSet)
+                XCTAssertEqual(written.string(for: 0x0008_0102), designator, system)
+                XCTAssertEqual(written.string(for: 0x0008_0100), "77477000", system)
+            }
+        }
+    }
+
     func test_datasets_toStudy_andPerformedStep() throws {
         let mapped = try DICOMClinicalMapper.study(from: try Self.datasets())
         let study = mapped.value

@@ -1,3 +1,98 @@
+# 5.0.0
+
+This major release brings every reviewed change of the canonical sources since
+4.2.0, on top of the sign-in fixes of 4.2.1. Swift tools 6.2, Swift 6 language
+mode, the platform minimums (iOS and visionOS 26.0, macOS 15.0) and the
+products are unchanged. `CHANGELOG.md` lists each change.
+
+## Source compatibility
+
+This is a major version because source that compiled with 4.2.1 may need
+changes:
+
+- **Types that changed.** `DicomDateTime.date` and the four reference pixel
+  properties of `DicomUltrasoundRegion` are optional: a value the file does not
+  have is nil instead of a default. `DicomNetworkError.dimseStatusFailure` has a
+  second value, `comment`. `DicomPrintManagementError.limitExceeded` carries a
+  `DicomPrintLimitViolation`, `DicomDigitalSignatureVerification.Status.unverifiable`
+  a `DicomDigitalSignatureUnverifiableReason`, and
+  `DicomDeliverySettlement.complete` takes the derived item too.
+- **New enum cases.** A `switch` without a `default` over these needs them:
+  `DicomTransferSyntax`, `DicomTransferSyntaxCodec`,
+  `DicomJPEGFrameInspector.Process`, `DicomNetworkError`,
+  `DicomStorageSCPProgress`, `DicomPart10RewriteError`,
+  `DicomPart10PreservationFailure`, `DicomRepresentationRefusal`,
+  `DicomTranscoder.TranscodeError`, `DicomVideoRemuxError`,
+  `DicomDeidentificationProfile.Override`, `DicomWebhookSignatureError`,
+  `DicomWholeSlideMicroscopyBuilder.BuildError` (no longer `Hashable`) and the
+  diagnostic codes of the readers and validators.
+- **New parameters with defaults.** Many initializers and functions gained one.
+  Calls compile unchanged; a reference to the function itself, such as
+  `server.stop` passed as a value, may not.
+- **Other signatures.** `DicomDeliveryOutboxStoring` requires
+  `renewLease(deliveryID:leaseOwner:until:)`, and
+  `DicomTranscoder.applyDestinationPixelMetadata` throws.
+
+## Behaviour to review
+
+- Objects whose data set, sequence or overlay cannot be read whole are refused
+  with a typed error by the rewriter, the anonymizer, the merger, the splitter
+  and the pixel editor, instead of being written back incomplete.
+- `DicomRewritePolicy.defaultAnonymization` removes or empties every standard
+  attribute of the Basic Profile column of PS3.15 Table E.1-1.
+- The BCP 195 TLS profile negotiates only AEAD cipher suites with ECDHE. A
+  TLS 1.2 peer that offers only static RSA, DHE or CBC suites is refused.
+- `DicomDataSetParseLimits.default` admits 4,000,000 elements and 2,000,000
+  sequence items, and Part 10 metadata is read up to 128 MiB.
+- Rewritten and anonymized files carry the writer's Implementation Class UID
+  and Version Name.
+
+## Added
+
+- **Codecs.** The retired JPEG syntaxes `.52` to `.56` and `.58` are decoded,
+  arithmetic coding included. Lossy JPEG equals libjpeg-turbo sample for sample
+  at full resolution. JPEG 2000 honours per-component COC and QCC segments, and
+  Part 2 decodes wavelet-based component collections. HTJ2K decodes code-blocks
+  with a side above 64 samples.
+- **Validation and terminology.** IOD and module tables generated from
+  PS3.3 2026e, the PS3.16 2026e context groups and body part table, Digital
+  Signature verification, and `dicomtool diff --bytes`.
+- **Documents.** Radiation Dose SR reports, TID 2000 reports converted to CDA
+  and back, and external images as Secondary Capture or VL Photographic Image.
+- **Network.** PDU and DICOMweb traces, a conformance kit for query and
+  retrieve providers, an application's own implementation identity, a separate
+  ARTIM timeout, syslog over UDP, and the reason an association was refused.
+- **De-identification.** Keyed pseudonyms, per-attribute date shifting and UID
+  replacement, and overrides for private attributes.
+- **Reading.** A caller's character set for files whose own is absent or wrong,
+  the elements before one that cannot be read, a generic DICOMDIR record tree,
+  and the Parametric Map one frame at a time.
+
+## Fixed
+
+- Malformed or hostile input: many cases that ended the process, or took memory
+  for frames the file does not hold, are refused with a typed error, in JPEG,
+  JPEG-LS, JPEG 2000, RLE, DICOMDIR, structured reports, segmentation, whole
+  slide and waveform.
+- Lossy HTJ2K at high qualities, odd tile origins with the 9-7 wavelet and
+  subsampled progressive colour are decoded or encoded correctly.
+- Volumes: stacks whose positions were rounded, tilted Enhanced CT, signed
+  compressed slices and more precise codestreams are built with the right
+  spacing and values.
+- Display and print: MONOCHROME1 with an inverse presentation LUT, palette
+  colour, VOI LUT Function and the per-frame window of Enhanced objects.
+- Transcoding keeps overlays, icons, private raw data after Pixel Data, private
+  creators and values it cannot rewrite, and Explicit VR Big Endian words are
+  put in the right order.
+- DIMSE: long C-MOVE and C-FIND operations no longer meet the idle timeout,
+  cancelling ends at once, and refusals and failures carry the right status.
+
+## Tested
+
+Focused tests, the target boundaries and the minimal consumer of the export in
+Debug and Release. The complete test suite was not run for this release. Tests
+that need an external codec or server were skipped where it is not installed.
+
 # 4.2.1
 
 This patch release of 4.2.0 changes only `DicomWebOIDC` among the products:

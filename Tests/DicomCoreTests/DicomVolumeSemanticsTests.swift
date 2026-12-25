@@ -209,8 +209,9 @@ final class DicomVolumeSemanticsTests: XCTestCase {
         ])
         let volume = try DicomSeriesLoader().loadClassicMultiframeVolume(at: url)
         XCTAssertEqual(volume.units, "CNTS")
+        // Without an Image Type the object does not say that its frames are slices.
         XCTAssertEqual(volume.geometryProvenance, DicomSeriesVolumeGeometryProvenance(
-            sliceOrdering: .storedFrames, sliceSpacingSource: .spacingBetweenSlices,
+            sliceOrdering: .undeclaredFrames, sliceSpacingSource: .spacingBetweenSlices,
             isInPlaneSpacingCalibrated: true, hasDeclaredOrientation: false
         ))
     }
@@ -241,8 +242,10 @@ final class DicomVolumeSemanticsTests: XCTestCase {
             lutSequence(.modalityLUTSequence, lut, type: "OD"),
             DicomDataElement(tag: 0x0018_1164, vr: .DS, value: .strings(["0.2", "0.3"])),
             DicomDataElement(tag: 0x0018_2010, vr: .DS, value: .strings(["0.4", "0.5"])),
+            DicomDataElement(tag: 0x0018_1114, vr: .DS, value: .strings(["1.25"])),
             text(.rescaleType, .LO, ["US"]),
-            DicomDataElement(tag: 0x0028_0A02, vr: .CS, value: .strings(["GEOMETRY"]))
+            DicomDataElement(tag: 0x0028_0A02, vr: .CS, value: .strings(["GEOMETRY"])),
+            DicomDataElement(tag: 0x0028_0034, vr: .IS, value: .strings(["4", "3"]))
         ])
         let metadata = try DicomDecodedFrameReader(contentsOf: url).frame(at: 0).metadata
         XCTAssertEqual(metadata.modalityLUTs.first?.data, lut)
@@ -251,7 +254,25 @@ final class DicomVolumeSemanticsTests: XCTestCase {
         XCTAssertEqual(metadata.imagerPixelSpacing, [0.2, 0.3])
         XCTAssertEqual(metadata.nominalScannedPixelSpacing, [0.4, 0.5])
         XCTAssertEqual(metadata.pixelSpacingCalibrationType, "GEOMETRY")
+        XCTAssertEqual(metadata.estimatedRadiographicMagnificationFactor, 1.25)
+        XCTAssertEqual(metadata.pixelAspectRatio, [4, 3])
         XCTAssertEqual(metadata.rescaleType, "US")
+    }
+
+    /// Issue #4444: a Rescale Slope of 0 in a functional group, shared or of one frame, is read as 1 as it is in a classic
+    /// object, with the declared intercept. The other frame keeps its own, in the 2D and in the volume.
+    func test_enhancedRescaleSlopeZero_isReadAsOne() throws {
+        let cases: [(shared: Double, frame: Double, slopes: [Double])] = [(0, 2, [1, 2]), (1.5, 0, [1.5, 1])]
+        for (shared, frame, slopes) in cases {
+            let url = try writeEnhanced(sharedSlope: shared, frameSlope: frame)
+            let reader = try DicomDecodedFrameReader(contentsOf: url)
+            let rescales = try (0..<2).map { try reader.frame(at: $0).metadata.rescaleParameters }
+            XCTAssertEqual(rescales.map(\.slope), slopes)
+            XCTAssertEqual(rescales.map(\.intercept), [-1024, -1000])
+            let volume = try DicomSeriesLoader().loadEnhancedMultiframeVolume(at: url)
+            XCTAssertEqual(volume.sliceRescaleParameters.map(\.slope), slopes.reversed(), "The second frame lies first")
+            XCTAssertEqual(volume.sliceRescaleParameters.map(\.intercept), [-1000, -1024])
+        }
     }
 
     /// Issue #3032: MONOCHROME1 voxels are the values written, as GDCM and the own stream deliver them; the inversion
@@ -308,14 +329,14 @@ final class DicomVolumeSemanticsTests: XCTestCase {
 
     /// Two frames 2 mm apart: the shared Pixel Value Transformation (-1024, HU) and a per-frame one on the second
     /// stored frame (slope 2, intercept -1000, no type), which lies first along the normal.
-    private func writeEnhanced() throws -> URL {
+    private func writeEnhanced(sharedSlope: Double = 1, frameSlope: Double = 2) throws -> URL {
         let shared = DicomDataSet(elements: [
             sequence(.pixelMeasuresSequence, [DicomDataSet(elements: [decimals(.pixelSpacing, [0.5, 0.75])])]),
             sequence(.planeOrientationSequence, [DicomDataSet(elements: [
                 decimals(.imageOrientationPatient, [1, 0, 0, 0, 1, 0])
             ])]),
             sequence(.pixelValueTransformationSequence, [DicomDataSet(elements: [
-                decimals(.rescaleIntercept, [-1024]), decimals(.rescaleSlope, [1]), text(.rescaleType, .LO, ["HU"])
+                decimals(.rescaleIntercept, [-1024]), decimals(.rescaleSlope, [sharedSlope]), text(.rescaleType, .LO, ["HU"])
             ])])
         ])
         let perFrame = [
@@ -325,7 +346,7 @@ final class DicomVolumeSemanticsTests: XCTestCase {
             DicomDataSet(elements: [
                 sequence(.planePositionSequence, [DicomDataSet(elements: [decimals(.imagePositionPatient, [0, 0, 0])])]),
                 sequence(.pixelValueTransformationSequence, [DicomDataSet(elements: [
-                    decimals(.rescaleIntercept, [-1000]), decimals(.rescaleSlope, [2])
+                    decimals(.rescaleIntercept, [-1000]), decimals(.rescaleSlope, [frameSlope])
                 ])])
             ])
         ]

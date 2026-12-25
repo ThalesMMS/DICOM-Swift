@@ -32,6 +32,23 @@ public struct DicomWebSearchPage: Sendable {
         }
     }
 
+    /// The number of further results a `299` warning announces, as in "There are 3 additional results that can be
+    /// requested" (PS3.18 8.3.4.4.1); nil when the server gives no count. The count is the number written right
+    /// before "additional results", so digits in the warn-agent (a host and port) are never read as one.
+    public var remainingCount: Int? {
+        guard let warning else { return nil }
+        for (code, text) in Self.warningValues(warning) where code == 299 {
+            guard let phrase = text.range(of: "additional results", options: .caseInsensitive) else { continue }
+            let before = text[..<phrase.lowerBound].reversed().drop { $0 == " " }
+            let digits = String(before.prefix { $0.isASCII && $0.isNumber }.reversed())
+            let preceding = before.dropFirst(digits.count).first
+            if !digits.isEmpty, preceding.map({ $0 == " " || $0 == "\"" }) ?? true, let count = Int(digits) {
+                return count
+            }
+        }
+        return nil
+    }
+
     /// Splits a Warning field into its values; a comma starts a new value only before a three-digit warn-code.
     static func warningValues(_ field: String) -> [(code: Int, text: String)] {
         var values: [(code: Int, text: String)] = []

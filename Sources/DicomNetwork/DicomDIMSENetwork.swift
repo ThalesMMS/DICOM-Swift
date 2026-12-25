@@ -32,7 +32,9 @@ public enum DicomNetworkError: Error, Equatable, Sendable {
     )
     case transferSyntaxMismatch(expected: String, actual: String)
     case unexpectedDIMSECommand(expected: UInt16, actual: UInt16)
-    case dimseStatusFailure(UInt16)
+    /// A failure Status (0000,0900) of the final response, with the peer's Error Comment (0000,0902) when it sent
+    /// one (issue #3377). The comment is the peer's text and may name the patient or the study.
+    case dimseStatusFailure(UInt16, comment: String? = nil)
     case networkTimeout(String)
     case networkUnavailable(String)
     case tlsConfigurationInvalid(String)
@@ -51,6 +53,18 @@ public enum DicomNetworkError: Error, Equatable, Sendable {
     /// A sub-item that may appear once appeared again, such as a second User
     /// Identity in an A-ASSOCIATE-RQ (issue #2792).
     case duplicatePDUParameter(UInt8)
+    /// A TLS record arrived where a PDU was expected: the peer uses TLS on this port and this side does not
+    /// (issue #3381).
+    case tlsRecordInPlaceOfPDU
+    /// The TLS handshake was answered with bytes that are no TLS record, which is what a peer that does not use
+    /// TLS on this port sends back (an A-ASSOCIATE-RJ or an A-ABORT in the clear). A peer that only offers a TLS
+    /// version this side refuses produces the same failure, so the description names both (issue #3381).
+    case tlsHandshakeAnsweredInClear(String)
+    /// A C-STORE found no association to use, so nothing of the object left: the connection was refused or timed out,
+    /// or the peer closed it or left the association request unanswered. The text is the cause. `peerAborted` tells that
+    /// the peer answered the request with an A-ABORT: it can be reached, and may accept an association that proposes
+    /// something else.
+    case associationNotOpened(String, peerAborted: Bool = false)
 }
 
 extension DicomNetworkError: LocalizedError {
@@ -73,7 +87,10 @@ extension DicomNetworkError: LocalizedError {
         case .missingTransferSyntax:
             return "Presentation context is missing a transfer syntax."
         case .associationRejected(let reject):
-            return "Association rejected by peer: \(reject.reason)."
+            if reject.isBusy {
+                return "The peer is busy and did not accept the association: \(reject.reasonDescription). Try again in a few moments."
+            }
+            return "Association rejected by peer: \(reject.reasonDescription)."
         case .associationAborted(let abort):
             return "Association aborted by peer: \(abort.reason)."
         case .invalidAssociationState(let expected, let actual):
@@ -91,8 +108,10 @@ extension DicomNetworkError: LocalizedError {
             return "Accepted transfer syntax \(actual) does not match required transfer syntax \(expected)."
         case .unexpectedDIMSECommand(let expected, let actual):
             return String(format: "Unexpected DIMSE command 0x%04X; expected 0x%04X.", actual, expected)
-        case .dimseStatusFailure(let status):
-            return String(format: "DIMSE operation failed with status 0x%04X.", status)
+        case .dimseStatusFailure(let status, let comment):
+            let text = String(format: "DIMSE operation failed with status 0x%04X.", status)
+            guard let comment = comment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty else { return text }
+            return text + " Peer comment: \(comment)"
         case .networkTimeout(let operation):
             return "DIMSE network timeout while \(operation)."
         case .networkUnavailable(let reason):
@@ -114,6 +133,12 @@ extension DicomNetworkError: LocalizedError {
             return "The outcome of \(operation) is uncertain; the request may have reached the peer and was not replayed."
         case .storageCommitmentRoleNotNegotiated:
             return "Storage Commitment SCP role was not negotiated for N-EVENT-REPORT."
+        case .tlsRecordInPlaceOfPDU:
+            return "The peer answered with TLS where a DICOM PDU was expected. It uses TLS on this port and this connection does not."
+        case .tlsHandshakeAnsweredInClear(let host):
+            return "\(host) did not answer the TLS handshake with TLS. It may not use TLS on this port, or it may only offer a TLS version this connection refuses."
+        case .associationNotOpened(let cause, _):
+            return "The association could not be opened: \(cause)"
         case .duplicatePDUParameter(let type):
             return String(format: "The association PDU repeats sub-item 0x%02X, which may appear only once.", type)
         }
@@ -169,7 +194,7 @@ public enum DicomNetworkUID {
     public static let storageCommitmentPushModelSOPClass = "1.2.840.10008.1.20.1"
     public static let storageCommitmentPushModelSOPInstance = "1.2.840.10008.1.20.1.1"
     public static let implementationClass = DicomDataSetWriter.defaultImplementationClassUID
-    public static let implementationVersion = "DICOMCORE_1"
+    public static let implementationVersion = DicomDataSetWriter.defaultImplementationVersionName
 
     /// Whether `uid` names a Storage SOP Class: PS3.4 Annex B registers them under `1.2.840.10008.5.1.4.1.1`.
     public static func isStorageSOPClass(_ uid: String) -> Bool {
@@ -366,8 +391,8 @@ public enum DicomAssociationRejectReason: UInt8, Equatable, Sendable {
     case callingAENotRecognized = 0x03
     case calledAENotRecognized = 0x07
 
-    /// Service-provider ACSE reason 2 is local limit exceeded. Preserve the
-    /// service-user spelling because both meanings share the same wire value.
+    /// Reason 2 of the presentation service provider is local limit exceeded (PS3.8 Table 9-21). It keeps the
+    /// service-user spelling because both meanings share the same wire value; `DicomAssociationReject` tells them apart.
     public static var providerLocalLimitExceeded: Self { .applicationContextNotSupported }
 }
 
@@ -382,6 +407,27 @@ public struct DicomAssociationReject: Equatable, Sendable {
         self.result = result
         self.source = source
         self.reason = reason
+    }
+
+    /// The peer cannot take the association now and may take it later: a transient rejection, or the temporary
+    /// congestion or local limit of its presentation service provider (PS3.8 Table 9-21). Waiting does not change the
+    /// refusal of an AE Title, whatever the result says.
+    public var isBusy: Bool {
+        if source == .serviceUser, reason == .callingAENotRecognized || reason == .calledAENotRecognized { return false }
+        return result == .rejectedTransient || (source == .serviceProviderPresentation
+            && (reason == .noReason || reason == .providerLocalLimitExceeded))
+    }
+
+    /// What the reason means under its source; the wire value alone does not tell.
+    public var reasonDescription: String {
+        switch (source, reason) {
+        case (.serviceProviderPresentation, .noReason): return "temporaryCongestion"
+        case (.serviceProviderPresentation, .applicationContextNotSupported): return "localLimitExceeded"
+        case (.serviceProviderACSE, .applicationContextNotSupported):
+            // Earlier versions of this acceptor gave its local limit this source, with a transient result.
+            return result == .rejectedTransient ? "localLimitExceeded" : "protocolVersionNotSupported"
+        default: return String(describing: reason)
+        }
     }
 }
 
@@ -483,7 +529,16 @@ public enum DicomPDUCodec {
         return data
     }
 
+    /// Whether the bytes start like a TLS record (content type 20...23, protocol major version 3) and not like a
+    /// PDU, whose type is 1...7 and whose second byte is reserved as zero.
+    public static func isTLSRecordHeader(_ data: Data) -> Bool {
+        guard data.count >= 3 else { return false }
+        let start = data.startIndex
+        return (0x14...0x17).contains(data[start]) && data[start + 1] == 0x03 && data[start + 2] <= 0x04
+    }
+
     public static func decode(_ data: Data) throws -> DicomPDU {
+        if isTLSRecordHeader(data) { throw DicomNetworkError.tlsRecordInPlaceOfPDU }
         var cursor = DicomNetworkCursor(data: data)
         let typeByte = try cursor.readUInt8()
         _ = try cursor.readUInt8()
@@ -1261,8 +1316,8 @@ private extension DicomPDUCodec {
     static func decodeAssociationRequest(_ cursor: inout DicomNetworkCursor) throws -> DicomAssociationRequest {
         _ = try cursor.readUInt16BE()
         _ = try cursor.readUInt16BE()
-        let calledAE = try cursor.readASCII(count: 16).trimmingCharacters(in: .whitespaces)
-        let callingAE = try cursor.readASCII(count: 16).trimmingCharacters(in: .whitespaces)
+        let calledAE = try cursor.readAETitle()
+        let callingAE = try cursor.readAETitle()
         try cursor.skip(count: 32)
 
         var applicationContext: String?
@@ -1296,7 +1351,7 @@ private extension DicomPDUCodec {
 
         guard let applicationContext else { throw DicomNetworkError.missingApplicationContext }
         guard !presentationContexts.isEmpty else { throw DicomNetworkError.missingPresentationContext }
-        try validatePresentationContexts(presentationContexts)
+        try validatePresentationContexts(presentationContexts, allowsEvenIdentifiers: true)
         return DicomAssociationRequest(calledAETitle: calledAE,
                                        callingAETitle: callingAE,
                                        applicationContextUID: applicationContext,
@@ -1314,8 +1369,8 @@ private extension DicomPDUCodec {
     static func decodeAssociationAccept(_ cursor: inout DicomNetworkCursor) throws -> DicomAssociationAccept {
         _ = try cursor.readUInt16BE()
         _ = try cursor.readUInt16BE()
-        let calledAE = try cursor.readASCII(count: 16).trimmingCharacters(in: .whitespaces)
-        let callingAE = try cursor.readASCII(count: 16).trimmingCharacters(in: .whitespaces)
+        let calledAE = try cursor.readAETitle()
+        let callingAE = try cursor.readAETitle()
         try cursor.skip(count: 32)
 
         var applicationContext: String?
@@ -1636,11 +1691,16 @@ private extension DicomPDUCodec {
                                  positiveResponseRequested: positiveResponseRequested)
     }
 
-    static func validatePresentationContexts(_ contexts: [DicomPresentationContextRequest]) throws {
+    /// PS3.8 9.3.2.2 asks for odd identifiers. What this library proposes is held to that; a request received
+    /// from a peer may carry even ones (some senders do, and other archives accept them), and is answered
+    /// with the identifiers it proposed (issue #3379). Zero and duplicates are refused either way.
+    static func validatePresentationContexts(_ contexts: [DicomPresentationContextRequest],
+                                             allowsEvenIdentifiers: Bool = false) throws {
         guard !contexts.isEmpty else { throw DicomNetworkError.missingPresentationContext }
         var identifiers: Set<UInt8> = []
         for context in contexts {
-            guard context.id > 0, context.id % 2 == 1, identifiers.insert(context.id).inserted else {
+            guard context.id > 0, allowsEvenIdentifiers || context.id % 2 == 1,
+                  identifiers.insert(context.id).inserted else {
                 throw DicomNetworkError.invalidPresentationContextID(context.id)
             }
             guard !context.transferSyntaxUIDs.isEmpty else {
@@ -1741,6 +1801,11 @@ private struct DicomNetworkCursor {
 
     mutating func readASCII(count: Int) throws -> String {
         String(decoding: try readData(count: count), as: UTF8.self)
+    }
+
+    /// An AE Title field without its padding. PS3.8 pads with spaces, and some peers with NUL instead.
+    mutating func readAETitle() throws -> String {
+        try readASCII(count: 16).trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\0")))
     }
 
     mutating func readItem() throws -> DicomNetworkItem {

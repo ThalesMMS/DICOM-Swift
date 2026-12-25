@@ -86,7 +86,13 @@ enum DicomTextValueValidator {
         }
         let firstTerm = characterSet.definedTerms.first?.uppercased() ?? ""
         guard ["ISO_IR 192", "GBK", "GB18030"].contains(firstTerm) else { return true }
-        return groups[0].unicodeScalars.allSatisfy {
+        return isAlphabeticGroup(groups[0])
+    }
+
+    /// Whether `group` can be the first component group of a PN in UTF-8, GBK or GB18030, which holds no ideographs
+    /// or hangul (PS3.5 6.2.1.2).
+    static func isAlphabeticGroup(_ group: String) -> Bool {
+        group.unicodeScalars.allSatisfy {
             (0x20...0x1FFF).contains($0.value) || [0x3001, 0x3002, 0x300C, 0x300D].contains($0.value)
                 || (0x3099...0x309C).contains($0.value) || (0x30A0...0x30FF).contains($0.value)
         }

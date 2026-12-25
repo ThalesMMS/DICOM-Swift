@@ -49,7 +49,12 @@ public struct DicomDIMSEStoreDestination: DicomDeliveryDestination {
                         configuration.retryPolicy = .disabled
                         let scu = DicomDIMSEServiceSCU(configuration: configuration, auditLogger: supplied.auditLogger,
                             circuitBreaker: supplied.circuitBreaker, operationHandle: operation, transportFactory: {
-                                let transport = DicomDeliveryDIMSETransport(base: try supplied.makeTransport())
+                                // A pooled SCU would hand out a lease, which opens nothing behind this wrapper: each
+                                // attempt has an association of its own.
+                                let connection = try supplied.makeStandaloneTransport { opening in
+                                    operation.setCancelAction { opening.close() }
+                                }
+                                let transport = DicomDeliveryDIMSETransport(base: connection)
                                 progress = transport
                                 return transport
                             })
@@ -91,7 +96,8 @@ public struct DicomDIMSEStoreDestination: DicomDeliveryDestination {
         switch error {
         // Batch SCU exposes no send-progress callback. A timeout cannot prove non-delivery.
         case .outcomeUncertain, .networkTimeout: return .uncertain
-        case .networkUnavailable, .circuitBreakerOpen: return .transient
+        case .networkUnavailable, .circuitBreakerOpen, .associationNotOpened: return .transient
+        case .associationRejected(let rejection) where rejection.isBusy: return .transient
         case .operationCancelled: return .cancelled
         case .associationRejected, .presentationContextRejected, .missingAcceptedPresentationContext,
              .dimseStatusFailure, .transferSyntaxMismatch: return .rejectedByDestination
@@ -200,6 +206,8 @@ public struct DicomWebhookDestination: DicomDeliveryDestination {
                 return .failed(observer.signatureRejected ? .signatureRejected : .rejectedByDestination,
                                String(describing: reason), retryAfter: nil)
             }
+        } catch DicomWebhookSignatureError.keyUnavailable {
+            return .failed(.transient, "Signing key unavailable", retryAfter: nil)
         } catch { return .failed(.permanent, String(describing: error), retryAfter: nil) }
     }
 }
@@ -215,14 +223,7 @@ private final class DicomDeliveryHeaderTransport: DicomWebHTTPTransport, @unchec
     private func observe(_ status: Int, _ headers: [String: String]) {
         lock.withLock {
             if let raw = headers.first(where: { $0.key.lowercased() == "retry-after" })?.value {
-                if let seconds = Double(raw), seconds.isFinite, seconds >= 0 { delay = seconds }
-                else {
-                    let formatter = DateFormatter()
-                    formatter.locale = Locale(identifier: "en_US_POSIX")
-                    formatter.timeZone = TimeZone(secondsFromGMT: 0)
-                    formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
-                    delay = formatter.date(from: raw).map { max(0, $0.timeIntervalSinceNow) }
-                }
+                delay = DicomWebError.retryAfter(raw, now: Date())
             }
             rejected = [401, 403].contains(status) && headers.keys.contains {
                 $0.lowercased() == "x-isis-signature-error"

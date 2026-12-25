@@ -137,6 +137,40 @@ public struct DicomMediaCatalogInstance: Equatable, Sendable {
     .union(DicomVideo.supportedStorageSOPClassUIDs)
 }
 
+/// The names in each folder of the media, read once. A copy can have changed the letter case of the names, which the
+/// DICOMDIR keeps in capitals, and a volume can tell them apart (issue #3939).
+private struct MediaFolderListings {
+    let fileManager: FileManager
+    /// By folder and lowercased name.
+    private var folders: [String: [String: [String]]] = [:]
+
+    init(fileManager: FileManager) {
+        self.fileManager = fileManager
+    }
+
+    /// `fileID` as the media spells it: the exact name when there is one, otherwise the only one that differs in
+    /// case alone. Nil when several do. A name the folder does not have, or a folder that cannot be listed, keeps
+    /// the spelling of the DICOMDIR.
+    mutating func url(of fileID: [String], under root: URL) -> URL? {
+        var url = root.standardizedFileURL
+        for component in fileID {
+            let names = names(like: component, in: url)
+            guard names.count <= 1 || names.contains(component) else { return nil }
+            let name = names.contains(component) ? component : names.first ?? component
+            url.appendPathComponent(name, isDirectory: false)
+        }
+        return url.standardizedFileURL
+    }
+
+    private mutating func names(like component: String, in folder: URL) -> [String] {
+        if folders[folder.path] == nil {
+            let names = (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? []
+            folders[folder.path] = Dictionary(grouping: names) { $0.lowercased() }
+        }
+        return folders[folder.path]?[component.lowercased()] ?? []
+    }
+}
+
 public final class DicomMediaCatalogBuilder {
     private let fileManager: FileManager
 
@@ -148,6 +182,7 @@ public final class DicomMediaCatalogBuilder {
         try catalogSynchronously(from: url)
     }
 
+    /// Throws `CancellationError` before the next file when the task it runs in is cancelled.
     public func catalogSynchronously(from url: URL) throws -> DicomMediaCatalog {
         guard url.isFileURL else {
             throw DicomSeriesSourceError.unsupportedURL(url)
@@ -181,18 +216,29 @@ public final class DicomMediaCatalogBuilder {
 
         if url.pathExtension.lowercased() == "zip" {
             let prepared = try unzipMediaArchive(url)
+            // The catalog hands the extracted folder to the caller; without one, nobody else can remove it.
+            var isCataloged = false
+            defer {
+                if !isCataloged {
+                    try? fileManager.removeItem(at: prepared.cleanupRoot)
+                }
+            }
             let dicomDirectoryURL = prepared.directory.appendingPathComponent("DICOMDIR", isDirectory: false)
             if fileManager.fileExists(atPath: dicomDirectoryURL.path) {
-                return try catalogFromDICOMDirectory(dicomDirectoryURL: dicomDirectoryURL,
-                                                     mediaRootURL: prepared.directory,
-                                                     sourceURL: url,
-                                                     sourceKind: .zip,
-                                                     temporaryDirectoryURL: prepared.cleanupRoot)
+                let catalog = try catalogFromDICOMDirectory(dicomDirectoryURL: dicomDirectoryURL,
+                                                            mediaRootURL: prepared.directory,
+                                                            sourceURL: url,
+                                                            sourceKind: .zip,
+                                                            temporaryDirectoryURL: prepared.cleanupRoot)
+                isCataloged = true
+                return catalog
             }
-            return try catalogFromDirectory(prepared.directory,
-                                            sourceURL: url,
-                                            sourceKind: .zip,
-                                            temporaryDirectoryURL: prepared.cleanupRoot)
+            let catalog = try catalogFromDirectory(prepared.directory,
+                                                   sourceURL: url,
+                                                   sourceKind: .zip,
+                                                   temporaryDirectoryURL: prepared.cleanupRoot)
+            isCataloged = true
+            return catalog
         }
 
         let instance = try decodedInstance(from: url)
@@ -204,10 +250,13 @@ public final class DicomMediaCatalogBuilder {
                                       sourceKind: DicomMediaCatalogSourceKind,
                                       temporaryDirectoryURL: URL?) throws -> DicomMediaCatalog {
         let urls = try candidateFileURLs(in: directoryURL)
-        let instances = sortedInstances(urls.compactMap { try? decodedInstance(from: $0) })
+        let instances = try urls.compactMap { url -> DicomMediaCatalogInstance? in
+            try Task.checkCancellation()
+            return try? decodedInstance(from: url)
+        }
         return DicomMediaCatalog(sourceURL: sourceURL,
                                  sourceKind: sourceKind,
-                                 instances: instances,
+                                 instances: sortedInstances(instances),
                                  temporaryDirectoryURL: temporaryDirectoryURL)
     }
 
@@ -218,12 +267,25 @@ public final class DicomMediaCatalogBuilder {
                                            temporaryDirectoryURL: URL?) throws -> DicomMediaCatalog {
         let directory = try DicomDirectoryReader.read(from: dicomDirectoryURL)
         var instances: [DicomMediaCatalogInstance] = []
+        let root = mediaRootURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        var listings = MediaFolderListings(fileManager: fileManager)
 
         for patient in directory.patients {
             for study in patient.studies {
                 for series in study.series {
                     for image in series.images {
-                        let fileURL = try? image.resolvedFileURL(relativeTo: mediaRootURL)
+                        try Task.checkCancellation()
+                        // A valid File ID can still traverse a symbolic link. Check the physical
+                        // location before decoding, and never pass a directory on as an instance.
+                        let isSafe = (try? image.resolvedFileURL(relativeTo: mediaRootURL)) != nil
+                        let named = isSafe ? listings.url(of: image.referencedFileID, under: mediaRootURL) : nil
+                        let fileURL = named.flatMap { url -> URL? in
+                            let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+                            guard resolved.pathComponents.starts(with: root),
+                                  (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                            else { return nil }
+                            return resolved
+                        }
                         let decoded = fileURL.flatMap { try? decodedInstance(from: $0) }
                         instances.append(mergedInstance(decoded,
                                                         patient: patient,

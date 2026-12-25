@@ -95,6 +95,8 @@ public enum DicomRepresentationRefusal: Error, Equatable, Sendable {
     /// the generation would need more working memory than the generator's limits allow.
     case sourceChanged, codecUnavailable, limitReached, workspaceExhausted, generationFailed, cancelled, invalidOutput, missingBytes
     case replacementNotAuthorized, identityMintRequired
+    /// The representation would lose an overlay that is in spare bits of Pixel Data and cannot be read out.
+    case unreadableOverlay
 }
 
 public enum DicomRepresentationSelector {

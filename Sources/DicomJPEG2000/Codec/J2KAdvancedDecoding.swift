@@ -682,7 +682,8 @@ extension J2KDecoder {
 
         let scaledComponents: [J2KComponent] = image.components.map { comp in
             let srcW = comp.width
-            let bytesPerSample = (comp.bitDepth + 7) / 8
+            // The decoder writes at most two bytes per sample, whatever the declared depth (#4066).
+            let bytesPerSample = comp.bitDepth <= 8 ? 1 : 2
             let littleEndian = comp.sampleByteOrder == .littleEndian
             let dstBytes = targetWidth * targetHeight * bytesPerSample
             var dst = Data(count: dstBytes)
@@ -768,7 +769,8 @@ extension J2KDecoder {
         if factor == 1 { return image }
 
         let upscaled: [J2KComponent] = image.components.map { comp in
-            let bytesPerSample = (comp.bitDepth + 7) / 8
+            // The decoder writes at most two bytes per sample, whatever the declared depth (#4066).
+            let bytesPerSample = comp.bitDepth <= 8 ? 1 : 2
             let dstBytes = targetWidth * targetHeight * bytesPerSample
             var dst = Data(count: dstBytes)
             comp.data.withUnsafeBytes { srcRaw in
@@ -873,15 +875,27 @@ extension J2KDecoder {
     ///   - region: The region to extract.
     /// - Returns: A new image containing only the specified region.
     /// - Throws: ``J2KError`` if extraction fails.
-    private func extractRegion(from image: J2KImage, region: J2KRegion) throws -> J2KImage {
+    // internal (not private): the tests hand it a component whose data does not cover the region.
+    func extractRegion(from image: J2KImage, region: J2KRegion) throws -> J2KImage {
         try region.validate(imageWidth: image.width, imageHeight: image.height)
 
         // Create new components with extracted data. Samples may be 1 or 2
         // bytes wide — medical fixtures are 16-bit, so the crop copies
         // `bytesPerSample` bytes per pixel rather than assuming 8-bit.
-        let regionComponents = image.components.map { component in
-            let bytesPerSample = (component.bitDepth + 7) / 8
+        let regionComponents = try image.components.map { component in
+            // The decoder writes at most two bytes per sample, whatever the declared depth (#4066).
+            guard component.bitDepth <= 16 else {
+                throw J2KError.invalidParameter(
+                    "a region holds at most 16 bits per sample, component \(component.index) declares \(component.bitDepth)")
+            }
+            let bytesPerSample = component.bitDepth <= 8 ? 1 : 2
             let srcStride = component.width
+            guard component.width == image.width, component.height == image.height,
+                  component.data.count >= component.width * component.height * bytesPerSample else {
+                throw J2KError.invalidParameter(
+                    "component \(component.index) holds \(component.width)x\(component.height) samples in "
+                    + "\(component.data.count) bytes, which do not cover the \(image.width)x\(image.height) image")
+            }
             let dstRowBytes = region.width * bytesPerSample
             var regionData = Data(count: region.height * dstRowBytes)
 

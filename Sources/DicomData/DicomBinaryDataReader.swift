@@ -49,6 +49,24 @@ package extension Data {
         }
     }
 
+    /// Decodes each fixed-width value straight into its final type, in one array. Converting a decoded array
+    /// again holds both at once, which is what made a large OF value cost four times its size (issue #3422).
+    func dicomValues<Raw: FixedWidthInteger, Value>(
+        as type: Raw.Type,
+        littleEndian: Bool,
+        _ value: (Raw) -> Value
+    ) -> [Value] {
+        let valueSize = MemoryLayout<Raw>.size
+        guard count.isMultiple(of: valueSize) else { return [] }
+        let valueCount = count / valueSize
+        return withUnsafeBytes { bytes in
+            (0..<valueCount).map { index in
+                let rawValue = bytes.loadUnaligned(fromByteOffset: index * valueSize, as: type)
+                return value(littleEndian ? Raw(littleEndian: rawValue) : Raw(bigEndian: rawValue))
+            }
+        }
+    }
+
     func dicomFloat32Values(littleEndian: Bool) -> [Float] {
         dicomIntegerValues(as: UInt32.self, littleEndian: littleEndian).map(Float.init(bitPattern:))
     }

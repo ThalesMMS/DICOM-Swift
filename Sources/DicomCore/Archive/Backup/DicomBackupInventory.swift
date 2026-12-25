@@ -127,6 +127,7 @@ public final class DicomStudyPackageBackupProvider: DicomStorageProvider {
     }
     public func get(_ locator: String, to destination: URL, expectedSHA256: String,
                     isCancelled: @Sendable () -> Bool) async throws -> DicomStorageObjectInfo {
+        guard try await head(locator) != nil else { throw DicomStorageProviderError.notFound(locator) }
         let fs = DicomLocalIngestFileSystem()
         let temp = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".partial")
         try fs.write(Data(), to: temp)

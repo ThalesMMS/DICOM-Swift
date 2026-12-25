@@ -48,7 +48,6 @@ struct ProgressiveDecoder {
     /// carry no AC data.
     let realBlocksW: [Int]
     let realBlocksH: [Int]
-    let restartInterval: Int
 
     /// Per-component flat coefficient buffers, zigzag order, block `b` at `b*64`.
     var coeffs: [[Int32]]
@@ -57,8 +56,7 @@ struct ProgressiveDecoder {
         components: [JPEGComponentInfo],
         mcuCountH: Int, mcuCountV: Int,
         blocksPerRow: [Int], blocksPerCol: [Int],
-        realBlocksW: [Int], realBlocksH: [Int],
-        restartInterval: Int
+        realBlocksW: [Int], realBlocksH: [Int]
     ) {
         self.components = components
         self.mcuCountH = mcuCountH
@@ -67,7 +65,6 @@ struct ProgressiveDecoder {
         self.blocksPerCol = blocksPerCol
         self.realBlocksW = realBlocksW
         self.realBlocksH = realBlocksH
-        self.restartInterval = restartInterval
         self.coeffs = (0..<components.count).map { c in
             [Int32](repeating: 0, count: blocksPerRow[c] * blocksPerCol[c] * 64)
         }
@@ -95,8 +92,15 @@ struct ProgressiveDecoder {
 
     private mutating func decodeScan(_ scan: JPEGScanData) throws {
         let h = scan.header
+        let dc = h.spectralStart == 0 && h.spectralEnd == 0
+        let ac = h.spectralStart > 0 && h.spectralStart <= h.spectralEnd && h.spectralEnd <= 63 && h.components.count == 1
+        // T.81 G.1.1.1 and Table B.3, as libjpeg checks them. A band past 63 would index outside its block.
+        guard dc || ac, h.successiveApproxHigh <= 13, h.successiveApproxLow <= 13,
+              h.successiveApproxHigh == 0 || h.successiveApproxHigh == h.successiveApproxLow + 1 else {
+            throw JLIError.decodingFailed("Progressive scan parameters are invalid")
+        }
         var reader = BitReader(data: scan.entropyData)
-        if h.spectralStart == 0 {
+        if dc {
             if h.successiveApproxHigh == 0 {
                 try decodeDCFirst(&reader, scan: scan, al: h.successiveApproxLow)
             } else {
@@ -111,49 +115,89 @@ struct ProgressiveDecoder {
                 throw JLIError.decodingFailed("Progressive AC scan missing Huffman table")
             }
             if h.successiveApproxHigh == 0 {
-                try decodeACFirst(&reader, comp: c, table: acTable,
+                try decodeACFirst(&reader, comp: c, table: acTable, restartInterval: scan.restartInterval,
                                   ss: h.spectralStart, se: h.spectralEnd, al: h.successiveApproxLow)
             } else {
-                try decodeACRefine(&reader, comp: c, table: acTable,
+                try decodeACRefine(&reader, comp: c, table: acTable, restartInterval: scan.restartInterval,
                                    ss: h.spectralStart, se: h.spectralEnd, al: h.successiveApproxLow)
             }
         }
     }
 
-    // MARK: - DC scans (interleaved, MCU order)
+    // MARK: - DC scans
 
-    private mutating func decodeDCFirst(
-        _ reader: inout BitReader, scan: JPEGScanData, al: Int
+    /// Visits the blocks of a DC scan in coding order (T.81 A.2.2, A.2.3): MCU order over the components the scan
+    /// names when it is interleaved, the component's own block grid in raster order when it codes a single one.
+    /// `body` receives the component's position in the scan, its frame index and the block index in its grid;
+    /// `onRestart` runs after each restart marker.
+    private func forEachDCBlock(
+        _ reader: inout BitReader, scan: JPEGScanData, onRestart: () -> Void,
+        _ body: (inout BitReader, _ position: Int, _ component: Int, _ block: Int) throws -> Void
     ) throws {
-        var pred = [Int32](repeating: 0, count: components.count)
-        var mcu = 0
+        let scanComponents = try scan.header.components.map { selector -> Int in
+            guard let index = componentIndex(forSelector: selector.componentSelector) else {
+                throw JLIError.decodingFailed("Progressive DC scan missing component")
+            }
+            return index
+        }
+        // Each scan has its own interval: libjpeg changes the DRI between the interleaved DC scans and the AC scans of
+        // one component, whose MCUs differ (issue #3740).
+        let restartInterval = scan.restartInterval
+        var unit = 0
         var rstIndex = 0
+        func restartIfNeeded(_ reader: inout BitReader) throws {
+            if restartInterval > 0 && unit > 0 && unit % restartInterval == 0 {
+                try reader.skipRestartMarker(expectedIndex: rstIndex)
+                rstIndex = (rstIndex + 1) & 7
+                onRestart()
+            }
+            unit += 1
+        }
+        if scanComponents.count == 1 {
+            let c = scanComponents[0]
+            for blockY in 0..<realBlocksH[c] {
+                for blockX in 0..<realBlocksW[c] {
+                    try restartIfNeeded(&reader)
+                    try body(&reader, 0, c, blockY * blocksPerRow[c] + blockX)
+                }
+            }
+            return
+        }
         for mcuY in 0..<mcuCountV {
             for mcuX in 0..<mcuCountH {
-                if restartInterval > 0 && mcu > 0 && mcu % restartInterval == 0 {
-                    try reader.skipRestartMarker(expectedIndex: rstIndex)
-                    rstIndex = (rstIndex + 1) & 7
-                    for i in pred.indices { pred[i] = 0 }
-                }
-                mcu += 1
-                for c in 0..<components.count {
+                try restartIfNeeded(&reader)
+                for (position, c) in scanComponents.enumerated() {
                     let comp = components[c]
-                    guard let sel = scan.header.components.first(where: { $0.componentSelector == comp.id }),
-                          let dcTable = scan.dcTables[sel.dcTableId] else {
-                        throw JLIError.decodingFailed("Progressive DC scan missing Huffman table")
-                    }
                     for by in 0..<comp.verticalSampling {
                         for bx in 0..<comp.horizontalSampling {
                             let blockX = mcuX * comp.horizontalSampling + bx
                             let blockY = mcuY * comp.verticalSampling + by
-                            let bidx = blockY * blocksPerRow[c] + blockX
-                            let s = Int(try HuffmanDecoder.decodeSymbol(from: &reader, table: dcTable))
-                            pred[c] += try receiveExtend(&reader, s)
-                            coeffs[c][bidx * 64] = pred[c] << al
+                            try body(&reader, position, c, blockY * blocksPerRow[c] + blockX)
                         }
                     }
                 }
             }
+        }
+    }
+
+    private mutating func decodeDCFirst(
+        _ reader: inout BitReader, scan: JPEGScanData, al: Int
+    ) throws {
+        let dcTables = try scan.header.components.map { selector -> HuffmanTable in
+            guard let table = scan.dcTables[selector.dcTableId] else {
+                throw JLIError.decodingFailed("Progressive DC scan missing Huffman table")
+            }
+            return table
+        }
+        // The planes leave `self` for the pass, so the block visitor reads the geometry while they are written.
+        var planes = coeffs
+        coeffs = []
+        defer { coeffs = planes }
+        var pred = [Int32](repeating: 0, count: dcTables.count)
+        try forEachDCBlock(&reader, scan: scan, onRestart: { for i in pred.indices { pred[i] = 0 } }) { reader, position, c, block in
+            // Wraps like the sequential predictor (issue #3738).
+            pred[position] &+= try HuffmanDecoder.decodeDC(from: &reader, table: dcTables[position])
+            planes[c][block * 64] = pred[position] << al
         }
     }
 
@@ -161,28 +205,12 @@ struct ProgressiveDecoder {
         _ reader: inout BitReader, scan: JPEGScanData, al: Int
     ) throws {
         let p1: Int32 = 1 << al
-        var mcu = 0
-        var rstIndex = 0
-        for mcuY in 0..<mcuCountV {
-            for mcuX in 0..<mcuCountH {
-                if restartInterval > 0 && mcu > 0 && mcu % restartInterval == 0 {
-                    try reader.skipRestartMarker(expectedIndex: rstIndex)
-                    rstIndex = (rstIndex + 1) & 7
-                }
-                mcu += 1
-                for c in 0..<components.count {
-                    let comp = components[c]
-                    for by in 0..<comp.verticalSampling {
-                        for bx in 0..<comp.horizontalSampling {
-                            let blockX = mcuX * comp.horizontalSampling + bx
-                            let blockY = mcuY * comp.verticalSampling + by
-                            let bidx = blockY * blocksPerRow[c] + blockX
-                            if try reader.readBit() == 1 {
-                                coeffs[c][bidx * 64] |= p1
-                            }
-                        }
-                    }
-                }
+        var planes = coeffs
+        coeffs = []
+        defer { coeffs = planes }
+        try forEachDCBlock(&reader, scan: scan, onRestart: {}) { reader, _, c, block in
+            if try reader.readBit() == 1 {
+                planes[c][block * 64] |= p1
             }
         }
     }
@@ -190,7 +218,7 @@ struct ProgressiveDecoder {
     // MARK: - AC scans (non-interleaved, single component, block raster order)
 
     private mutating func decodeACFirst(
-        _ reader: inout BitReader, comp c: Int, table: HuffmanTable,
+        _ reader: inout BitReader, comp c: Int, table: HuffmanTable, restartInterval: Int,
         ss: Int, se: Int, al: Int
     ) throws {
         // Steal the component buffer for the pass (leaving a placeholder) so
@@ -241,7 +269,7 @@ struct ProgressiveDecoder {
     /// `p1 = 1<<Al`, `m1 = (−1)<<Al`. A correction bit of 1 nudges a nonzero
     /// coefficient's magnitude up by one step at bit position Al.
     private mutating func decodeACRefine(
-        _ reader: inout BitReader, comp c: Int, table: HuffmanTable,
+        _ reader: inout BitReader, comp c: Int, table: HuffmanTable, restartInterval: Int,
         ss: Int, se: Int, al: Int
     ) throws {
         // Steal the component buffer for the pass (leaving a placeholder) so

@@ -78,6 +78,18 @@ final class DicomSecondaryCaptureTests: XCTestCase {
         XCTAssertEqual(decoder.getPixels24(), Array(rgb))
     }
 
+    /// Issue #4233.
+    func testPatientOrientationIsWrittenWhenKnownAndEmptyOtherwise() throws {
+        let pixels = try DicomSecondaryCapturePixelData.rgb8(columns: 1, rows: 1, data: Data([1, 2, 3]))
+        for orientation in [[], ["A", "FL"]] {
+            let data = try DicomSecondaryCaptureBuilder.part10Data(
+                pixelData: pixels, options: DicomSecondaryCaptureBuildOptions(patientOrientation: orientation)
+            )
+            let element = try XCTUnwrap(DCMDecoder(data: data).dataSet.element(for: 0x0020_0020))
+            XCTAssertEqual(element.stringValues.filter { !$0.isEmpty }, orientation)
+        }
+    }
+
     func testCGImageSnapshotBuilderPreservesSourceDecoderContext() throws {
         let sourceDecoder = try open(dataSet: sourceImageDataSet())
         let options = DicomSecondaryCaptureBuildOptions.preservingClinicalContext(

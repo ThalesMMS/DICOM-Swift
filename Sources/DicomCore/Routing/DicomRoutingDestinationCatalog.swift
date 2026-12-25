@@ -19,15 +19,18 @@ public struct DicomRoutingDestination: Equatable, Sendable {
     public let enabled: Bool
     public let acceptsLossy: Bool
     public let acceptedTransferSyntaxUIDs: [String]?
+    /// False refuses the rules that require PHI authorization for this destination, whatever the subject says.
+    public let phiAuthorized: Bool
 
     public init(id: String, kind: Kind, displayName: String, enabled: Bool = true,
-                acceptsLossy: Bool, acceptedTransferSyntaxUIDs: [String]? = nil) {
+                acceptsLossy: Bool, acceptedTransferSyntaxUIDs: [String]? = nil, phiAuthorized: Bool = true) {
         self.id = id
         self.kind = kind
         self.displayName = displayName
         self.enabled = enabled
         self.acceptsLossy = acceptsLossy
         self.acceptedTransferSyntaxUIDs = acceptedTransferSyntaxUIDs
+        self.phiAuthorized = phiAuthorized
     }
 }
 

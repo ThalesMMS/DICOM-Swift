@@ -51,6 +51,26 @@ final class DicomSOPClassGeometryTests: XCTestCase {
         XCTAssertEqual(geometry.orientation?.column, SIMD3(0, 0, -1))
     }
 
+    /// Issue #4080: only NM gives the sign of Spacing Between Slices a meaning, the stacking direction.
+    func test_negativeSpacingBetweenSlices_isADirectionInNuclearMedicineOnly() throws {
+        let dataSet = DicomDataSet(elements: [decimals(0x0018_0088, [-4.42]), decimals(0x0018_0050, [3])])
+        let nuclear = try XCTUnwrap(DicomSOPClassGeometry(
+            dataSet: dataSet, sopClassUID: DicomSOPClassGeometry.nuclearMedicineSOPClassUID))
+        XCTAssertEqual(nuclear.spacing.z, 4.42)
+        XCTAssertTrue(nuclear.stacksAgainstNormal)
+        XCTAssertEqual(nuclear.frameStepSource, .spacingBetweenSlices)
+        for uid in [DicomSOPClassGeometry.secondaryCaptureSOPClassUID, "1.2.840.10008.5.1.4.1.1.3.1"] {
+            let other = try XCTUnwrap(DicomSOPClassGeometry(dataSet: dataSet, sopClassUID: uid))
+            XCTAssertEqual(other.spacing.z, 3, uid)
+            XCTAssertFalse(other.stacksAgainstNormal, uid)
+        }
+        let negativeThickness = try XCTUnwrap(DicomSOPClassGeometry(
+            dataSet: DicomDataSet(elements: [decimals(0x0018_0088, [0]), decimals(0x0018_0050, [-3])]),
+            sopClassUID: DicomSOPClassGeometry.nuclearMedicineSOPClassUID))
+        XCTAssertEqual(negativeThickness.spacing.z, 1)
+        XCTAssertFalse(negativeThickness.stacksAgainstNormal)
+    }
+
     func test_ultrasound_countsCentimetreRegionsOnly_asMillimetres() throws {
         let uid = "1.2.840.10008.5.1.4.1.1.3.1"
         let calibrated = try XCTUnwrap(DicomSOPClassGeometry(

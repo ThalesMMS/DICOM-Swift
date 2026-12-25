@@ -17,8 +17,11 @@
 //  each row, (Σ + d/2) >> log2 d). The predictions use the offset outputs. - Xmcc 1, array-based
 //  decorrelation transform: irreversible `out = M · in + o` with an M×N matrix; reversible ones are
 //  SERM (single-row elementary reversible matrix) factorisations of (M + 1) integer rows. - Xmcc
-//  2/3, wavelet-based transforms: recognised and refused typed. The CBD marker carries the bit
-//  depths of the reconstructed components (the SIZ depths describe the coded ones). Added for IsiX
+//  3, wavelet-based transform (issue #3396, not run against Kakadu here): a one-dimensional inverse
+//  wavelet transformation across the components with the reversible 5-3 or the irreversible 9-7
+//  filter (`J2KPart2ComponentWavelet`), then the offsets; Xmcc 2 is reserved. The CBD marker
+//  carries the bit depths of the reconstructed components (the SIZ depths describe the coded
+//  ones). Added for IsiX
 //  issue #2331; dependency, SERM and pass-through collections added for issue #3246, when the own
 //  `.92` writer moved from an integer decorrelation matrix (not a T.801 reversible decorrelation)
 //  to the reversible dependency transform.
@@ -180,37 +183,35 @@ struct J2KPart2MCTArray: Sendable, Equatable {
 
 /// One component collection of an MCC marker segment.
 struct J2KPart2ComponentCollection: Sendable, Equatable {
-    /// Xmcci (T.801 Table A.36): 0 array-based dependency, 1 array-based decorrelation, 2 and 3 wavelet-based.
+    /// Xmcci (T.801 Table A.36): 0 array-based dependency, 1 array-based decorrelation, 3 wavelet-based; 2 is reserved.
     enum Kind: Int, Sendable {
         case dependency = 0
         case decorrelation = 1
         case waveletBased = 3
-
-        /// Maps the low two bits of Xmcci to a kind; both wavelet-based codes (2 and 3) become `.waveletBased`.
-        init(xmcc: Int) {
-            switch xmcc & 0x3 {
-            case 0: self = .dependency
-            case 1: self = .decorrelation
-            default: self = .waveletBased
-            }
-        }
     }
 
     let kind: Kind
     let inputs: [Int]
     let outputs: [Int]
     /// Tmcc for array-based collections: transformation (dependency or decorrelation) array index (bits 0–7), offset
-    /// array index (bits 8–15), reversible flag (bit 16). Wavelet-based collections keep the raw value.
+    /// array index (bits 8–15), reversible flag (bit 16). For wavelet-based collections: the wavelet kernel (bits
+    /// 0–7: 0 the irreversible 9-7, 1 the reversible 5-3, 2 and above an ATK kernel), the offset array index (bits
+    /// 8–15) and the number of decomposition levels (bits 16–21).
     let transformParameters: Int
+    /// Omcc, carried by wavelet-based collections only: the position of the first component on the transformed axis.
+    var origin = 0
 
     var isArrayBased: Bool { kind != .waveletBased }
     var decorrelationIndex: Int { transformParameters & 0xFF }
     var offsetIndex: Int { (transformParameters >> 8) & 0xFF }
-    var isReversible: Bool { (transformParameters >> 16) & 1 == 1 }
+    var isReversible: Bool { isArrayBased ? (transformParameters >> 16) & 1 == 1 : waveletKernel == 1 }
+    var waveletKernel: Int { transformParameters & 0xFF }
+    var waveletLevels: Int { (transformParameters >> 16) & 0x3F }
 }
 
 /// An MCC marker segment: Zmcc (2), Imcc (1), Ymcc (2), Qmcc (2), then per collection Xmcci (1), Nmcci (2) with
-/// bit 15 selecting 16-bit component indices, the input indices, Mmcci (2), the output indices and Tmcci (3).
+/// bit 15 selecting 16-bit component indices, the input indices, Mmcci (2), the output indices, Tmcci (3) and, for a
+/// wavelet-based collection, Omcci (4).
 struct J2KPart2MCCMarker: Sendable, Equatable {
     let index: Int
     let collections: [J2KPart2ComponentCollection]
@@ -234,7 +235,9 @@ struct J2KPart2MCCMarker: Sendable, Equatable {
         let count = try u16()
         var collections: [J2KPart2ComponentCollection] = []
         for _ in 0..<count {
-            let kind = J2KPart2ComponentCollection.Kind(xmcc: try u8())
+            guard let kind = J2KPart2ComponentCollection.Kind(rawValue: try u8() & 0x3) else {
+                throw J2KError.decodingError("MCC marker segment uses the reserved transformation type 2")
+            }
             let nmcc = try u16()
             let inputWide = nmcc & 0x8000 != 0
             var inputs: [Int] = []
@@ -246,7 +249,13 @@ struct J2KPart2MCCMarker: Sendable, Equatable {
             try need(3)
             let tmcc = Int(bytes[cursor]) << 16 | Int(bytes[cursor + 1]) << 8 | Int(bytes[cursor + 2])
             cursor += 3
-            collections.append(.init(kind: kind, inputs: inputs, outputs: outputs, transformParameters: tmcc))
+            var origin = 0
+            if kind == .waveletBased {
+                try need(4)
+                origin = Int(bytes[cursor]) << 24 | Int(bytes[cursor + 1]) << 16 | Int(bytes[cursor + 2]) << 8 | Int(bytes[cursor + 3])
+                cursor += 4
+            }
+            collections.append(.init(kind: kind, inputs: inputs, outputs: outputs, transformParameters: tmcc, origin: origin))
         }
         guard cursor == bytes.count else { throw J2KError.decodingError("MCC marker segment has trailing bytes") }
         return J2KPart2MCCMarker(index: index, collections: collections)
@@ -270,6 +279,10 @@ struct J2KPart2MCCMarker: Sendable, Equatable {
             }
             let tmcc = collection.transformParameters
             body.append(contentsOf: [UInt8((tmcc >> 16) & 0xFF), UInt8((tmcc >> 8) & 0xFF), UInt8(tmcc & 0xFF)])
+            if collection.kind == .waveletBased {
+                let origin = collection.origin
+                body.append(contentsOf: [UInt8((origin >> 24) & 0xFF), UInt8((origin >> 16) & 0xFF), UInt8((origin >> 8) & 0xFF), UInt8(origin & 0xFF)])
+            }
         }
         var data = J2KPart2MCTArray.marker(.mcc)
         let length = body.count + 2
@@ -386,7 +399,7 @@ struct J2KPart2ComponentTransforms: Sendable, Equatable {
     /// Highest component-count the decoder accepts for one transformation (memory bound: n² doubles per matrix).
     static let maximumComponents = 4096
 
-    /// The synthesis kernel of one array-based collection (T.801 J.2 / J.3).
+    /// The synthesis kernel of one collection (T.801 J.2 / J.3).
     enum Kernel: Sendable, Equatable {
         /// Transformation index 0: the inputs pass through (missing outputs are 0) before the offsets.
         case passThrough
@@ -401,6 +414,9 @@ struct J2KPart2ComponentTransforms: Sendable, Equatable {
         case irreversibleDependency(rows: [[Double]])
         /// Reversible SERM decorrelation: M + 1 integer rows, the component each row updates and its log2 divisor.
         case reversibleSERM(rows: [[Int64]], targets: [Int], shifts: [Int])
+        /// Wavelet-based: `levels` decompositions across the components, whose first one sits at `origin`, with the
+        /// reversible 5-3 filter or the irreversible 9-7.
+        case wavelet(levels: Int, reversible: Bool, origin: Int)
     }
 
     struct Stage: Sendable, Equatable {
@@ -415,8 +431,8 @@ struct J2KPart2ComponentTransforms: Sendable, Equatable {
         arrays.first { $0.kind == kind && $0.index == index }
     }
 
-    /// Validates the marker set against `componentCount` and resolves every MCO stage; wavelet-based transforms are
-    /// refused typed.
+    /// Validates the marker set against `componentCount` and resolves every MCO stage; wavelet-based collections
+    /// with an ATK kernel are refused typed.
     func resolvedStages(componentCount: Int) throws -> [Stage] {
         guard let order else { return [] }
         guard componentCount <= Self.maximumComponents else {
@@ -428,9 +444,6 @@ struct J2KPart2ComponentTransforms: Sendable, Equatable {
                 throw J2KError.decodingError("MCO references component collection \(stageIndex), which is not defined")
             }
             for collection in mcc.collections {
-                guard collection.isArrayBased else {
-                    throw J2KError.notImplemented("wavelet-based multiple component transformations (T.801 J.3) are not supported")
-                }
                 let inputs = collection.inputs, outputs = collection.outputs
                 guard !inputs.isEmpty, !outputs.isEmpty,
                       inputs.allSatisfy({ $0 < componentCount }), outputs.allSatisfy({ $0 < componentCount }),
@@ -438,7 +451,15 @@ struct J2KPart2ComponentTransforms: Sendable, Equatable {
                     throw J2KError.decodingError("component collection indices are outside the codestream's \(componentCount) components")
                 }
                 let kernel: Kernel
-                if collection.decorrelationIndex == 0 {
+                if collection.kind == .waveletBased {
+                    guard collection.waveletKernel <= 1 else {
+                        throw J2KError.notImplemented("wavelet-based multiple component transformations with an arbitrary kernel (ATK \(collection.waveletKernel)) are not supported")
+                    }
+                    guard inputs.count == outputs.count, collection.waveletLevels <= J2KPart2ComponentWavelet.maximumLevels else {
+                        throw J2KError.decodingError("a wavelet-based collection maps \(inputs.count) components to \(outputs.count) in \(collection.waveletLevels) levels")
+                    }
+                    kernel = .wavelet(levels: collection.waveletLevels, reversible: collection.isReversible, origin: collection.origin)
+                } else if collection.decorrelationIndex == 0 {
                     kernel = .passThrough
                 } else {
                     let arrayKind: J2KPart2MCTArray.Kind = collection.kind == .dependency ? .dependency : .decorrelation
@@ -538,7 +559,7 @@ struct J2KPart2ComponentTransforms: Sendable, Equatable {
             try expect(n * m, "\(m)×\(n) decoding matrix")
             return .irreversibleMatrix(values)
         case (.waveletBased, _):
-            throw J2KError.notImplemented("wavelet-based multiple component transformations (T.801 J.3) are not supported")
+            throw J2KError.decodingError("a wavelet-based collection has no transformation array")
         }
     }
 
@@ -660,6 +681,19 @@ struct J2KPart2ComponentTransforms: Sendable, Equatable {
             for k in 0..<m {
                 let source = vector[k], offset = integerOffsets[k]
                 out[k].withUnsafeMutableBufferPointer { o in for s in 0..<sampleCount { o[s] = Double(source[s] &+ offset) } }
+            }
+        case .wavelet(let levels, true, let origin):
+            let synthesised = J2KPart2ComponentWavelet.synthesise(inputs.map { $0.map(Self.integer) }, levels: levels, origin: origin)
+            let integerOffsets = offsets.map(Self.integer)
+            for k in 0..<m {
+                let source = synthesised[k], offset = integerOffsets[k]
+                out[k].withUnsafeMutableBufferPointer { o in for s in 0..<sampleCount { o[s] = Double(source[s] &+ offset) } }
+            }
+        case .wavelet(let levels, false, let origin):
+            out = J2KPart2ComponentWavelet.synthesise(inputs, levels: levels, origin: origin)
+            for k in 0..<m where offsets[k] != 0 {
+                let offset = offsets[k]
+                out[k].withUnsafeMutableBufferPointer { o in for s in 0..<sampleCount { o[s] += offset } }
             }
         }
         return out

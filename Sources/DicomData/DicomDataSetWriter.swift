@@ -8,6 +8,7 @@
 //
 
 import Foundation
+import Synchronization
 
 public struct DicomPart10WriterOptions: Equatable, Sendable {
     public var transferSyntax: DicomTransferSyntax
@@ -18,12 +19,16 @@ public struct DicomPart10WriterOptions: Equatable, Sendable {
     /// Nil retains compatibility writing; a purpose enables standard VR/VM and value validation.
     public var validationPurpose: DicomDataSetPurpose?
     public var validationLimits: DicomDataSetParseLimits
+    /// The 128 bytes before the `DICM` prefix; nil, or another number of bytes, writes zeros.
+    public var preamble: Data?
+    /// File Meta elements to write besides those the writer sets itself, which these never replace.
+    public var additionalFileMetaElements: [DicomDataElement] = []
 
     public init(transferSyntax: DicomTransferSyntax = .explicitVRLittleEndian,
                 mediaStorageSOPClassUID: String? = nil,
                 mediaStorageSOPInstanceUID: String? = nil,
-                implementationClassUID: String = DicomDataSetWriter.defaultImplementationClassUID,
-                implementationVersionName: String = "DICOMCORE_1") {
+                implementationClassUID: String = DicomDataSetWriter.fileMetaImplementation.classUID,
+                implementationVersionName: String = DicomDataSetWriter.fileMetaImplementation.versionName) {
         self.init(transferSyntax: transferSyntax, mediaStorageSOPClassUID: mediaStorageSOPClassUID,
             mediaStorageSOPInstanceUID: mediaStorageSOPInstanceUID, implementationClassUID: implementationClassUID,
             implementationVersionName: implementationVersionName, validationPurpose: nil)
@@ -32,8 +37,8 @@ public struct DicomPart10WriterOptions: Equatable, Sendable {
     public init(transferSyntax: DicomTransferSyntax = .explicitVRLittleEndian,
                 mediaStorageSOPClassUID: String? = nil,
                 mediaStorageSOPInstanceUID: String? = nil,
-                implementationClassUID: String = DicomDataSetWriter.defaultImplementationClassUID,
-                implementationVersionName: String = "DICOMCORE_1",
+                implementationClassUID: String = DicomDataSetWriter.fileMetaImplementation.classUID,
+                implementationVersionName: String = DicomDataSetWriter.fileMetaImplementation.versionName,
                 validationPurpose: DicomDataSetPurpose?, validationLimits: DicomDataSetParseLimits = .default) {
         self.transferSyntax = transferSyntax
         self.mediaStorageSOPClassUID = mediaStorageSOPClassUID
@@ -76,6 +81,18 @@ extension DicomDataSetWriterError: LocalizedError {
 public enum DicomDataSetWriter {
     public static let defaultSecondaryCaptureImageStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.7"
     public static let defaultImplementationClassUID = "2.25.330343123637717097393106239205252367490"
+    public static let defaultImplementationVersionName = "DICOMCORE_1"
+
+    private static let fileMetaImplementationStorage = Mutex(
+        (classUID: defaultImplementationClassUID, versionName: defaultImplementationVersionName))
+
+    /// The Implementation Class UID (0002,0012) and Implementation Version Name (0002,0013) written in the File
+    /// Meta Information when `DicomPart10WriterOptions` does not name them. They are DICOM-Swift's own until an
+    /// application sets its own, once, before it writes its first file (issue #3432).
+    public static var fileMetaImplementation: (classUID: String, versionName: String) {
+        get { fileMetaImplementationStorage.withLock { $0 } }
+        set { fileMetaImplementationStorage.withLock { $0 = newValue } }
+    }
 
     private static let sopClassUIDTag = 0x00080016
     private static let fileMetaGroupLengthTag = 0x00020000
@@ -104,7 +121,7 @@ public enum DicomDataSetWriter {
         if options.validationPurpose != nil { try validateStructure(dataSet, limits: options.validationLimits) }
 
         var data = Data(capacity: estimatedEncodedSize(of: dataSet))
-        data.append(contentsOf: [UInt8](repeating: 0, count: 128))
+        data.append(preambleData(options))
         data.append(contentsOf: "DICM".utf8)
 
         data.append(try fileMetaData(for: dataSet, options: options))
@@ -198,7 +215,7 @@ public enum DicomDataSetWriter {
             let handle = try FileHandle(forWritingTo: partial)
             defer { try? handle.close() }
             var buffer = Data(capacity: streamingFlushSize)
-            buffer.append(contentsOf: [UInt8](repeating: 0, count: 128))
+            buffer.append(preambleData(options))
             buffer.append(contentsOf: "DICM".utf8)
             buffer.append(try fileMetaData(for: dataSet, options: options))
             let context = part10EncodingContext(for: dataSet, options: options)
@@ -247,6 +264,11 @@ public enum DicomDataSetWriter {
         dataSet.elements.reduce(64 << 10) { $0 + ($1.bytesValue?.count ?? 0) + 16 }
     }
 
+    private static func preambleData(_ options: DicomPart10WriterOptions) -> Data {
+        guard let preamble = options.preamble, preamble.count == 128 else { return Data(count: 128) }
+        return preamble
+    }
+
     private static func fileMetaData(for dataSet: DicomDataSet,
                                      options: DicomPart10WriterOptions) throws -> Data {
         let sopClassUID = try validUID(
@@ -261,7 +283,9 @@ public enum DicomDataSetWriter {
         )
         let implementationClassUID = try validUID(options.implementationClassUID)
 
-        let metaWithoutLength = DicomDataSet(elements: [
+        let additional = options.additionalFileMetaElements.filter { $0.group == 0x0002 && $0.element != 0 }
+        // The last element of a tag is the one written.
+        let metaWithoutLength = DicomDataSet(elements: additional + [
             DicomDataElement(tag: fileMetaInformationVersionTag, vr: .OB, value: .bytes(Data([0x00, 0x01]))),
             DicomDataElement(tag: mediaStorageSOPClassUIDTag, vr: .UI, value: .strings([sopClassUID])),
             DicomDataElement(tag: mediaStorageSOPInstanceUIDTag, vr: .UI, value: .strings([sopInstanceUID])),
@@ -613,6 +637,8 @@ public enum DicomDataSetWriter {
         case .sequence(let sequenceItems): items = sequenceItems
         // A zero-length sequence is a legal empty value (PS3.5 7.5): it encodes with no items.
         case .empty: items = []
+        // A value a rewrite could not parse and writes back as it is, in the same encoding (issue #4341).
+        case .bytes(let value) where context.purpose == nil: return value
         default: throw DicomDataSetWriterError.unsupportedValue(tag: element.tag, vr: .SQ, reason: "expected sequence items")
         }
 
@@ -696,7 +722,7 @@ public enum DicomDataSetWriter {
 
     /// The text elements, nested ones included, that a write of `dataSet`
     /// emits as read because their value cannot be encoded in the declared
-    /// Specific Character Set (issue #3255).
+    /// Specific Character Set (issue #3255) or as a DS (issue #4417).
     public static func verbatimTextElements(in dataSet: DicomDataSet) -> [(tag: Int, vr: DicomVR)] {
         var found: [(tag: Int, vr: DicomVR)] = []
         for element in dataSet.elements {
@@ -727,7 +753,13 @@ public enum DicomDataSetWriter {
             values = stringValues(for: element)
         }
         if vr == .DS {
-            for value in values { try validateDecimalString(value, tag: element.tag) }
+            do {
+                for value in values { try validateDecimalString(value, tag: element.tag) }
+            } catch {
+                // A number read from a source and not changed since goes back byte for byte (issue #4417).
+                guard context.purpose == nil, let verbatim = element.verbatimText, verbatim.value == element.value else { throw error }
+                return paddedBytes(verbatim.bytes, padding: 0x20)
+            }
         }
         let singleValue = [DicomVR.LT, .ST, .UT, .UR].contains(vr)
         guard singleValue ? values.count <= 1 : !values.contains(where: { $0.contains("\\") }) else {

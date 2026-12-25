@@ -97,6 +97,133 @@ final class DicomRepresentationGeneratorTests: XCTestCase {
         }
     }
 
+    /// Signed 12-bit samples of 8 x 8 pixels with zeros above them, -1 as 0x0FFF. `overlay` puts a plane in bit 12, which
+    /// a lossless JPEG codestream of 12 bits is coded without.
+    private func twelveBitImage(_ syntax: DicomTransferSyntax, overlay: Bool = false, overlayRows: UInt = 8,
+                                jpegPrecision: Int = 16) throws -> Data {
+        var dataSet = RepresentationFixture.dataSet()
+        let words = Data((0..<64).flatMap { pixel -> [UInt8] in
+            let word = (pixel * 61 - 1900) & 0x0FFF | (overlay && pixel.isMultiple(of: 3) ? 1 << 12 : 0)
+            return [UInt8(word & 0xFF), UInt8(word >> 8)]
+        })
+        func number(_ tag: Int, _ value: UInt) -> DicomDataElement { .init(tag: tag, vr: .US, value: .unsignedIntegers([value])) }
+        for (tag, value) in [(DicomTag.bitsAllocated, UInt(16)), (.bitsStored, 12), (.highBit, 11), (.pixelRepresentation, 1)] {
+            dataSet.set(number(tag.rawValue, value))
+        }
+        if overlay {
+            for (element, value) in [(0x0010, overlayRows), (0x0011, 8), (0x0100, 16), (0x0102, 12)] { dataSet.set(number(0x6000 << 16 | element, value)) }
+            dataSet.set(.init(tag: 0x6000_0040, vr: .CS, value: .strings(["G"])))
+            dataSet.set(.init(tag: 0x6000_0050, vr: .SS, value: .signedIntegers([1, 1])))
+        }
+        dataSet.set(.init(tag: DicomTag.pixelData.rawValue, vr: .OW, value: .bytes(words)))
+        if syntax == .rleLossless {
+            let frame = try DicomRLECodec.encodeFrame(words, width: 8, height: 8, samplesPerPixel: 1, bytesPerSample: 2)
+            DicomTranscoder.replaceEncapsulatedPixelData(in: &dataSet, with: try DicomTranscoder.encapsulate(fragments: [frame]))
+        } else if syntax == .jpegLosslessFirstOrder {
+            let mask = UInt16(truncatingIfNeeded: (1 << jpegPrecision) - 1)
+            let samples = (0..<64).map { (pixel: Int) -> UInt16 in
+                let word = UInt16(words[pixel * 2]) | UInt16(words[pixel * 2 + 1]) << 8
+                return word & mask
+            }
+            let frame = try JPEGLosslessEncoder.encode(samples: samples, width: 8, height: 8, precision: jpegPrecision, componentCount: 1)
+            DicomTranscoder.replaceEncapsulatedPixelData(in: &dataSet, with: try DicomTranscoder.encapsulate(fragments: [frame]))
+        }
+        return try DicomDataSetWriter.part10Data(from: dataSet, options: .init(transferSyntax: syntax))
+    }
+
+    private func archive(_ bytes: Data) async throws -> (DicomInMemoryRepresentationStore, DicomRepresentationSet) {
+        let store = DicomInMemoryRepresentationStore()
+        let original = try await store.store(bytes: bytes, representation: RepresentationFixture.descriptor(bytes), derivativeLimit: 1)
+        return (store, try DicomRepresentationSet([original]))
+    }
+
+    /// Issue #4491: the bits above Bits Stored are not pixel content, and the converted file does not repeat them.
+    func test_losslessEquivalent_ofTwelveBitWords_isComparedByItsSamples() async throws {
+        for (source, destination) in [(DicomTransferSyntax.rleLossless, DicomTransferSyntax.explicitVRLittleEndian),
+                                      (.explicitVRLittleEndian, .jpeg2000Lossless)] {
+            let bytes = try twelveBitImage(source)
+            let (store, set) = try await archive(bytes)
+            let output = try await generator(store).generate(set: set, to: destination)
+            let isLossless = try await DicomCodecWorkflowEngine().decodesToTheSameSamples(bytes, output.bytes, environment: [:])
+            XCTAssertTrue(isLossless, "\(destination)")
+            XCTAssertEqual(try DCMDecoder(data: output.bytes).info(for: .transferSyntaxUID), destination.rawValue)
+        }
+    }
+
+    func test_losslessEquivalent_keepsAnOverlayInTheWords() async throws {
+        let mask = Data((0..<64).map { UInt8($0.isMultiple(of: 3) ? 1 : 0) })
+        for (source, destination) in [(DicomTransferSyntax.rleLossless, DicomTransferSyntax.explicitVRLittleEndian),
+                                      (.jpegLosslessFirstOrder, .explicitVRLittleEndian),
+                                      (.jpegLosslessFirstOrder, .jpeg2000Lossless),
+                                      (.explicitVRLittleEndian, .jpeg2000Lossless)] {
+            let (store, set) = try await archive(try twelveBitImage(source, overlay: true))
+            let output = try await generator(store).generate(set: set, to: destination)
+            XCTAssertEqual(try DCMDecoder(data: output.bytes).overlayPlanes(forFrame: 0).map(\.mask), [mask], "\(destination)")
+        }
+    }
+
+    /// A codestream coded with the 12 stored bits has no overlay to lose, whatever its header still says.
+    func test_losslessEquivalent_ofLosslessJPEGWithoutTheOverlayBit_isGenerated() async throws {
+        let bytes = try twelveBitImage(.jpegLosslessFirstOrder, overlay: true, overlayRows: 9, jpegPrecision: 12)
+        let (store, set) = try await archive(bytes)
+        let output = try await generator(store).generate(set: set, to: .explicitVRLittleEndian)
+        let isLossless = try await DicomCodecWorkflowEngine().decodesToTheSameSamples(bytes, output.bytes, environment: [:])
+        XCTAssertTrue(isLossless)
+        let dataSet = try DCMDecoder(data: output.bytes).dataSet
+        XCTAssertFalse(dataSet.contains(0x6000_3000))
+        XCTAssertEqual(dataSet.int(for: 0x6000_0102), 12)
+    }
+
+    func test_losslessEquivalent_withAnOverlayItCannotRead_isRefusedForThatReason() async throws {
+        for (source, destination) in [(DicomTransferSyntax.rleLossless, DicomTransferSyntax.explicitVRLittleEndian),
+                                      (.jpegLosslessFirstOrder, .explicitVRLittleEndian),
+                                      (.explicitVRLittleEndian, .rleLossless)] {
+            let (store, set) = try await archive(try twelveBitImage(source, overlay: true, overlayRows: 9))
+            do {
+                _ = try await generator(store).generate(set: set, to: destination)
+                XCTFail("\(source) to \(destination) lost the overlay")
+            } catch { XCTAssertEqual(error as? DicomRepresentationRefusal, .unreadableOverlay, "\(source) to \(destination)") }
+        }
+    }
+
+    func test_losslessEquivalent_withAnotherSample_isRefused() async throws {
+        let (store, set) = try await archive(try twelveBitImage(.rleLossless))
+        let generator = generator(store)
+        await generator.setExecutor { plan, bytes, environment in
+            var output = try await DicomTranscoder().execute(plan, source: bytes, environment: environment).data!
+            output[output.endIndex - 2] ^= 1
+            return output
+        }
+        do {
+            _ = try await generator.generate(set: set, to: .explicitVRLittleEndian)
+            XCTFail("a file with another sample was accepted")
+        } catch { XCTAssertEqual(error as? DicomRepresentationRefusal, .invalidOutput) }
+    }
+
+    func test_objectWithoutPixelData_convertsBetweenNativeSyntaxes() async throws {
+        let sopClass = "1.2.840.10008.5.1.4.1.1.66"
+        let rawData = DicomDataSet(elements: [
+            .init(tag: DicomTag.sopClassUID.rawValue, vr: .UI, value: .strings([sopClass])),
+            .init(tag: DicomTag.sopInstanceUID.rawValue, vr: .UI, value: .strings([RepresentationFixture.uid])),
+            .init(tag: DicomTag.modality.rawValue, vr: .CS, value: .strings(["MR"])),
+            .init(tag: DicomTag.patientName.rawValue, vr: .PN, value: .strings(["SYNTHETIC^RAW"]))
+        ])
+        for source in [DicomTransferSyntax.explicitVRLittleEndian, .deflatedExplicitVRLittleEndian] {
+            let bytes = try DicomDataSetWriter.part10Data(from: rawData, options: .init(transferSyntax: source))
+            let store = DicomInMemoryRepresentationStore()
+            let original = try await store.store(bytes: bytes,
+                representation: RepresentationFixture.descriptor(bytes), derivativeLimit: 1)
+            let output = try await generator(store).generate(set: .init([original]), to: .implicitVRLittleEndian)
+            XCTAssertEqual(output.descriptor.kind, .losslessEquivalent)
+            let request = try DicomStoreRequest(part10Data: output.bytes)
+            XCTAssertEqual(request.transferSyntax, .implicitVRLittleEndian)
+            XCTAssertEqual(request.sopClassUID, sopClass)
+            XCTAssertEqual(request.sopInstanceUID, RepresentationFixture.uid)
+            let converted = try DCMDecoder(data: output.bytes, requiresImage: false).dataSet
+            XCTAssertEqual(converted.string(for: .patientName), "SYNTHETIC^RAW")
+        }
+    }
+
     func test_lossyDerived_newIdentityAndAppendedHistory() async throws {
         let (store, set, _) = try await RepresentationFixture.archive(history: true)
         let output = try await generator(store).generate(set: set, to: .jpegBaseline,

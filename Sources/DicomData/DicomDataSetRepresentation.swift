@@ -54,6 +54,9 @@ public enum DicomDataSetRepresentation {
         case numberReadFromString
         /// A tolerant read left out an element it could not read; the rest of the data set was kept.
         case invalidElementDropped
+        /// Specific Character Set (0008,0005) was declared `ISO_IR 192` under
+        /// `DecodingOptions.declaresUnicodeCharacterSet`; the path is that element's.
+        case unicodeCharacterSetDeclared
     }
 
     public struct Diagnostic: Equatable, Sendable {
@@ -144,6 +147,12 @@ public enum DicomDataSetRepresentation {
         public var transferSyntax: DicomTransferSyntax?
         /// Strict by default; the DICOMweb client reads tolerantly.
         public var mode = ReadingMode.strict
+        /// DICOM JSON only; `DicomNativeXMLCodec` does not read it. JSON text is Unicode (PS3.18 F.2), and servers
+        /// often send text outside the default repertoire without Specific Character Set (0008,0005). When true,
+        /// such a data set is decoded with (0008,0005) declared `ISO_IR 192`, so it can be written as it is, and
+        /// the declaration is reported as an `unicodeCharacterSetDeclared` diagnostic. False by default: the data
+        /// set is decoded as received, and `DicomDataSetWriter` refuses to write its undeclared text.
+        public var declaresUnicodeCharacterSet = false
         public init(maximumBytes: Int = 64 * 1024 * 1024, maximumDepth: Int = 64, nulls: NullPolicy = .reject,
                     unknownVRs: UnknownVRPolicy = .reject, transferSyntax: DicomTransferSyntax? = nil) {
             self.maximumBytes = max(0, maximumBytes); self.maximumDepth = max(1, maximumDepth); self.nulls = nulls; self.unknownVRs = unknownVRs

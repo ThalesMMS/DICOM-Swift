@@ -260,10 +260,8 @@ public struct JPEGLSEncoder: Sendable {
             : imageData
 
         // Resolve preset parameters (custom or default) and validate
-        // MAXVAL ≤ 2^P − 1 (ITU-T.87 C.2.4.1.1): LIMIT is derived from the
-        // frame's bits-per-sample while qbpp comes from MAXVAL, and a larger
-        // MAXVAL makes the limited-code threshold negative (trapping, or
-        // emitting a stream no decoder can parse).
+        // MAXVAL ≤ 2^P − 1 (ITU-T.87 C.2.4.1.1): with a larger one the stream
+        // can hold samples outside the precision that its frame declares.
         let parameters = try configuration.presetParameters ?? JPEGLSPresetParameters.defaultParameters(
             bitsPerSample: encodingData.frameHeader.bitsPerSample,
             near: configuration.near
@@ -688,7 +686,7 @@ public struct JPEGLSEncoder: Sendable {
         )
 
         // Compute Golomb-Rice LIMIT parameters per ITU-T.87 §4.4
-        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: scanHeader.near, bitsPerSample: imageData.frameHeader.bitsPerSample)
+        let (limit, qbppBits) = computeGolombLimit(parameters: parameters, near: scanHeader.near)
 
         // Encode based on interleave mode
         switch scanHeader.interleaveMode {
@@ -736,17 +734,15 @@ public struct JPEGLSEncoder: Sendable {
 
     /// Compute the Golomb-Rice LIMIT and qbppBits for a scan per ITU-T.87 §4.4.
     ///
-    /// LIMIT = 2 × (bpp + max(8, bpp)) where bpp is the original bits per sample.
+    /// LIMIT = 2 × (bpp + max(8, bpp)) where bpp is max(2, ⌈log₂(MAXVAL + 1)⌉).
     ///
     /// - Parameters:
     ///   - parameters: Preset coding parameters
     ///   - near: Near-lossless parameter (0 for lossless)
-    ///   - bitsPerSample: Original bits per sample from frame header
     /// - Returns: Tuple of (limit, qbppBits)
     private func computeGolombLimit(
         parameters: JPEGLSPresetParameters,
-        near: Int,
-        bitsPerSample: Int
+        near: Int
     ) -> (limit: Int, qbppBits: Int) {
         let range: Int
         if near == 0 {
@@ -762,7 +758,8 @@ public struct JPEGLSEncoder: Sendable {
             r >>= 1
         }
         qbppBits = max(qbppBits, 2)
-        let limit = 2 * (bitsPerSample + max(8, bitsPerSample))
+        let bpp = max(2, Int.bitWidth - parameters.maxValue.leadingZeroBitCount)
+        let limit = 2 * (bpp + max(8, bpp))
         return (limit, qbppBits)
     }
 

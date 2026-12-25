@@ -81,6 +81,14 @@ internal final class ImageDimensionTagHandler: TagHandler {
         addInfo: (Int, String?) -> Void,
         addInfoInt: (Int, Int) -> Void
     ) -> Bool {
+        guard parser.currentElementLength >= 2 else {
+            // A value that is not there is not the bytes of the next element (issue #4386). An image without one of
+            // its dimensions is refused; Bits Allocated keeps its default, as when the element is absent.
+            if tag == Tag.rows.rawValue { context.height = 0 }
+            if tag == Tag.columns.rawValue { context.width = 0 }
+            return true
+        }
+
         // Read the 16-bit dimension value
         let value = Int(reader.readShort(location: &location))
 

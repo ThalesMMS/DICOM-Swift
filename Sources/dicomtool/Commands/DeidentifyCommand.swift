@@ -44,7 +44,7 @@ struct DeidentifyCommand: ParsableCommand {
     @Option(name: .long, help: "Date shift in days for the modified-dates option (random when omitted)") var dateShift: Int?
     @Flag(name: .long, help: "Report only; write nothing and keep the session empty") var dryRun = false
     @Option(name: .long, help: "JSON report file (paths and tags only)") var report: String?
-    @Option(name: .long, help: "Write the reversal key (UID map, date shift) to this file") var reversalKey: String?
+    @Option(name: .long, help: "Write the reversal key (UID map, date shift, pseudonym key) to this file") var reversalKey: String?
     @Option(name: .long, help: "Resume a session from a reversal key file") var resumeKey: String?
 
     mutating func run() throws {

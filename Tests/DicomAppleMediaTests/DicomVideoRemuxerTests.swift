@@ -246,6 +246,85 @@ final class DicomVideoRemuxerTests: XCTestCase {
         }
     }
 
+    /// Issue #4343: only the first parameter set of each kind was in the container, and the pictures of the others
+    /// could not be decoded.
+    func test_writePlayableContainer_h264WithTwoPPS_decodesThePicturesOfEach() async throws {
+        let original = try XCTUnwrap(Data(base64Encoded: Self.h264FixtureBase64))
+        let outputURL = temporaryDirectory.appendingPathComponent("two-pps.mp4")
+        let video = makeVideo(stream: h264WithTwoPPS(original), transferSyntax: .mpeg4AVCH264HighProfileLevel41,
+                              width: 16, height: 16)
+
+        try await DicomVideoRemuxer.writePlayableContainer(for: video, frameRate: 2, to: outputURL)
+
+        let description = try await formatDescription(of: outputURL)
+        var count = 0
+        XCTAssertEqual(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            description, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+            parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil), noErr)
+        XCTAssertEqual(count, 3, "an SPS, sent twice, and two PPS")
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: outputURL))
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        for time in [0, 0.5] {
+            let image = try await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image
+            XCTAssertEqual(image.width, 16, "picture at \(time) s")
+        }
+    }
+
+    func test_writePlayableContainer_hevcWithTwoSetsOfEachKind_keepsThemAll() async throws {
+        var units = annexBUnits(try XCTUnwrap(Data(base64Encoded: Self.hevcFixtureBase64)))
+        // The identifiers follow the second header byte: the first field of a VPS and of a PPS, and in an SPS the
+        // field after the profile, tier and level.
+        let identifiers: [(type: UInt8, bits: Range<Int>, value: [UInt8])] = [
+            (32, 8..<12, [0, 0, 0, 1]), (33, 112..<113, [0, 1, 0]), (34, 8..<9, [0, 1, 0])
+        ]
+        for (type, range, identifier) in identifiers {
+            let index = try XCTUnwrap(units.firstIndex { $0[0] >> 1 & 63 == type })
+            units.insert(replacingBits(in: units[index]) { $0.replaceSubrange(range, with: identifier) }, at: index + 1)
+        }
+        let outputURL = temporaryDirectory.appendingPathComponent("two-of-each.mp4")
+        let video = makeVideo(stream: annexB(units), transferSyntax: .hevcH265MainProfileLevel51, width: 64, height: 64)
+
+        try await DicomVideoRemuxer.writePlayableContainer(for: video, frameRate: 2, to: outputURL)
+
+        let description = try await formatDescription(of: outputURL)
+        var count = 0
+        XCTAssertEqual(CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            description, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+            parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil), noErr)
+        XCTAssertEqual(count, 6)
+        try await assertPlayable(outputURL, expectedWidth: 64, expectedHeight: 64)
+    }
+
+    func test_writePlayableContainer_parameterSetRedefinedMidway_throwsTypedErrorAndLeavesNoFile() async throws {
+        let cases: [(String, DicomTransferSyntax, DicomVideoCodec, Int, (UInt8) -> Bool)] = [
+            (Self.h264FixtureBase64, .mpeg4AVCH264HighProfileLevel41, .h264, 16, { $0 & 31 == 8 }),
+            (Self.hevcFixtureBase64, .hevcH265MainProfileLevel51, .hevc, 64, { $0 >> 1 & 63 == 34 })
+        ]
+        for (fixture, syntax, codec, side, isPPS) in cases {
+            var units = annexBUnits(try XCTUnwrap(Data(base64Encoded: fixture)))
+            let last = try XCTUnwrap(units.lastIndex { isPPS($0[0]) })
+            XCTAssertNotEqual(last, units.firstIndex { isPPS($0[0]) })
+            units[last] = replacingBits(in: units[last]) { $0[$0.count - 1] ^= 1 }
+            let outputURL = temporaryDirectory.appendingPathComponent("redefined-\(codec.rawValue).mp4")
+            do {
+                try await DicomVideoRemuxer.writePlayableContainer(
+                    for: makeVideo(stream: annexB(units), transferSyntax: syntax, width: side, height: side),
+                    frameRate: 2, to: outputURL)
+                XCTFail("Expected parameterSetRedefined for \(codec)")
+            } catch let error as DicomVideoRemuxError {
+                XCTAssertEqual(error, .parameterSetRedefined(codec: codec))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: outputURL.path))
+        }
+    }
+
+    private func formatDescription(of url: URL) async throws -> CMFormatDescription {
+        let tracks = try await AVURLAsset(url: url).loadTracks(withMediaType: .video)
+        let descriptions = try await XCTUnwrap(tracks.first).load(.formatDescriptions)
+        return try XCTUnwrap(descriptions.first)
+    }
+
     func test_writePlayableContainer_mpeg2BPicture_throwsTypedReorderingError() async throws {
         var bytes = [UInt8](try XCTUnwrap(Data(base64Encoded: Self.mpeg2FixtureBase64)))
         let pictureStart = try XCTUnwrap(firstMPEG2PictureStart(in: bytes))
@@ -580,4 +659,186 @@ extension DicomVideoRemuxerTests {
         XCTAssertEqual(try Data(contentsOf: outputURL), try Data(contentsOf: expectedURL),
                        "the container remuxes exactly like its elementary stream")
     }
+}
+
+// MARK: - MPEG transport stream (issue #4340)
+
+extension DicomVideoRemuxerTests {
+    private struct TransportStream {
+        var packets: [[UInt8]] = []
+        private var counters: [Int: UInt8] = [:]
+
+        /// Splits `payload` in packets of `pid`, the last one filled with an adaptation field as a multiplexer does.
+        mutating func append(_ payload: [UInt8], pid: Int) {
+            var offset = 0
+            while offset < payload.count {
+                let count = min(184, payload.count - offset)
+                let counter = counters[pid, default: 0]
+                counters[pid] = (counter + 1) & 0x0F
+                var packet: [UInt8] = [0x47, UInt8((offset == 0 ? 0x40 : 0) | pid >> 8), UInt8(pid & 0xFF),
+                                       (count < 184 ? 0x30 : 0x10) | counter]
+                if count < 184 {
+                    packet.append(UInt8(183 - count))
+                    if count < 183 { packet += [0x00] + [UInt8](repeating: 0xFF, count: 182 - count) }
+                }
+                packets.append(packet + payload[offset..<(offset + count)])
+                offset += count
+            }
+        }
+
+        /// A table section in its packet, with a CRC the reader does not need.
+        mutating func appendSection(_ section: [UInt8], pid: Int) {
+            append([0] + section + [0, 0, 0, 0] + [UInt8](repeating: 0xFF, count: 179 - section.count), pid: pid)
+        }
+    }
+
+    /// An audio program entry before the video one, and the video split at three arbitrary places.
+    private func transportStream(_ stream: Data, streamType: UInt8) -> TransportStream {
+        let bytes = [UInt8](stream)
+        var result = TransportStream()
+        result.appendSection([0x00, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0x00], pid: 0)
+        result.appendSection([0x02, 0xB0, 23, 0, 1, 0xC1, 0, 0, 0xE1, 0x00, 0xF0, 0,
+                              0x0F, 0xE1, 0x01, 0xF0, 0, streamType, 0xE1, 0x00, 0xF0, 0], pid: 0x1000)
+        for index in 0..<3 {
+            let part = Array(bytes[(index * bytes.count / 3)..<((index + 1) * bytes.count / 3)])
+            result.append(pes(0xE0, part, pts: UInt64(index) * 3600, unbounded: index == 1), pid: 0x100)
+            result.append(pes(0xC0, [0, 0, 1, 0x65, UInt8(index)], pts: 0), pid: 0x101)
+        }
+        return result
+    }
+
+    private func layouts(_ packets: [[UInt8]]) -> [(stride: Int, stream: Data)] {
+        [
+            (188, Data(packets.joined())),
+            (192, Data(packets.map { [0x12, 0x34, 0x56, 0x78] + $0 }.joined())),
+            (204, Data(packets.map { $0 + [UInt8](repeating: 0x5A, count: 16) }.joined()))
+        ]
+    }
+
+    func test_mpeg2TransportStream_keepsIts188BytePackets() async throws {
+        let container = temporaryDirectory.appendingPathComponent("source.ts")
+        try await DicomVideoRemuxer.writePlayableContainer(
+            for: makeVideo(fixtureBase64: Self.mpeg2FixtureBase64, transferSyntax: .mpeg2MainProfileMainLevel,
+                           width: 64, height: 64), frameRate: 25, to: container)
+        let bytes = [UInt8](try Data(contentsOf: container))
+        let packets = stride(from: 0, to: bytes.count, by: 188).map { Array(bytes[$0..<($0 + 188)]) }
+        for (stride, stream) in layouts(packets) {
+            XCTAssertEqual(DicomMPEGTransportStream.layout(of: stream),
+                           .init(stride: stride, start: stride == 192 ? 4 : 0))
+            let output = temporaryDirectory.appendingPathComponent("packets-\(stride).ts")
+            try await DicomVideoRemuxer.writePlayableContainer(
+                for: makeVideo(stream: stream, transferSyntax: .mpeg2MainProfileMainLevel, width: 64, height: 64),
+                frameRate: 25, to: output)
+            XCTAssertEqual(try Data(contentsOf: output), Data(bytes), "\(stride)")
+            let isPlayable = try await AVURLAsset(url: output).load(.isPlayable)
+            XCTAssertTrue(isPlayable)
+        }
+        let first = try XCTUnwrap(packets.first)
+        XCTAssertNil(DicomMPEGTransportStream.layout(of: Data(first + [UInt8](repeating: 0, count: 188))),
+                     "One sync byte is no transport stream")
+    }
+
+    func test_transportStreamWhoseTimeCodesBeginWithZeros_isRecognized() throws {
+        let elementary = try XCTUnwrap(Data(base64Encoded: Self.h264FixtureBase64))
+        let packets = transportStream(elementary, streamType: 0x1B).packets
+        let stream = Data(packets.enumerated().map { [0, 0, 0, UInt8($0.offset)] + $0.element }.joined())
+        XCTAssertEqual(DicomMPEGTransportStream.layout(of: stream), .init(stride: 192, start: 4))
+        XCTAssertNil(DicomMPEGTransportStream.layout(of: elementary))
+        // 0x47 after a start code is also the header of an H.264 parameter set.
+        XCTAssertNil(DicomMPEGTransportStream.layout(of: Data([0, 0, 0, 1, 0x47] + [UInt8](repeating: 1, count: 1_000))))
+    }
+
+    func test_h264AndHEVCInATransportStream_playLikeTheirElementaryStreams() async throws {
+        let cases: [(fixture: String, syntax: DicomTransferSyntax, streamType: UInt8, size: Int)] = [
+            (Self.h264FixtureBase64, .mpeg4AVCH264HighProfileLevel41, 0x1B, 16),
+            (Self.hevcFixtureBase64, .hevcH265MainProfileLevel51, 0x24, 64)
+        ]
+        for item in cases {
+            let elementary = try XCTUnwrap(Data(base64Encoded: item.fixture))
+            var multiplexed = transportStream(elementary, streamType: item.streamType)
+            // The multiplexer may send a packet twice.
+            multiplexed.packets.insert(multiplexed.packets[2], at: 3)
+            for (stride, stream) in layouts(multiplexed.packets) {
+                let video = makeVideo(stream: stream, transferSyntax: item.syntax, width: item.size, height: item.size)
+                XCTAssertEqual(try DicomVideoRemuxer.unwrappingTransportStream(video).streamData, elementary, "\(stride)")
+                let output = temporaryDirectory.appendingPathComponent("\(item.streamType)-\(stride).mp4")
+                try await DicomVideoRemuxer.writePlayableContainer(for: video, frameRate: 2, to: output)
+                try await assertPlayable(output, expectedWidth: item.size, expectedHeight: item.size)
+            }
+        }
+    }
+
+    func test_transportStreamThatCannotBeReadWhole_isRefusedByItsContainer() async throws {
+        let elementary = try XCTUnwrap(Data(base64Encoded: Self.h264FixtureBase64))
+        let whole = transportStream(elementary, streamType: 0x1B).packets
+        var scrambled = whole
+        scrambled[2][3] |= 0x80
+        var damaged = whole
+        damaged[2][1] |= 0x80
+        var missing = whole
+        missing.remove(at: 3)
+        let otherCodec = transportStream(elementary, streamType: 0x24).packets
+        for (name, packets) in [("scrambled", scrambled), ("damaged", damaged), ("missing", missing),
+                                ("codec", otherCodec), ("no tables", Array(whole.dropFirst(2)))] {
+            let output = temporaryDirectory.appendingPathComponent("\(name).mp4")
+            let video = makeVideo(stream: Data(packets.joined()), transferSyntax: .mpeg4AVCH264HighProfileLevel41,
+                                  width: 16, height: 16)
+            do {
+                try await DicomVideoRemuxer.writePlayableContainer(for: video, frameRate: 2, to: output)
+                XCTFail("\(name) played")
+            } catch {
+                XCTAssertEqual(error as? DicomVideoRemuxError, .malformedTransportStream(codec: .h264), name)
+                XCTAssertTrue(error.localizedDescription.contains("MPEG transport stream"), name)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), name)
+        }
+    }
+}
+
+/// `stream` with a second PPS, of identifier 1 and equal to the first in the rest, which its last picture uses.
+private func h264WithTwoPPS(_ stream: Data) -> Data {
+    var units = annexBUnits(stream)
+    let first = units.first { $0[0] & 0x1F == 8 }!
+    // pps_id is the first field of a PPS and the third of a slice header, after first_mb 0 and slice_type.
+    let second = replacingBits(in: first) { bits in bits.replaceSubrange(0..<1, with: [0, 1, 0]) }
+    let slice = units.lastIndex { (1...5).contains($0[0] & 0x1F) }!
+    units[slice] = replacingBits(in: units[slice]) { bits in
+        let zeros = bits[1...].firstIndex(of: 1)! - 1
+        let pps = 1 + 2 * zeros + 1
+        bits.replaceSubrange(pps..<(pps + 1), with: [0, 1, 0])
+    }
+    units.insert(second, at: units.firstIndex { $0 == first }! + 1)
+    return annexB(units)
+}
+
+private func annexB(_ units: [[UInt8]]) -> Data {
+    Data(units.flatMap { [0, 0, 0, 1] + $0 })
+}
+
+private func annexBUnits(_ stream: Data) -> [[UInt8]] {
+    let bytes = [UInt8](stream)
+    let starts = bytes.indices.dropLast(2).filter { bytes[$0] == 0 && bytes[$0 + 1] == 0 && bytes[$0 + 2] == 1 }
+    return starts.enumerated().map { index, start in
+        var end = index + 1 < starts.count ? starts[index + 1] : bytes.count
+        while bytes[end - 1] == 0 { end -= 1 }
+        return Array(bytes[(start + 3)..<end])
+    }
+}
+
+/// `unit` with the bits after its header byte changed by `change`, without and with the bytes that prevent start codes.
+private func replacingBits(in unit: [UInt8], change: (inout [UInt8]) -> Void) -> [UInt8] {
+    var payload: [UInt8] = []
+    for byte in unit.dropFirst() where !(byte == 3 && payload.suffix(2) == [0, 0]) { payload.append(byte) }
+    var bits = payload.flatMap { byte in (0..<8).map { byte >> (7 - $0) & 1 } }
+    bits.removeSubrange(bits.lastIndex(of: 1)!...)
+    change(&bits)
+    bits.append(1)
+    while !bits.count.isMultiple(of: 8) { bits.append(0) }
+    var result = [unit[0]]
+    for start in stride(from: 0, to: bits.count, by: 8) {
+        let byte = bits[start..<(start + 8)].reduce(0) { $0 << 1 | $1 }
+        if byte <= 3, result.count > 2, result.suffix(2) == [0, 0] { result.append(3) }
+        result.append(byte)
+    }
+    return result
 }

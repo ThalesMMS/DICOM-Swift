@@ -52,7 +52,7 @@ struct ConvertCommand: ParsableCommand {
             try convert()
         } catch let error as ConvertError {
             switch error {
-            case .unrepresentable, .unresolvedBulkData:
+            case .unrepresentable, .unresolvedBulkData, .unreadableSequences:
                 FileHandle.standardError.write(Data("\(error)\n".utf8))
                 throw ExitCode(65)
             default:
@@ -66,7 +66,11 @@ struct ConvertCommand: ParsableCommand {
         guard FileManager.default.fileExists(atPath: url.path) else { throw CLIError.fileNotReadable(path: input, reason: "File does not exist") }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         guard data.count <= maximumBytes else { throw CLIError.fileNotReadable(path: input, reason: "input exceeds \(maximumBytes) bytes") }
-        let decoded = try Self.decode(data, limits: .init(maximumBytes: maximumBytes))
+        var limits = DicomDataSetRepresentation.DecodingOptions(maximumBytes: maximumBytes)
+        // DICOM JSON often has text outside the default repertoire and no Specific Character Set; the Part 10
+        // writer refuses such a data set, so it is declared ISO_IR 192 and reported below as a diagnostic.
+        limits.declaresUnicodeCharacterSet = to == .dicom
+        let decoded = try Self.decode(data, limits: limits)
         let options = DicomDataSetRepresentation.EncodingOptions(decimals: numbers ? .numbersWhenExact : .preserveText,
                                                                  binary: omitPixelData ? .omit([DicomTag.pixelData.rawValue]) : .inline)
         let bytes: Data
@@ -102,7 +106,11 @@ struct ConvertCommand: ParsableCommand {
     /// Detects Part 10 (DICM at offset 128), JSON (`{`/`[`) or XML (`<`) from the bytes.
     static func decode(_ data: Data, limits: DicomDataSetRepresentation.DecodingOptions) throws -> DicomDataSetRepresentation.Decoded {
         if DicomPart10FileMetaParser.hasPart10Prefix(data) {
-            let decoder = try DCMDecoder(data: data)
+            let decoder = try DCMDecoder(data: data, requiresImage: false)
+            // A sequence that could not be parsed whole would come out empty: refused, like truncated Pixel Data
+            // (issue #3438).
+            let unreadable = decoder.unreadableSequences
+            guard unreadable.isEmpty else { throw ConvertError.unreadableSequences(unreadable) }
             return .init(dataSet: try DicomPart10PixelDataPreserver.dataSet(from: decoder))
         }
         let first = data.first { !($0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 || $0 == 0xEF || $0 == 0xBB || $0 == 0xBF) }
@@ -127,6 +135,7 @@ struct ConvertCommand: ParsableCommand {
         case multipleDataSets(Int)
         case unresolvedBulkData([String])
         case unrepresentable(DicomDataSetRepresentation.Error)
+        case unreadableSequences([DicomUnreadableSequence])
 
         var description: String {
             switch self {
@@ -134,6 +143,10 @@ struct ConvertCommand: ParsableCommand {
             case .multipleDataSets(let count): return "input carries \(count) data sets; convert exactly one"
             case .unresolvedBulkData(let tags): return "Part 10 output needs resolved bulk data for \(tags.joined(separator: ", "))"
             case .unrepresentable(let error): return "not representable without loss: \(error)"
+            case .unreadableSequences(let sequences):
+                return "not representable without loss: " + sequences.map {
+                    "sequence \(String(format: "(%04X,%04X)", $0.tag >> 16, $0.tag & 0xFFFF)) could not be read whole (\($0.reason))"
+                }.joined(separator: "; ")
             }
         }
     }

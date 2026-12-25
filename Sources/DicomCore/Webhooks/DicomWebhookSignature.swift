@@ -13,6 +13,8 @@ import Foundation
 public enum DicomWebhookSignatureError: Error, Equatable {
     case malformedHeader, unknownKey, keyRetired, signatureMismatch, timestampOutsideWindow
     case nonceReplayed, unsupportedVersion, nonceCacheFull
+    /// The active key exists but could not be read now, for example from a locked keychain.
+    case keyUnavailable
 }
 
 public struct DicomWebhookSignatureHeader: Equatable, Sendable {
@@ -73,8 +75,14 @@ public struct DicomWebhookSignatureHeader: Equatable, Sendable {
 
 public protocol DicomWebhookKeyProviding: Sendable {
     func key(id: String) -> SymmetricKey?
+    /// The key to sign with; nil when there is none, and an error when its storage could not be read now.
+    func signingKey(id: String) throws -> SymmetricKey?
     var activeKeyID: String { get }
     var retiringKeyIDs: [String] { get }
+}
+
+public extension DicomWebhookKeyProviding {
+    func signingKey(id: String) throws -> SymmetricKey? { key(id: id) }
 }
 
 public struct DicomWebhookInMemoryKeyProvider: DicomWebhookKeyProviding {
@@ -100,7 +108,10 @@ public struct DicomWebhookSigner: Sendable {
               now.timeIntervalSince1970.isFinite,
               now.timeIntervalSince1970 >= Double(Int64.min),
               now.timeIntervalSince1970 < Double(Int64.max) else { throw DicomWebhookSignatureError.malformedHeader }
-        guard let key = keys.key(id: keys.activeKeyID) else { throw DicomWebhookSignatureError.unknownKey }
+        let activeKey: SymmetricKey?
+        do { activeKey = try keys.signingKey(id: keys.activeKeyID) }
+        catch { throw DicomWebhookSignatureError.keyUnavailable }
+        guard let key = activeKey else { throw DicomWebhookSignatureError.unknownKey }
         var generator = SystemRandomNumberGenerator()
         let bytes = nonce ?? Data((0..<16).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
         guard bytes.count == 16 else { throw DicomWebhookSignatureError.malformedHeader }

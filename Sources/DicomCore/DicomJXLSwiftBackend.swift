@@ -343,11 +343,7 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
         _ jpeg: Data, descriptor: DicomCompressedFrameDescriptor
     ) throws -> DicomCodecDecodedFrame {
         let process = Self.jpegProcess(of: jpeg)
-        let syntax: DicomTransferSyntax
-        switch process {
-        case 0xC0, 0xC2: syntax = .jpegBaseline
-        case 0xC1: syntax = .jpegExtended
-        default:
+        guard let syntax = Self.jpegTransferSyntax(forProcess: process) else {
             throw DicomJXLSwiftBackendError.jpegRecompressionFailed(
                 reason: "the reconstructed JPEG uses process 0x\(String(process, radix: 16)); only SOF0/SOF1/SOF2 decode")
         }
@@ -363,6 +359,18 @@ struct DicomJXLSwiftBackend: DicomFrameCodecBackend {
             throw DicomJXLSwiftBackendError.jpegRecompressionFailed(
                 reason: "the reconstructed JPEG frame could not be decoded: \((error as? LocalizedError)?.errorDescription ?? "\(error)")"
             )
+        }
+    }
+
+    /// The transfer syntax a reconstructed JPEG frame is decoded under, by its SOFn marker byte: a progressive
+    /// frame (SOF2) under Full Progression, not under a sequential syntax (issue #3438). Nil for a process the
+    /// reconstruction does not produce.
+    static func jpegTransferSyntax(forProcess process: UInt8) -> DicomTransferSyntax? {
+        switch process {
+        case 0xC0: return .jpegBaseline
+        case 0xC1: return .jpegExtended
+        case 0xC2: return .jpegFullProgression
+        default: return nil
         }
     }
 

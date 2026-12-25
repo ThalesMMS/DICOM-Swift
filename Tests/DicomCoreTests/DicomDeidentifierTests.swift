@@ -42,7 +42,7 @@ final class DicomDeidentifierTests: XCTestCase {
             str(0x00080050, .SH, ["ACC-SENT"]), str(0x00080070, .LO, ["Vendor"]),
             DicomDataElement(tag: 0x00400275, vr: .SQ, value: .sequence([item([str(0x00321060, .LO, ["SENTINEL REQUEST"]), str(0x00400009, .SH, ["SPS-1"])])])),
             // Private block 0x10 (unlisted creator) and block 0x11 (safe: Philips PET Private Group, (7053,xx00) SUV factor).
-            str(0x00091010, .LO, ["SENTINEL CREATOR"]), str(0x00091001, .LO, ["SENTINEL-PRIVATE"]),
+            str(0x00090010, .LO, ["SENTINEL CREATOR"]), str(0x00091001, .LO, ["SENTINEL-PRIVATE"]),
             str(0x70530010, .LO, ["Philips PET Private Group"]), str(0x70531000, .DS, ["1.5"]), str(0x70531099, .LO, ["SENTINEL-PRIVATE"]),
             // Overlay plane 6000.
             num(0x60000010, 2), num(0x60000011, 2), str(0x60000040, .CS, ["G"]), str(0x60004000, .LT, ["SENTINEL OVERLAY"]),
@@ -141,7 +141,7 @@ final class DicomDeidentifierTests: XCTestCase {
         XCTAssertEqual(dsA[0x00080023]?.stringValue, "19000101", "Z/D takes the dummy")
         XCTAssertEqual(dsA[0x00080020]?.value, .empty)
         XCTAssertNil(dsA[0x00181012], "unlisted DA removed")
-        XCTAssertNil(dsA[0x00091001]); XCTAssertNil(dsA[0x00091010]); XCTAssertNil(dsA[0x70531000]); XCTAssertNil(dsA[0x70530010])
+        XCTAssertNil(dsA[0x00091001]); XCTAssertNil(dsA[0x00090010]); XCTAssertNil(dsA[0x70531000]); XCTAssertNil(dsA[0x70530010])
         XCTAssertNil(dsA[0x60003000]); XCTAssertNil(dsA[0x60004000])
         XCTAssertEqual(dsA[0x0040A730]?.sequenceItems.isEmpty, true, "structured content D without Clean Structured Content")
         XCTAssertNil(dsA[0x00400275])
@@ -170,6 +170,51 @@ final class DicomDeidentifierTests: XCTestCase {
         XCTAssertFalse(reportA.actions.contains { ($0.note ?? "").contains("SENTINEL") }, "reports never carry values")
         XCTAssertEqual(reportA.uidReplacements["2.25.23349011"], newA)
         XCTAssertTrue(reportA.actions.contains { $0.tag == 0x00091001 && $0.disposition == .removed })
+    }
+
+    /// Issue #3732: the table has no row for these sequences; their items hold the same attributes as the top level.
+    func test_sequencesWithoutATableRow_haveTheirItemsCleaned() throws {
+        let study = "2.25.23349001"
+        func identified(_ technical: [DicomDataElement]) -> DicomSequenceItem {
+            item([str(0x00080020, .DA, ["20240115"]), str(0x00080050, .SH, ["ACC-SENT"]), str(0x00090010, .LO, ["SENTINEL CREATOR"]),
+                  str(0x00091001, .LO, ["SENTINEL-PRIVATE"]), str(0x00100010, .PN, ["SENTINEL^PATIENT"]),
+                  str(0x0020000D, .UI, [study])] + technical)
+        }
+        func sequence(_ tag: Int, _ items: [DicomSequenceItem]) -> DicomDataElement { .init(tag: tag, vr: .SQ, value: .sequence(items)) }
+        let position = sequence(0x00209113, [item([str(0x00200032, .DS, ["1", "2", "3.5"])])])
+        let orientation = sequence(0x00209116, [item([str(0x00200037, .DS, ["1", "0", "0", "0", "1", "0"])])])
+        let pixelValues = sequence(0x00289145, [item([str(0x00281052, .DS, ["-1024"]), str(0x00281053, .DS, ["1"])])])
+        let tags = [0x0018A001, 0x0040A375, 0x52009230]
+        var dataSet = try reopen(instance(uid: "2.25.37320001"))
+        dataSet.set(sequence(tags[0], [identified([str(0x00080070, .LO, ["Vendor"])])]))
+        dataSet.set(sequence(tags[1], [identified([])]))
+        dataSet.set(sequence(tags[2], [identified([position, orientation, pixelValues]), identified([position])]))
+
+        let (output, report) = try DicomDeidentifier(profile: .basic, session: .init())
+            .apply(DicomDataSetWriter.part10Data(from: dataSet))
+
+        let written = try reopen(output)
+        let text = Self.flatten(written)
+        for sentinel in Self.sentinels + ["ACC-SENT", "20240115", "SENTINEL CREATOR", study] {
+            XCTAssertFalse(text.contains(sentinel), sentinel)
+        }
+        let newStudy = try XCTUnwrap(written.string(for: 0x0020000D))
+        XCTAssertEqual(report.uidReplacements[study], newStudy)
+        for tag in tags {
+            let items = written.sequenceItems(for: tag)
+            XCTAssertEqual(items.count, tag == 0x52009230 ? 2 : 1)
+            for item in items { XCTAssertEqual(item.dataSet.string(for: 0x0020000D), newStudy) }
+            let inside = report.actions.filter { $0.path.hasPrefix(String(format: "(%04X,%04X)[0]/", tag >> 16, tag & 0xFFFF)) }
+            XCTAssertEqual(inside.first { $0.tag == 0x0020000D }?.disposition, .remapped)
+            XCTAssertEqual(inside.first { $0.tag == 0x00091001 }?.disposition, .removed)
+            XCTAssertEqual(inside.first { $0.tag == 0x00100010 }?.disposition, .changed)
+        }
+        XCTAssertEqual(written.sequenceItems(for: tags[0]).first?.dataSet.string(for: 0x00080070), "Vendor")
+        let frames = written.sequenceItems(for: tags[2]).map(\.dataSet)
+        XCTAssertEqual(frames.map { $0.sequenceItems(for: 0x00209113).first?.dataSet.strings(for: 0x00200032) },
+                       [["1", "2", "3.5"], ["1", "2", "3.5"]])
+        XCTAssertEqual(frames[0].sequenceItems(for: 0x00209116).first?.dataSet.strings(for: 0x00200037), ["1", "0", "0", "0", "1", "0"])
+        XCTAssertEqual(frames[0].sequenceItems(for: 0x00289145).first?.dataSet.string(for: 0x00281052), "-1024")
     }
 
     func test_safePrivateCreators_areScopedToTheirOwnDataset() throws {
@@ -203,6 +248,21 @@ final class DicomDeidentifierTests: XCTestCase {
         }
     }
 
+    /// Issue #3408: a descriptor that cannot be read as text is kept, and then the option is not claimed.
+    func test_cleanDescriptors_unknownVRDescriptorRetained_optionIsNotDeclared() throws {
+        let part10 = try instance(uid: "2.25.23349091")
+        let decoder = try DCMDecoder(data: part10)
+        var dataSet = try DicomPart10PixelDataPreserver.dataSet(from: decoder)
+        dataSet.set(DicomDataElement(tag: 0x00081030, vr: .UN, value: .bytes(Data("SENTINEL STUDY DESC ".utf8))))
+        let source = try DicomDataSetWriter.part10Data(from: dataSet)
+        let (data, report) = try DicomDeidentifier(profile: .init(options: [.cleanDescriptors]),
+                                                   session: DicomDeidentificationSession(dateShiftDays: -40)).apply(source)
+        let output = try reopen(data)
+        XCTAssertTrue(report.findings.contains { $0.kind == .descriptorRetained && $0.path == "(0008,1030)" })
+        XCTAssertEqual(output[0x00120064]?.sequenceItems.map { $0[0x00080100]?.stringValue }, ["113100"])
+        XCTAssertFalse(output[0x00120063]?.stringValues.contains { $0.contains("Clean Descriptors") } ?? true)
+    }
+
     // MARK: - Options
 
     func test_options_retainAndCleanAsTheTableSays() throws {
@@ -234,7 +294,7 @@ final class DicomDeidentifierTests: XCTestCase {
         let (safe, safeReport) = try run([.retainSafePrivate])
         XCTAssertEqual(safe[0x70531000]?.stringValue, "1.5")
         XCTAssertEqual(safe[0x70530010]?.stringValue, "Philips PET Private Group", "creator kept for the retained element")
-        XCTAssertNil(safe[0x70531099]); XCTAssertNil(safe[0x00091001]); XCTAssertNil(safe[0x00091010])
+        XCTAssertNil(safe[0x70531099]); XCTAssertNil(safe[0x00091001]); XCTAssertNil(safe[0x00090010])
         XCTAssertEqual(safeReport.classification, .incomplete, "structured content finding only")
 
         let (characteristics, _) = try run([.retainPatientCharacteristics, .retainDeviceIdentity, .retainInstitutionIdentity])
@@ -245,10 +305,11 @@ final class DicomDeidentifierTests: XCTestCase {
         XCTAssertEqual(characteristics[0x00100010]?.value, .empty)
 
         let (descriptors, descriptorReport) = try run([.cleanDescriptors])
-        XCTAssertEqual(descriptors[0x00081030]?.stringValue, "SENTINEL STUDY DESC", "retained for review, never claimed clean")
-        XCTAssertEqual(descriptors[0x00400275]?.sequenceItems.first?[0x00321060]?.stringValue, "SENTINEL REQUEST")
-        XCTAssertTrue(descriptorReport.findings.contains { $0.kind == .descriptorRetained && $0.path == "(0008,1030)" })
-        XCTAssertEqual(descriptorReport.classification, .incomplete)
+        // The patient is SENTINEL^PATIENT, so the family name is replaced inside the descriptors (#3408).
+        XCTAssertEqual(descriptors[0x00081030]?.stringValue, "REMOVED STUDY DESC")
+        XCTAssertEqual(descriptors[0x00400275]?.sequenceItems.first?[0x00321060]?.stringValue, "REMOVED REQUEST")
+        XCTAssertFalse(descriptorReport.findings.contains { $0.kind == .descriptorRetained })
+        XCTAssertTrue(descriptors[0x00120064]?.sequenceItems.contains { $0[0x00080100]?.stringValue == "113105" } == true)
 
         let (content, contentReport) = try run([.cleanStructuredContent])
         let items = try XCTUnwrap(content[0x0040A730]?.sequenceItems)

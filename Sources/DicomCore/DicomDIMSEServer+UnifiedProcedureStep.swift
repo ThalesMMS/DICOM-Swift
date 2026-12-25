@@ -140,14 +140,17 @@ public struct DicomDIMSEUnifiedProcedureStepEventSink: DicomUnifiedProcedureStep
     public let resolver: any DicomMoveDestinationResolving
     public let callingAETitle: String
     public let timeout: TimeInterval
+    public let implementationIdentity: DicomImplementationIdentity
     private let authorizer: (any DicomAuthorizing)?
     private let audit: DicomAuditRecorder?
     private let principalProvider: (@Sendable (DicomUnifiedProcedureStepEvent, String) async -> DicomPrincipal?)?
     public init(resolver: any DicomMoveDestinationResolving, callingAETitle: String, timeout: TimeInterval = 10,
+                implementationIdentity: DicomImplementationIdentity = .dicomSwift,
                 authorizer: (any DicomAuthorizing)? = nil, audit: DicomAuditRecorder? = nil,
                 principalProvider: (@Sendable (DicomUnifiedProcedureStepEvent, String) async -> DicomPrincipal?)? = nil) {
         self.authorizer = authorizer; self.audit = audit; self.principalProvider = principalProvider
         self.resolver = resolver; self.callingAETitle = callingAETitle; self.timeout = timeout
+        self.implementationIdentity = implementationIdentity
     }
     public func canDeliver(to receivingAETitle: String) async throws -> Bool {
         try await resolver.resolve(aeTitle: receivingAETitle) != nil
@@ -159,8 +162,8 @@ public struct DicomDIMSEUnifiedProcedureStepEventSink: DicomUnifiedProcedureStep
         let access = DicomEnforcement(principal: await principalProvider?(event, receivingAETitle),
             authorizer: authorizer, audit: audit, context: .init(protocol: .dimse))
         try await access.recheck(.readMetadata, .init(kind: .workitem, id: event.sopInstanceUID))
-        let configuration = DicomDIMSEConnectionConfiguration(host: destination.host, port: destination.port,
-            calledAETitle: receivingAETitle, callingAETitle: callingAETitle, timeout: timeout, tls: destination.tls)
+        let configuration = destination.connectionConfiguration(calledAETitle: receivingAETitle,
+            callingAETitle: callingAETitle, timeout: timeout, implementationIdentity: implementationIdentity)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             DispatchQueue.global().async {
                 do {

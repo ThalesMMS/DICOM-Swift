@@ -28,7 +28,9 @@ extension DicomEncapsulatedPixelDataParser {
              .jpegXLLossless, .jpegXLJPEGRecompression, .jpegXL, .deflatedImageFrameCompression,
              .encapsulatedUncompressedExplicitVRLittleEndian:
             singleFragment = true
-        case .jpegBaseline, .jpegExtended, .jpegLossless, .jpegLosslessFirstOrder,
+        case .jpegBaseline, .jpegExtended, .jpegSpectralSelection, .jpegFullProgression,
+             .jpegExtendedArithmetic, .jpegSpectralSelectionArithmetic, .jpegFullProgressionArithmetic,
+             .jpegLossless, .jpegLosslessFirstOrder, .jpegLosslessArithmetic,
              .jpegLSLossless, .jpegLSNearLossless, .jpeg2000Lossless, .jpeg2000,
              .jpeg2000Part2MulticomponentLossless, .jpeg2000Part2Multicomponent:
             singleFragment = false

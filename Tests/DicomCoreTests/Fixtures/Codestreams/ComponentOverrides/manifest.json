@@ -1,0 +1,343 @@
+{
+  "version": 1,
+  "issue": 3444,
+  "license": "Repository license",
+  "provenance": "Synthetic sample patterns (no patient data). Each component was coded alone by opj_compress; Scripts/conformance/jpeg2000_component_override_corpus.py assembled the codestreams and opj_decompress reconstructed the references.",
+  "oracle": {
+    "name": "OpenJPEG opj_compress and opj_decompress, unmodified",
+    "version": "v2.5.4"
+  },
+  "columns": 40,
+  "rows": 36,
+  "fixtures": [
+    {
+      "id": "qcc-expounded-97-u8-u12",
+      "about": "9-7 components of 8 and 12 bits: the second one's step sizes come in an expounded QCC",
+      "path": "qcc-expounded-97-u8-u12.j2k",
+      "sha256": "7d6a9332addfe491b6b633c57914fb961afed8f84887af798f5a22149dbc9c6d",
+      "reference": "qcc-expounded-97-u8-u12.raw",
+      "referenceSHA256": "09b97c641f3087a56c5c054c6c09354735ef4fba45fb32c07fa78c59bc136297",
+      "progression": "CPRL",
+      "componentOverrides": [
+        "QCC"
+      ],
+      "referenceIsTheSource": false,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 11,
+          "encoderOptions": "-p CPRL -I -n 4 -r 3"
+        },
+        {
+          "precision": 12,
+          "codedPrecision": 12,
+          "seed": 12,
+          "encoderOptions": "-p CPRL -I -n 4 -r 3"
+        }
+      ]
+    },
+    {
+      "id": "qcd-shared-97-u8-declared-u12",
+      "about": "two 8-bit 9-7 components under one QCD, the second declared 12-bit in the SIZ",
+      "path": "qcd-shared-97-u8-declared-u12.j2k",
+      "sha256": "b1924eb424b3f4b10c057b57ac9304b5c1910a46e40191a6142d4ae671f541f7",
+      "reference": "qcd-shared-97-u8-declared-u12.raw",
+      "referenceSHA256": "86123773d48dabf508c0d0d08e6d4662ed8dd42a32a46117cdb2b1aa19274521",
+      "progression": "CPRL",
+      "componentOverrides": [],
+      "referenceIsTheSource": false,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 21,
+          "encoderOptions": "-p CPRL -I -n 4 -r 3"
+        },
+        {
+          "precision": 12,
+          "codedPrecision": 8,
+          "seed": 22,
+          "encoderOptions": "-p CPRL -I -n 4 -r 3"
+        }
+      ]
+    },
+    {
+      "id": "qcc-derived-97-u8-u12",
+      "about": "as qcc-expounded-97-u8-u12 with the QCC rewritten as scalar derived",
+      "path": "qcc-derived-97-u8-u12.j2k",
+      "sha256": "fd67be1ae4cf3fc63681cfe6148b911c9075a8c58be819c65eb10800c5fb9a8f",
+      "reference": "qcc-derived-97-u8-u12.raw",
+      "referenceSHA256": "bb283e5dafdc93e594e6e07dfe347b5d52b52bb616b67430fbbebbbcb5609f70",
+      "progression": "CPRL",
+      "componentOverrides": [
+        "QCC"
+      ],
+      "referenceIsTheSource": false,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 11,
+          "encoderOptions": "-p CPRL -I -n 4 -r 3"
+        },
+        {
+          "precision": 12,
+          "codedPrecision": 12,
+          "seed": 12,
+          "encoderOptions": "-p CPRL -I -n 4 -r 3"
+        }
+      ]
+    },
+    {
+      "id": "qcd-derived-97-u8",
+      "about": "one 9-7 component whose QCD is rewritten as scalar derived",
+      "path": "qcd-derived-97-u8.j2k",
+      "sha256": "0b204851da35207e724fd1384681d3350801f391bdec29b4c8caee3cf87fe435",
+      "reference": "qcd-derived-97-u8.raw",
+      "referenceSHA256": "5fc4114511f412d5d69c756a216bf8d62831906962a25629e6b12af69efa5947",
+      "progression": "CPRL",
+      "componentOverrides": [],
+      "referenceIsTheSource": false,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 31,
+          "encoderOptions": "-p CPRL -I -n 4 -r 3"
+        }
+      ]
+    },
+    {
+      "id": "qcc-reversible-53-u8-u12",
+      "about": "5-3 components of 8 and 12 bits: the second one's exponents come in a QCC without quantization",
+      "path": "qcc-reversible-53-u8-u12.j2k",
+      "sha256": "2782991246252e27cf15a92759ae3e21421228efa7bbd0992d4669c3eba5f3d7",
+      "reference": "qcc-reversible-53-u8-u12.raw",
+      "referenceSHA256": "9b20e23a0d6cd945cf43c970cec145b4a9573514385a30c92287efcb0a5032d9",
+      "progression": "CPRL",
+      "componentOverrides": [
+        "QCC"
+      ],
+      "referenceIsTheSource": true,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 41,
+          "encoderOptions": "-p CPRL -n 4"
+        },
+        {
+          "precision": 12,
+          "codedPrecision": 12,
+          "seed": 42,
+          "encoderOptions": "-p CPRL -n 4"
+        }
+      ]
+    },
+    {
+      "id": "coc-53-levels-blocks-precincts",
+      "about": "5-3 components with 4 and 2 decomposition levels, 64x64 and 16x16 code-blocks, the second with precincts and 12 bits",
+      "path": "coc-53-levels-blocks-precincts.j2k",
+      "sha256": "9f6ded562952720b5e720946889382e9ab51eff2a51f6a125e0dbf0ec4b18d00",
+      "reference": "coc-53-levels-blocks-precincts.raw",
+      "referenceSHA256": "6936404d7101babd590d0041d8d2e3c734bf56767231fe138faecedf85ae6b14",
+      "progression": "CPRL",
+      "componentOverrides": [
+        "COC",
+        "QCC"
+      ],
+      "referenceIsTheSource": true,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 51,
+          "encoderOptions": "-p CPRL -n 5 -b 64,64"
+        },
+        {
+          "precision": 12,
+          "codedPrecision": 12,
+          "seed": 52,
+          "encoderOptions": "-p CPRL -n 3 -b 16,16 -c [16,16],[16,16],[8,8]"
+        }
+      ]
+    },
+    {
+      "id": "coc-97-in-53-block-style",
+      "about": "a 5-3 component and a 9-7 one with every code-block style bit, 3 and 4 decomposition levels",
+      "path": "coc-97-in-53-block-style.j2k",
+      "sha256": "53b301038f1c0522e5c936d2b99411f1cac7b601a34c66228238cd45c3aa6408",
+      "reference": "coc-97-in-53-block-style.raw",
+      "referenceSHA256": "94764891212b5df0fe74dabc4e3a2f1c2a78b401dc1c76e9915ec8aa7a83e24a",
+      "progression": "CPRL",
+      "componentOverrides": [
+        "COC",
+        "QCC"
+      ],
+      "referenceIsTheSource": false,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 61,
+          "encoderOptions": "-p CPRL -n 4"
+        },
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 62,
+          "encoderOptions": "-p CPRL -I -n 5 -r 3 -M 63 -b 32,32"
+        }
+      ]
+    },
+    {
+      "id": "coc-53-in-97",
+      "about": "a 9-7 component of 12 bits and a 5-3 one of 8 bits with fewer decomposition levels",
+      "path": "coc-53-in-97.j2k",
+      "sha256": "82e2e21a2671843a55324d87639b410f1f8c8f7493224b481ecde91d4b97d5c3",
+      "reference": "coc-53-in-97.raw",
+      "referenceSHA256": "e81fbeea4f1b8be2a8e531d2bffb0f97b844a51703c33b7a5677f9a5057b114a",
+      "progression": "CPRL",
+      "componentOverrides": [
+        "COC",
+        "QCC"
+      ],
+      "referenceIsTheSource": false,
+      "components": [
+        {
+          "precision": 12,
+          "codedPrecision": 12,
+          "seed": 71,
+          "encoderOptions": "-p CPRL -I -n 5 -r 3"
+        },
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 72,
+          "encoderOptions": "-p CPRL -n 2 -b 8,8"
+        }
+      ]
+    },
+    {
+      "id": "coc-53-tiles",
+      "about": "2x2 tiles of 5-3 components with 3 and 1 decomposition levels",
+      "path": "coc-53-tiles.j2k",
+      "sha256": "acb75ec8faeed0c5232d07b3a079dc074354070c72abb22c96533504cd7a78df",
+      "reference": "coc-53-tiles.raw",
+      "referenceSHA256": "78e3037eb40e6604483956ca1ee96abf5f916076a944f7a3901090be1f3b5721",
+      "progression": "CPRL",
+      "componentOverrides": [
+        "COC",
+        "QCC"
+      ],
+      "referenceIsTheSource": true,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 81,
+          "encoderOptions": "-p CPRL -n 4 -t 24,20"
+        },
+        {
+          "precision": 12,
+          "codedPrecision": 12,
+          "seed": 82,
+          "encoderOptions": "-p CPRL -n 2 -t 24,20 -b 16,16"
+        }
+      ]
+    },
+    {
+      "id": "coc-53-layers",
+      "about": "three quality layers of 5-3 components with 3 and 2 decomposition levels",
+      "path": "coc-53-layers.j2k",
+      "sha256": "11827796725471dd69b501b846021235e845ebcdb56b946c499d37abe4401e25",
+      "reference": "coc-53-layers.raw",
+      "referenceSHA256": "e78e35d1c1f2834482cfa82862638718b56387a2c3e2d315d0b6ab8d7929cef9",
+      "progression": "CPRL",
+      "componentOverrides": [
+        "COC",
+        "QCC"
+      ],
+      "referenceIsTheSource": false,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 91,
+          "encoderOptions": "-p CPRL -n 4 -r 6,3,1.5"
+        },
+        {
+          "precision": 12,
+          "codedPrecision": 12,
+          "seed": 92,
+          "encoderOptions": "-p CPRL -n 3 -r 6,3,1.5 -b 16,16"
+        }
+      ]
+    },
+    {
+      "id": "coc-53-lrcp",
+      "about": "LRCP over 5-3 components with 3, 1 and 0 decomposition levels: the higher resolution levels hold packets of the first component only",
+      "path": "coc-53-lrcp.j2k",
+      "sha256": "9b02e5f10cee276d3a7fea24c27a510a4c31338abfb798b979dfc9db8868ca0e",
+      "reference": "coc-53-lrcp.raw",
+      "referenceSHA256": "96c87d9093d9e7184ea29732551960a34d99168944a738199f433dfa2ba3e9c3",
+      "progression": "LRCP",
+      "componentOverrides": [
+        "COC",
+        "QCC",
+        "COC",
+        "QCC"
+      ],
+      "referenceIsTheSource": true,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 101,
+          "encoderOptions": "-p LRCP -n 4 -SOP"
+        },
+        {
+          "precision": 12,
+          "codedPrecision": 12,
+          "seed": 102,
+          "encoderOptions": "-p LRCP -n 2 -SOP"
+        },
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 103,
+          "encoderOptions": "-p LRCP -n 1 -SOP"
+        }
+      ]
+    },
+    {
+      "id": "coc-53-rpcl",
+      "about": "RPCL over 5-3 components with 1 and 3 decomposition levels, two quality layers",
+      "path": "coc-53-rpcl.j2k",
+      "sha256": "4e89ead3a3a873ea99f44334f6d85bb499540c11d610960ca899daca357bb36b",
+      "reference": "coc-53-rpcl.raw",
+      "referenceSHA256": "4a148da628f0480e06da7a822cce9b69477fdf1fcb5ca1cb69aade04b1b7e8e2",
+      "progression": "RPCL",
+      "componentOverrides": [
+        "COC",
+        "QCC"
+      ],
+      "referenceIsTheSource": true,
+      "components": [
+        {
+          "precision": 8,
+          "codedPrecision": 8,
+          "seed": 111,
+          "encoderOptions": "-p LRCP -n 2 -SOP -r 2,1"
+        },
+        {
+          "precision": 12,
+          "codedPrecision": 12,
+          "seed": 112,
+          "encoderOptions": "-p LRCP -n 4 -SOP -r 2,1"
+        }
+      ]
+    }
+  ]
+}

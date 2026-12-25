@@ -39,6 +39,18 @@ final class J2KSIZValidationTests: XCTestCase {
         try await assertRefused(patching: [(.xtosiz, 4)]) { if case .invalidTileConfiguration = $0 { true } else { false } }
     }
 
+    /// A tile index past the grid gives the tile a negative extent.
+    func test_tileOutsideTheGrid_isRefused() async throws {
+        var bytes = [UInt8](try await J2KEncoder(encodingConfiguration: J2KEncodingConfiguration(
+            quality: 1, lossless: true, decompositionLevels: 1, tileSize: (width: 8, height: 8))).encode(
+                J2KImage(width: 16, height: 16, components: 1)))
+        let sot = try XCTUnwrap(bytes.indices.dropLast().first { bytes[$0] == 0xFF && bytes[$0 + 1] == 0x90 })
+        for tile: UInt8 in [4, 9, 255] {
+            bytes[sot + 5] = tile
+            await assertRefused(Data(bytes)) { if case .decodingError = $0 { true } else { false } }
+        }
+    }
+
     func test_zeroComponents_isRefused() async throws {
         var bytes = [UInt8](try await codestream())
         bytes[40] = 0

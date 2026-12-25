@@ -78,6 +78,70 @@ final class CodecFuzzCampaignTests: XCTestCase {
         }
     }
 
+    // MARK: - JPEG DC predictor (issue #3738)
+
+    /// A grayscale frame in which every block adds the largest difference of one DC category, so the predictor only
+    /// rises: one-bit codes for that category and for EOB, no restart interval, quantization by 65535. No mutation of a
+    /// short seed codestream reaches the block count that carries the sum past 2^31.
+    private static func risingDCFrame(category: Int, width: Int, height: Int, progressive: Bool) -> Data {
+        func segment(_ marker: UInt8, _ payload: [UInt8]) -> [UInt8] {
+            [0xFF, marker, UInt8((payload.count + 2) >> 8), UInt8((payload.count + 2) & 0xFF)] + payload
+        }
+        func oneCodeTable(_ selector: UInt8, symbol: UInt8) -> [UInt8] {
+            segment(0xC4, [selector, 1] + [UInt8](repeating: 0, count: 15) + [symbol])
+        }
+        let size = [UInt8(height >> 8), UInt8(height & 0xFF), UInt8(width >> 8), UInt8(width & 0xFF)]
+        var stream: [UInt8] = [0xFF, 0xD8]
+        stream += segment(0xDB, [0x10] + [UInt8](repeating: 0xFF, count: 128))
+        stream += segment(progressive ? 0xC2 : 0xC0, [8] + size + [1, 1, 0x11, 0])
+        stream += oneCodeTable(0x00, symbol: UInt8(category)) + oneCodeTable(0x10, symbol: 0x00)
+        stream += segment(0xDA, [1, 1, 0x00, 0, progressive ? 0 : 63, 0])
+        // Eight blocks always fill whole bytes.
+        let block = [0] + [Int](repeating: 1, count: category) + (progressive ? [] : [0])
+        let bits = [[Int]](repeating: block, count: 8).flatMap { $0 }
+        var eightBlocks: [UInt8] = []
+        for start in stride(from: 0, to: bits.count, by: 8) {
+            let byte = UInt8(bits[start..<(start + 8)].reduce(0) { $0 << 1 | $1 })
+            eightBlocks += byte == 0xFF ? [0xFF, 0x00] : [byte]
+        }
+        var data = Data(stream)
+        let blockCount = ((width + 7) / 8) * ((height + 7) / 8)
+        for _ in 0..<((blockCount + 7) / 8) { data.append(contentsOf: eightBlocks) }
+        data.append(contentsOf: [0xFF, 0xD9])
+        return data
+    }
+
+    /// Category 16 belongs to lossless scans only; its 65535 per block reach 2^31 at block 32769.
+    func test_jpegDCCategory16_isRefusedInSequentialAndProgressiveFrames() throws {
+        for (syntax, progressive) in [(DicomTransferSyntax.jpegBaseline, false), (.jpegFullProgression, true)] {
+            for size in [64, 1456] {
+                let jpeg = Self.risingDCFrame(category: 16, width: size, height: size, progressive: progressive)
+                let shape = Self.descriptor(syntax, precision: 8, width: size, height: size)
+                XCTAssertThrowsError(try DicomJPEGSwiftBackend.decodeSynchronously(jpeg, descriptor: shape), "\(syntax) \(size)") { error in
+                    guard case DicomJPEGSwiftBackendError.codestreamRejected(let reason) = error else { return XCTFail("\(syntax) \(size): \(error)") }
+                    XCTAssertTrue(reason.contains("category 16"), reason)
+                }
+            }
+        }
+    }
+
+    /// The categories the DCT processes do allow pass 2^31 too, with enough blocks: 65539 of category 15, 1049089 of
+    /// category 11. The predictor wraps, as libjpeg's does, and dequantization and the inverse DCT take what results.
+    /// The million blocks run in the progressive frame only, at 1/8: the sequential one takes half a minute in a debug
+    /// build and adds to its predictor in the same way at every category.
+    func test_jpegDCPredictorPast32Bits_doesNotStopTheDecoder() throws {
+        for (category, width, height, progressive, scales) in [(15, 2048, 2056, false, [1]), (15, 2048, 2056, true, [4, 8]),
+                                                               (11, 8192, 8200, true, [8])] {
+            let jpeg = Self.risingDCFrame(category: category, width: width, height: height, progressive: progressive)
+            let shape = Self.descriptor(progressive ? .jpegFullProgression : .jpegBaseline, precision: 8, width: width, height: height)
+            for scale in scales {
+                let frame = try DicomJPEGSwiftBackend.decodeSynchronously(jpeg, descriptor: shape, scale: scale)
+                XCTAssertEqual(frame.buffer.data.count, (width / scale) * (height / scale),
+                               "category \(category), progressive \(progressive), scale \(scale)")
+            }
+        }
+    }
+
     // MARK: - Campaign driver
 
     private func runCampaign(_ targets: [Target]) throws {
@@ -353,6 +417,8 @@ final class CodecFuzzCampaignTests: XCTestCase {
             backendTarget("jpegls-lossless-mono8", backend, descriptor(.jpegLSLossless, precision: 8)),
             backendTarget("jpegls-lossless-mono16", backend, descriptor(.jpegLSLossless, precision: 16)),
             backendTarget("jpegls-lossless-rgb8", backend, descriptor(.jpegLSLossless, precision: 8, components: 3)),
+            backendTarget("jpegls-lossless-line-rgb8", backend, descriptor(.jpegLSLossless, precision: 8, components: 3),
+                          intent: .jpegLS(options: DicomJPEGLSEncodingOptions(interleave: .line))),
             backendTarget("jpegls-near3-mono12", backend, descriptor(.jpegLSNearLossless, precision: 12), intent: .jpegLSNearLossless(near: 3)),
             jpegLSFixture("jls-mono12-lossless.jls"),
             jpegLSFixture("jls-mono8-near2.jls"),

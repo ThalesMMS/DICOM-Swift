@@ -50,7 +50,11 @@ struct DicomISO2022Codec {
 
     /// `escapesInAlphabeticGroup` lets a compatibility read decode a PN whose first group designates a repertoire,
     /// which validated reads refuse; every other rule still applies.
-    func decode(_ data: Data, vr: DicomVR, escapesInAlphabeticGroup: Bool = false) throws -> String {
+    /// `toleratesUnreturnedRepertoire` reads a value that reaches a delimiter or its end without returning to the
+    /// initial repertoire (PS3.5 6.1.2.5.3): the repertoire is reset there as if the escape had been written. A
+    /// delimiter byte inside a two-byte G0 repertoire is still read as part of a character (issue #3389).
+    func decode(_ data: Data, vr: DicomVR, escapesInAlphabeticGroup: Bool = false,
+                toleratesUnreturnedRepertoire: Bool = false) throws -> String {
         let bytes = Array(data)
         var index = 0
         var g0 = initialG0
@@ -70,7 +74,8 @@ struct DicomISO2022Codec {
             }
             let singleByte = g0.width == 1 || byte < 0x21 || byte >= 0x80
             if singleByte && Self.isBoundary(byte, vr: vr) {
-                guard isInitial(g0: g0, g1: g1), Self.isAllowedControl(byte, vr: vr) else {
+                guard toleratesUnreturnedRepertoire || isInitial(g0: g0, g1: g1),
+                      Self.isAllowedControl(byte, vr: vr) else {
                     throw Failure.invalidEncodedText
                 }
                 result.unicodeScalars.append(Unicode.Scalar(byte))
@@ -91,7 +96,7 @@ struct DicomISO2022Codec {
             result += text
             index += repertoire.width
         }
-        guard isInitial(g0: g0, g1: g1) else { throw Failure.invalidEncodedText }
+        guard toleratesUnreturnedRepertoire || isInitial(g0: g0, g1: g1) else { throw Failure.invalidEncodedText }
         return result
     }
 

@@ -115,6 +115,36 @@ final class DicomWebMultipartStreamParserTests: XCTestCase {
         }
     }
 
+    /// A small part and the start of one above the limit in the same block: the first is whole, and is kept.
+    func test_partsBeforeAFailureInTheSameBlock_reachTheSink() async throws {
+        struct Transport: DicomWebHTTPTransport {
+            let type: String
+            let body: Data
+            func send(_: DicomWebHTTPRequest) async throws -> DicomWebHTTPResponse { throw DicomWebError(kind: .invalidResponse) }
+            func stream(_: DicomWebHTTPRequest) async throws -> DicomWebHTTPStreamedResponse {
+                .init(statusCode: 200, headers: ["Content-Type": type], body: AsyncThrowingStream { [body] in
+                    $0.yield(body)
+                    $0.finish()
+                })
+            }
+        }
+        let part = "Content-Type: application/dicom\r\n\r\n"
+        let body = Data(("--b\r\n" + part + "one\r\n--b\r\n" + part + "a longer part\r\n--b--\r\n").utf8)
+        var configuration = DicomWebClientConfiguration(baseURL: try XCTUnwrap(URL(string: "https://pacs.example")))
+        configuration.multipartLimits.maximumPartBytes = 5
+        let client = DicomWebClient(configuration: configuration, transport: Transport(
+            type: "multipart/related; type=\"application/dicom\"; boundary=b", body: body))
+        let sink = DicomWebMemoryRetrieveSink()
+        do {
+            _ = try await client.retrieveStudy(studyInstanceUID: "2.25.1", sink: sink)
+            XCTFail("Expected the limit to end the response")
+        } catch DicomWebMultipartStreamError.limitExceeded(let name, _) {
+            XCTAssertEqual(name, "maximumPartBytes")
+        }
+        let parts = await sink.result()
+        XCTAssertEqual(parts.first?.body, Data("one".utf8))
+    }
+
     func test_partWithoutContentType_takesTheOuterTypeAndTransferSyntax() throws {
         let wire = Data(("--b\r\nContent-ID: <1>\r\n\r\none\r\n--b\r\ncontent-type: application/dicom\r\n\r\ntwo\r\n" +
             "--b\r\nContent-Type: application/dicom; transfer-syntax=1.2.840.10008.1.2.4.50\r\n\r\nthree\r\n" +

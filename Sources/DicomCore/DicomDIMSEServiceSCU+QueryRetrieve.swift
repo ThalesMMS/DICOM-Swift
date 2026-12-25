@@ -90,8 +90,9 @@ extension DicomDIMSEServiceSCU {
                     guard !payload.isCommand else {
                         throw DicomNetworkError.malformedCommandSet("Expected C-FIND identifier dataset.")
                     }
-                    matches.append(try DicomDataSetParser.dataSet(from: payload.data,
-                                                                  transferSyntax: transferSyntax))
+                    matches.append(try DicomDataSetParser.dataSet(from: payload.data, startingAt: 0,
+                                                                  transferSyntax: transferSyntax,
+                                                                  fallbackCharacterSet: fallbackCharacterSet))
                 }
                 progressPending(operation: operation, response: response, progress: progress)
                 continue
@@ -246,6 +247,7 @@ extension DicomDIMSEServiceSCU {
                     queryModelUIDs: [String] = DicomQueryRetrieveModelPreference.get,
                     priority: DicomDIMSEPriority = .medium,
                     encapsulatedStorageSOPClassUIDs: Set<String> = [],
+                    perSyntaxStorageSOPClassUIDs: Set<String> = [],
                     onInstance: (DicomRetrievedInstance) throws -> Void,
                     progress: ((DicomDIMSEProgress) -> Void)? = nil) throws -> DicomDIMSEOperationResult {
         return try performWithResilience(operation: .getRetrieve, progress: progress) { transport in
@@ -255,6 +257,7 @@ extension DicomDIMSEServiceSCU {
                     queryModelUIDs: queryModelUIDs,
                     priority: priority,
                     encapsulatedStorageSOPClassUIDs: encapsulatedStorageSOPClassUIDs,
+                    perSyntaxStorageSOPClassUIDs: perSyntaxStorageSOPClassUIDs,
                     using: transport,
                     onInstance: { instance in
                         if let sopInstanceUID = instance.sopInstanceUID,
@@ -290,6 +293,7 @@ extension DicomDIMSEServiceSCU {
                     queryModelUIDs: [String] = DicomQueryRetrieveModelPreference.get,
                     priority: DicomDIMSEPriority = .medium,
                     encapsulatedStorageSOPClassUIDs: Set<String> = [],
+                    perSyntaxStorageSOPClassUIDs: Set<String> = [],
                     using transport: DicomAssociationTransport,
                     onInstance: (DicomRetrievedInstance) throws -> Void,
                     progress: ((DicomDIMSEProgress) -> Void)? = nil) throws -> DicomDIMSEOperationResult {
@@ -302,6 +306,9 @@ extension DicomDIMSEServiceSCU {
         // second context in the encapsulated syntaxes, so a peer that picks
         // one syntax per context can still return a compressed object as
         // stored. Role selection stays one item per class.
+        // Issue #3383: a class in `perSyntaxStorageSOPClassUIDs`, which the
+        // caller knows the study to hold, gets one context per encapsulated
+        // syntax instead, so two compressed forms of it can both come back.
         let association = try openAssociation(
             for: operation,
             abstractSyntaxUIDs: queryModelUIDs + storageSOPClassUIDs,
@@ -309,6 +316,7 @@ extension DicomDIMSEServiceSCU {
                 DicomSCPSCURoleSelection.returnedStorage(sopClassUID: $0)
             },
             encapsulatedContextSOPClassUIDs: encapsulatedStorageSOPClassUIDs,
+            perSyntaxContextSOPClassUIDs: perSyntaxStorageSOPClassUIDs,
             using: transport,
             progress: progress
         )

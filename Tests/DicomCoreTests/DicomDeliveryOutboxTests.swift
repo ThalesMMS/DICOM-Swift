@@ -32,9 +32,28 @@ final class DicomDeliveryOutboxTests: XCTestCase {
                                            leaseSeconds: 10, statShare: 70)
         XCTAssertEqual(second.first?.idempotencyKey, "a")
         XCTAssertEqual(second.first?.attempts, 2)
-        try await store.settle(deliveryID: "a", leaseOwner: "old", settlement: .complete(.init(), retry: nil))
+        try await store.settle(deliveryID: "a", leaseOwner: "old", settlement: .complete(.init(), derived: []))
         let leased = try await store.fetch(states: [.leased])
         XCTAssertEqual(leased.count, 1)
+    }
+
+    func test_renewedLease_isDurableAndOnlyForItsOwner() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try DicomJSONLDeliveryOutbox(directory: directory)
+        let now = Date(timeIntervalSince1970: 1000)
+        try await store.enqueue([deliveryItem("a")])
+        _ = try await store.lease(max: 1, owner: "sender", now: now, leaseSeconds: 10, statShare: 70)
+        try await store.renewLease(deliveryID: "a", leaseOwner: "other", until: now.addingTimeInterval(90))
+        try await store.renewLease(deliveryID: "a", leaseOwner: "sender", until: now.addingTimeInterval(20))
+        let reopened = try DicomJSONLDeliveryOutbox(directory: directory)
+        try await reopened.releaseExpiredLeases(now: now.addingTimeInterval(19))
+        let leased = try await reopened.fetch(states: [.leased])
+        XCTAssertEqual(leased.first?.leaseUntil, now.addingTimeInterval(20))
+        try await reopened.releaseExpiredLeases(now: now.addingTimeInterval(20))
+        try await reopened.renewLease(deliveryID: "a", leaseOwner: "sender", until: now.addingTimeInterval(90))
+        let released = try await reopened.fetch(states: [.uncertain])
+        XCTAssertNil(try XCTUnwrap(released.first).leaseUntil)
     }
 
     func test_duplicateKeyAndBatchAtomicity() async throws {

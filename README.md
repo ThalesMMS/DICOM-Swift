@@ -87,7 +87,8 @@ conflict-aware merge, and RPLC/APND lineage operations.  These profiles are a
 checkable subset and are not a claim of full C-CDA conformance.  See
 `Tests/HL7v3CDATests/Fixtures/templates/manifest.json` for the template inventory and the
 `CDA_SDTC.xsd` oracle fixture set. `CDATransformer` maps ADT/ORU/ORM to CDA and back with a
-loss report, `CDAEncapsulation` wraps documents as Encapsulated CDA, and the optional
+loss report, `CDAStructuredReportTransformer` converts a report SR in the shape of TID 2000 to CDA and
+back with the same loss report, `CDAEncapsulation` wraps documents as Encapsulated CDA, and the optional
 `HL7v3Transport` product adds bounded SOAP/REST clients; see `DISTRIBUTION.md`.
 Document rendering includes nested sections and preserves spaces around inline narrative elements.
 The base profile accepts multiple record targets and optional, paired version identifiers.
@@ -130,12 +131,22 @@ highest stored numeric version, and arriving studies clear their pending referen
 - Little/Big Endian, Explicit/Implicit VR
 - Explicit-length and undefined-length SQ parsing, including nested items and strict delimiter diagnostics
 - Structurally bounded dataset parsing through `DicomDataSetParseLimits`; the default inclusive budget permits
-  64 nested sequences, 1,000,000 element headers, and 500,000 sequence items across one dataset tree, with
+  64 nested sequences, 4,000,000 element headers, and 2,000,000 sequence items across one dataset tree, with
   deterministic `DicomDataSetParseError` failures when a limit is exceeded
 - `DicomDataSetParser.read` adds strict VR/VM/encoding checks and bounded scalar recovery with owned UN bytes;
   `DCMDictionary(extendingWith:)` accepts public extensions without shadowing standard definitions, while
   `DicomPrivateDictionary` resolves creator/block/item scope. The 5,354 standard definitions (DICOM 2026e) are
   generated from a pinned, licensed DICOM 2024d source and an own PS3.6 2026e supplement; run `python3 Scripts/Dictionary/generate_dictionary.py --check` offline.
+- `DicomTerminology.standard` holds the PS3.16 2026e context groups (1,472 groups, 16,680 code rows: keyword, name,
+  extensibility, UID, codes and included groups) and Table L-1 (318 Body Part Examined values and their codes):
+  `codes(inContextGroup:)`, `contains(scheme:value:inContextGroup:)`, `meaning(scheme:value:)`,
+  `bodyPartCode(forBodyPartExamined:)` and `bodyPartExamined(scheme:value:)`. The tables are generated offline by
+  `python3 Scripts/Dictionary/generate_terminology.py --part16 /path/to/part16.xml` (`--check` to verify) from the
+  DocBook whose SHA-256 `Scripts/Dictionary/manifest.json` records; the DocBook is not in the repository. The SR
+  template validator reads the value set of every row that names a CID from these tables. The structure of the
+  PS3.16 templates is deliberately not generated: the Condition column is prose, so generated MC/UC rows would carry
+  no condition, and the hand-written TIDs stay the only structural source (decision and reasons in
+  [Structured Reporting](DISTRIBUTION.md)).
   The writer preserves all 34 standard VRs and rejects lossy text/numeric conversion. See
   [dataset fidelity](DISTRIBUTION.md) for tested syntax profiles and remaining qualification limits.
   Validated ISO 2022 conversion checks declared escapes, PN and item boundaries, and single-byte/Japanese/Korean/Chinese
@@ -261,7 +272,17 @@ highest stored numeric version, and arriving studies clear their pending referen
   (`DicomEnhancedImageTables`, curated conditions in `DicomEnhancedImageConditions`):
   modules, shared/per-frame functional group usage, macro content per frame, dimension
   coherence and frame geometry. SC, multi-frame SC, classic CT/MR/CR, the offered
-  Enhanced SR, Comprehensive SR and KOS SOP Classes, Enhanced CT/MR/XA, Segmentation, Parametric Map, the four Softcopy Presentation States, RT Dose/Structure Set/Plan, the fifteen waveform SOP Classes and the five encapsulated documents are the `qualifiedProfiles`; other SOP Classes keep the global
+  Enhanced SR, Comprehensive SR and KOS SOP Classes, Enhanced CT/MR/XA, Segmentation, Parametric Map, the four Softcopy Presentation States, RT Dose/Structure Set/Plan, the fifteen waveform SOP Classes and the five encapsulated documents are the `qualifiedProfiles`. The other storage SOP Classes of PS3.4 (182 in all, PS3.3/PS3.4 2026e) go through
+  `DicomGeneratedIODRules`: the IOD module tables and module attribute tables generated into
+  `Sources/DicomData/Resources/DicomIODTable.json` by `Scripts/IOD/generate_iod_tables.py` (`DicomIODTable`; inputs by
+  DocBook path, SHA-256 in `Scripts/IOD/manifest.json`, `--check` offline). Generated rules are structure and Types
+  only: the Types 1 and 2 of the modules with usage M, through unconditional macro inclusions and into the items of
+  the Sequences that are present. Modules with usage C or U, conditional inclusions, Types 1C/2C, Enumerated Values,
+  Functional Group Macros and IOD-specific prose are not evaluated and never fail. The report says so: one
+  `generatedModuleRule` limitation at SOP Class UID whose `detail` names the edition, the IOD and the modules
+  evaluated, and every finding of a generated rule names its table in `detail`, so the attributes layer of such an
+  instance is `failed` or `incomplete`, never `passed`. Hand-written rules stay in force wherever they exist and the
+  generated tables are not applied to the `qualifiedProfiles`. A SOP Class outside both keeps the global
   `moduleRuleUnavailable`. `DicomCodecWorkflowEngine.validateInstance` and
   `dicomtool validate --composed --fact name=yes|no` share it; codec
   validation/transcode reports carry the same evidence in `conformance`. `DicomNativePixelValidator` checks original native value lengths,
@@ -292,12 +313,16 @@ highest stored numeric version, and arriving studies clear their pending referen
   SC with patient position/orientation, plus bounded exact decimal basis and
   spacing checks. Non-unit bases, rounding and series geometry remain unqualified.
 - `DicomJPEGFrameValidator` compares actual SOF/SOS evidence with JPEG Baseline,
-  Extended and Lossless metadata, including precision, dimensions, component count
+  Extended and Lossless metadata and with the retired DCT syntaxes `.52` to `.56`
+  (SOF2, SOF9 and SOF10; successive approximation under Spectral Selection is a
+  profile mismatch), including precision, dimensions, component count
   and SV1 prediction across scans, DQT/DHT presence per scan and chroma sampling
   against `YBR_FULL_422`. `DicomJPEGFrameInspector` rejects malformed or incomplete
-  marker streams without decoding pixels; extended and lossless frames are then
-  decoded natively so their codestream layer passes, while baseline frames stay
-  delegated and unverified (`codestreamPayloadUnverified`). `DicomJPEGLSFrameValidator`
+  marker streams without decoding pixels; every frame is then decoded by the own
+  decoders (lossless, and the DCT backend for baseline, extended, progressive and
+  arithmetic frames, grayscale and colour), so a valid frame passes the codestream
+  layer and a damaged one is `invalidCodestream`. DICOMweb serves frames stored in
+  `.52` to `.56` as `image/jpeg`, like the other JPEG syntaxes. `DicomJPEGLSFrameValidator`
   (SOF55/LSE/SOS, NEAR 0 under `.80`) and `DicomJ2KFrameValidator` (SIZ/COD/QCD/CAP:
   dimensions, precision, sign, MCT against `YBR_RCT`/`YBR_ICT`, reversible coding under
   the lossless-only syntaxes, RPCL under `.202`, Part 15 capabilities under HTJ2K)
@@ -322,6 +347,8 @@ highest stored numeric version, and arriving studies clear their pending referen
   SOP profiles remain unqualified, and the application semantic model still has
   a separate limitation for by-reference content.
 - Secondary Capture snapshot dataset building and parsing with patient/study/series context and source image references
+- Dicomization of external images (`DicomDicomizedImage`): a baseline or extended sequential JPEG file kept as the one encapsulated Pixel Data fragment without recompression, single-frame and multi-frame (Grayscale Byte, Grayscale Word, True Color) Secondary Capture from 8/16-bit samples or any file ImageIO reads (TIFF pages become frames), and VL Photographic Image; `dicomtool image dicomize` is its command-line entry. Burned In Annotation is written `YES`, because the pixels are not inspected; a photograph is checked by the VL Image and Acquisition Context rules of `DicomInstanceValidator` (#3435). A photograph keeps its JPEG file only in a Photometric Interpretation PS3.3 C.8.12.1.1.1 lists: a color JPEG without chrominance subsampling would be YBR_FULL, so it is decoded to RGB and marked as lossy compressed before (#3438). `dicomtool image to-dicom` is the simpler command: it decodes the first page only and always writes one 8-bit RGB Secondary Capture
+- Digital Signature verification (`DicomDigitalSignatureVerifier.verify(part10:)`): each Digital Signatures Sequence item, at the top level or inside a Sequence Item, is checked against its signed Data Elements with the public key of its X.509 Certificate of Signer (RSA with a SHA-1, SHA-256, SHA-384 or SHA-512 MAC, through the platform Security framework; no added dependency). The result says whether the signature matches, does not match or cannot be checked, with the signer's subject, the certificate, the date and the signed tags. The certificate is not checked against any trusted authority. RIPEMD-160 and MD5 MACs, Pixel Data signed inside a Sequence Item, and signed Pixel Data of deflated or big endian objects are reported as unverifiable, with the reason as a `DicomDigitalSignatureUnverifiableReason` case whose `description` is the English wording (#3438); certificate chain, validity and revocation are not evaluated. There is no signing API and no Encrypted Attributes support, by decision (Isis #3430): the viewer verifies signatures and does not produce them
 - External inference builders for SR findings, SEG masks, GSPS graphic annotations, and derived images with source references and tracking identifiers
 - `DicomSegmentationBuilder.encodedDataSet(from:studyInstanceUID:seriesInstanceUID:sopInstanceUID:contentLabel:encoding:options:)`
   writes SEG Pixel Data natively, with the dataset deflated (`.1.99`), in RLE Lossless (`.5`) or with each frame
@@ -423,12 +450,16 @@ highest stored numeric version, and arriving studies clear their pending referen
 - Qualified ROI, resolution, and cumulative quality-layer decode for JPEG 2000 .90/.91 through `DicomDecodedFrameReader`, with explicit combination limits and cancellation
 - Sendable Data-backed decoded frames with explicit format, byte order, lifetime, stride, compatibility copying, and pull-based bounded multiframe iteration
 - Explicit-intent J2KSwift CPU encoding and shared DICOM transcoding for JPEG 2000 .90/.91 and HTJ2K .201-.203, with BOT/EOT encapsulation and deterministic lossy metadata
-- JPEG 2000 Part 2 multi-component `.92/.93` as Annex J component collections on the own codec (frames as components, one fragment per collection; T.801 marker codes, reversible dependency transformation; dependency, SERM and matrix decorrelation decoded), qualified against Kakadu 8.4.1 in both directions (`DISTRIBUTION.md`)
+- JPEG 2000 Part 2 multi-component `.92/.93` as Annex J component collections on the own codec (frames as components, one fragment per collection; T.801 marker codes, reversible dependency transformation; dependency, SERM and matrix decorrelation decoded), qualified against Kakadu 8.4.1 in both directions; wavelet-based collections (reversible 5-3 and irreversible 9-7 across the components) are decoded and checked against stored Kakadu codestreams, with the Kakadu run itself pending (`DISTRIBUTION.md`)
 - JPIP referenced pixel data for classic JPEG 2000 `.94/.95` and HTJ2K `.204/.205`, with a concrete HTTPS-first stateless transport for bounded cumulative `image/jp2`, `image/jph`, or `image/jphc` entities, exact origin allowlisting, asynchronous authorization, same-origin redirect policy, pull backpressure, and cancellation
 - PS3.18 DICOM JSON and PS3.19 Native DICOM Model XML codecs (`DicomJSONCodec`, `DicomNativeXMLCodec`) with lossless VR storage, textual DS/IS/SV/UV, explicit bulk-data references resolved only through an injected resolver with limits, DTD/entity refusal and nesting limits for XML, shared by the DICOMweb client/server and `dicomtool convert`; see `DISTRIBUTION.md`.
 - QIDO responses require `application/dicom+json` or compatibility `application/json`; 204 has no MIME requirement. Search pages expose `contentType`. The optional transfer-syntax checking sink validates File Meta even when the header matches; wildcard permits any concrete File Meta syntax. Generic retrieve/file sinks still support rendered and bulk representations. See `DISTRIBUTION.md` for the Isis object consumer policy.
 - DICOMweb helpers with an explicit conformance matrix: QIDO-RS study, series and instance search, WADO-RS metadata/instance/frame/rendered-frame retrieval, WADO-URI, STOW-RS multipart Part 10 storage, BulkDataURI retrieval through injected transport, optional bearer, Basic or JWT authentication injected into the server, limit/offset pagination, bounded frame/render budgets, and stable typed errors. The default URLSession transport binds every request to caller-task cancellation. Raw frame retrieval preserves qualified native or encapsulated representations; native grayscale and color frames render as PNG, JPEG, or GIF. Wire requests, multipart bodies, HTTP statuses, and DICOM JSON run against the same canonical corpus as Isis, with intentional differences declared in the fixture.
 - DIMSE helpers for tested C-ECHO SCU/SCP, C-FIND, C-GET, C-MOVE, C-STORE, Storage SCP, Storage Commitment, MPPS, and Basic Grayscale/Color Print workflows, including automatic color-first negotiation with grayscale fallback, explicit color refusal without conversion, RGB8 Color Image Box payloads, and optional Printer N-GET and N-EVENT-REPORT status handling, with negotiated incoming/outgoing PDU limits, per-instance C-GET delivery, separate C-STORE presentation contexts per proposed transfer syntax, typed presentation-context refusals, raw compressed dataset preservation in the Storage SCP, per-instance failure responses that keep the association alive, Specific Character Set decoding, caller-provided durable checkpoints before successful C-STORE/N-ACTION responses, reverse-role N-EVENT-REPORT delivery, TLS/user-identity configuration, persistent association pooling keyed by connection and presentation contexts, retries, cancellation, circuit breaker, progress, and audit hooks
+- `DicomProviderConformance`: checks a host runs against its own `DicomQueryProviding` and `DicomRetrieveProviding` back ends (C-FIND matching and responses, C-MOVE/C-GET instance sets and data set bytes) over synthetic instances; see `DISTRIBUTION.md`.
+- An application's own implementation identity: `DicomImplementationIdentity` (Implementation Class UID and Version Name) on `DicomDIMSEConnectionConfiguration.implementationIdentity` and `DicomStorageSCPConfiguration.implementationIdentity` for associations, and `DicomDataSetWriter.fileMetaImplementation` for the File Meta Information of written files, those of `DicomPart10Rewriter` and `DicomAnonymizer` included (PS3.10 7.1: the identity of the implementation that wrote the file, not of the one that wrote its source); the value is one per process and the toolkit's identity stays the default
+- DICOM TLS under the PS3.15 B.12 BCP 195 profile restricted to AEAD cipher suites with ECDHE key exchange, shared by DIMSE, audit syslog over TLS, LDAPS and the DICOMweb listener; `DicomTLSSession` reports the negotiated version, cipher suite and peer certificate chain. The synthetic certificates of the TLS tests (`Tests/DicomCoreTests/DicomTLSTestMaterial.swift`, and those of the MLLP and HL7 v3 transport tests, `Tests/HL7MLLPTests/MLLPTLSTestMaterial.swift` and `Tests/HL7v3TransportTests/HL7v3TLSTestMaterial.swift`) are regenerated offline by `Scripts/make_tls_test_material.sh [dicom|mllp|hl7v3]`: the CAs last twenty years and the server certificate 825 days, the most Apple's trust evaluation accepts
+- A listener ARTIM timer apart from the idle timeout (`DicomStorageSCPConfiguration.artimTimeout`), audit messages over syslog TCP, TLS or UDP (`DicomAuditSyslogTransport.datagram`), and `DicomNetworkAuditEvent.duration` on the outcome events of DIMSE operations
 - `DicomImageDisplayFormat` models every Image Display Format family (2010,0010) — `STANDARD\C,R`, the non-uniform `ROW`/`COL` bands (kept as bands, never coerced into a grid), `SLIDE`, `SUPERSLIDE`, and `CUSTOM\id` — with a strict, round-trip-safe parser (exact segment counts, no token silently dropped, checked capacity arithmetic) and typed image-box counts that bound print jobs before an association opens; `SLIDE`/`SUPERSLIDE`/`CUSTOM` capacities are printer-defined and stay unbounded
 - Automatic memory mapping for large files (>10MB)
 - Downsampling for fast thumbnail generation
@@ -618,7 +649,7 @@ Add to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.2.1")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "5.0.0")
 ]
 ```
 
@@ -849,7 +880,7 @@ See [USAGE_EXAMPLES.md](USAGE_EXAMPLES.md#type-safe-value-types-v2-apis) for det
 
 1. File -> Add Packages...
 2. Paste `https://github.com/ThalesMMS/DICOM-Swift.git`
-3. Select version `4.2.1` or later
+3. Select version `5.0.0` or later
 4. Add Package
 
 ### Via Package.swift
@@ -857,7 +888,7 @@ See [USAGE_EXAMPLES.md](USAGE_EXAMPLES.md#type-safe-value-types-v2-apis) for det
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.2.1")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "5.0.0")
 ],
 targets: [
     .target(
@@ -1408,7 +1439,7 @@ Add DicomSwiftUI to your SwiftUI project:
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "4.2.1")
+    .package(url: "https://github.com/ThalesMMS/DICOM-Swift.git", from: "5.0.0")
 ],
 targets: [
     .target(
@@ -1806,6 +1837,9 @@ DICOM-Swift/
 |   |-- DCMBinaryReader.swift     # Package-scoped primitive reader
 |   |-- DCMDictionary.swift       # Tag dictionary
 |   |-- Logging/                 # Private-message logging boundary
+|   |-- DicomIODTable.swift       # Generated PS3.3 IOD and module tables
+|   |-- DicomGeneratedIODRules.swift # Types 1/2 of mandatory modules from those tables
+|   |-- Resources/DicomIODTable.json # Generated by Scripts/IOD/generate_iod_tables.py
 |   `-- Resources/DCMDictionary-*.plist
 |-- Sources/DicomCodecs/
 |   `-- JPEGExtendedDecoder.swift # Own precision-preserving raw codec
@@ -1824,6 +1858,7 @@ DICOM-Swift/
 |   `-- DicomJPEGXLFrameCodec+Failure.swift # Typed unsupported, mismatch and malformed failures
 |-- Sources/DicomNetwork/
 |   |-- DicomDIMSENetwork.swift   # PDU, command and association contracts
+|   |-- DicomImplementationIdentity.swift # Implementation Class UID and Version Name an application announces
 |   `-- DicomUserIdentity.swift   # Association identity negotiation values
 |-- Sources/DicomCore/
 |   |-- DicomCoreExports.swift    # Compatibility imports for the smaller products
@@ -2034,10 +2069,10 @@ autoreleasepool {
 
 ### Known Limitations
 
-- Compressed and referenced transfer syntaxes: inspect `DicomTransferSyntaxRegistry.standard.compressedPixelSupportMatrix` for the explicit status of every compressed pixel syntax. JPEG Lossless, RLE, JPEG Extended 12-bit grayscale, and JPEG 2000 Part 2 (.92/.93, own Annex J codec in DicomJPEG2000) are `decoded` natively. JPEG Baseline, JPEG Extended <=8-bit, JPEG-LS, and JPEG 2000 are `delegated` to ImageIO, JLSwift, CharLS, J2KSwift, OpenJPEG, or `DicomJP3DVolumeDocument` with documented limits. JLSwift 0.9.1 is qualified for async JPEG-LS .80/.81 on aligned 8–16-bit grayscale and RGB8, defaults to the own DicomJPEGLS backend, and can be disabled with `DICOM_JLSWIFT_MODE=disabled`; lower-depth grayscale and >8-bit color remain typed exclusions. J2KSwift 11.0.2 is qualified for the two JPEG 2000 frame UIDs through the async reader, defaults to the own DicomJPEG2000 backend, and can be disabled with `DICOM_J2KSWIFT_MODE=disabled`. `DicomSeriesLoader` volume builds (series, Enhanced and classic multi-frame) decode .90/.91 and HTJ2K slices through that same async selection (issue #3050), so the full build equals the stream and needs no OpenJPEG runtime. The same .90/.91 path supports ROI, resolution and cumulative quality-layer requests, including the qualified combined profiles recorded in the partial-decode evidence. These operations consume a complete local codestream and are not JPIP or arbitrary-prefix streaming. HTJ2K .201–.203 decode uses the own qualified CPU backend; OpenJPEG is an optional fallback for other eligible profiles. Encoding is a separate CPU-only qualification: the async `DicomTranscoder` accepts reversible or explicit NEAR intent for JPEG-LS .80/.81 and explicit reversible or irreversible intent for JPEG 2000 .90/.91 and HTJ2K .201-.203; JPEG 2000 Part 2 .92/.93 uses the bounded multi-component profiles described by `DicomJ2KPart2Profile`; arbitrary Part 2 transforms are not implied. JPIP `.94/.95/.204/.205` uses the bounded stateless complete-entity profile documented in `DISTRIBUTION.md`; JPIP and video syntaxes are `streamed-only`, and Deflated Explicit VR Little Endian is dataset-level zlib compression.
+- Compressed and referenced transfer syntaxes: inspect `DicomTransferSyntaxRegistry.standard.compressedPixelSupportMatrix` for the explicit status of every compressed pixel syntax. JPEG Lossless, RLE, JPEG Extended 12-bit grayscale, the retired progressive JPEG syntaxes Spectral Selection (.53) and Full Progression (.55; SOF2 frames in the own DicomJPEG backend, decode only), the retired arithmetic-coded DCT syntaxes (.52, .54, .56; SOF9 and SOF10 frames in the same backend, decode only), the retired lossless arithmetic syntax (.58; SOF11 frames in the own DicomJPEG decoder, exact against the ISO/IEC 10918-1 reference codec, decode only), and JPEG 2000 Part 2 (.92/.93, own Annex J codec in DicomJPEG2000) are `decoded` natively. JPEG Baseline and JPEG Extended 8-bit frames are decoded by the same own DicomJPEG backend, exact against libjpeg-turbo; ImageIO decodes them only as the fallback when that backend is disabled (`DICOM_JPEGSWIFT_MODE=disabled`). The matrix still reports JPEG Baseline, JPEG-LS, and JPEG 2000 with the `delegated` status, because their decode goes through a selectable backend (the own DicomJPEG, DicomJPEGLS and DicomJPEG2000 codecs by default; ImageIO, CharLS, OpenJPEG, or `DicomJP3DVolumeDocument` as fallbacks) with documented limits. JLSwift 0.9.1 is qualified for async JPEG-LS .80/.81 on aligned 8–16-bit grayscale and RGB8, defaults to the own DicomJPEGLS backend, and can be disabled with `DICOM_JLSWIFT_MODE=disabled`; lower-depth grayscale and >8-bit color remain typed exclusions. J2KSwift 11.0.2 is qualified for the two JPEG 2000 frame UIDs through the async reader, defaults to the own DicomJPEG2000 backend, and can be disabled with `DICOM_J2KSWIFT_MODE=disabled`. `DicomSeriesLoader` volume builds (series, Enhanced and classic multi-frame) decode .90/.91 and HTJ2K slices through that same async selection (issue #3050), so the full build equals the stream and needs no OpenJPEG runtime. The same .90/.91 path supports ROI, resolution and cumulative quality-layer requests, including the qualified combined profiles recorded in the partial-decode evidence. These operations consume a complete local codestream and are not JPIP or arbitrary-prefix streaming. HTJ2K .201–.203 decode uses the own qualified CPU backend; OpenJPEG is an optional fallback for other eligible profiles. Encoding is a separate CPU-only qualification: the async `DicomTranscoder` accepts reversible or explicit NEAR intent for JPEG-LS .80/.81 and explicit reversible or irreversible intent for JPEG 2000 .90/.91 and HTJ2K .201-.203; JPEG 2000 Part 2 .92/.93 uses the bounded multi-component profiles described by `DicomJ2KPart2Profile`; arbitrary Part 2 transforms are not implied. JPIP `.94/.95/.204/.205` uses the bounded stateless complete-entity profile documented in `DISTRIBUTION.md`; the retired hierarchical JPEG syntaxes (.59-.66) are registered as `unsupported`, by decision (`DISTRIBUTION.md`); JPIP and video syntaxes are `streamed-only`, and Deflated Explicit VR Little Endian is dataset-level zlib compression.
 - The external Raster-Lab packages are absent from the production and test resolution graph. Selected JLISwift source is incorporated as DicomJPEG; the previous candidate DEFER review retains historical GDCM EOT-only evidence. Current JPEG support and refusals are documented in `DISTRIBUTION.md`. `DISTRIBUTION.md` records preserved Apache-2.0, libjxl and IJG materials and distinguishes the unknown original libjpeg port revision from the retained comparison snapshot.
-- JPEG XL UIDs .110/.111/.112 are decoded by the vendored DicomJPEGXL codec, preferred by default since its qualification against libjxl 0.12 (issue #3245; `DICOM_JXLSWIFT_MODE=disabled` rolls it back); the own Modular lossless routes cover Bits Stored 1–16 grayscale (signed through a Pixel Representation level shift), RGB8 (RGB of 9–16 bits is decoded to 16-bit RGB, never written; #3398), the DICOM ICC Profile embedded in the codestream, and byte-identical JPEG recompression (own reconstruction reader/writer for SOF0/SOF1/SOF2 Huffman JPEG, exact against the source and `djxl` in every direction, `.111` ↔ `.50`/`.51` without decoding for SOF0/SOF1 respectively; progressive SOF2 is refused under both UIDs), exact against libjxl in both directions; the own VarDCT decoder reads lossy `.112` streams (progressive DC/AC, resampling, noise, lossy Modular, custom quantisation) within one code of libjxl and lossy output is written only for an explicit `DicomEncodingIntent.jpegXL(options:)` distance with the derivation record; the 8/12/16-bit grayscale and RGB8 encoder meets size ≤ 1.25× cjxl and PSNR ≥ cjxl − 0.5 dB on the declared 68-case corpus at the same distance and effort 7 (`DISTRIBUTION.md`). The decoder meets the eight-case single-thread Release budget of ≤ 3× `djxl` (maximum 2.464×, process/PNM IO included for `djxl`), preserving all 68 decoded output hashes and DC/AC group cancellation. The `.111` bridge also meets its eight-case Release budget of ≤ 5× cjxl/djxl (maximum 4.727× to recompress and 2.925× to reconstruct), with 25/25 accepted JXL output hashes unchanged and exact JPEG reconstruction (`DISTRIBUTION.md`). The #2378 matrix cell `codec.jxl.vardct.excluded-profiles` lists tested refusals for patches/splines, nonzero AC in six DCT128/256 strategies, upsampled extra channels, custom geometry/opsin, standalone DC extraction, more than eight DC frames, lossy animation beyond its first image, blending and Modular XYB EPF; RGB above 8 bits stays outside the DICOM frame contract. Implicit DIMSE negotiation and sole clinical archive use remain excluded.
-- Color display conversion: inspect `DicomColorDisplayConversionMatrix.standard` separately from compressed pixel support. `displayRGBPixelBuffer(frame:)` converts supported MONOCHROME1, MONOCHROME2, RGB, PALETTE COLOR, YBR_FULL, and YBR_FULL_422 native frames to interleaved RGB8 display data. Unsupported YBR variants, alpha/extra samples, unsupported planar layouts, and unsupported bit depths throw `DicomColorConversionError.unsupportedColorPath` with photometric interpretation, samples per pixel, planar configuration, bits allocated, and transfer syntax context.
+- JPEG XL UIDs .110/.111/.112 are decoded by the vendored DicomJPEGXL codec, preferred by default since its qualification against libjxl 0.12 (issue #3245; `DICOM_JXLSWIFT_MODE=disabled` rolls it back); the own Modular lossless routes cover Bits Stored 1–16 grayscale (signed through a Pixel Representation level shift), RGB8 (RGB of 9–16 bits is decoded to 16-bit RGB, never written; #3398), the DICOM ICC Profile embedded in the codestream, and byte-identical JPEG recompression (own reconstruction reader/writer for SOF0/SOF1/SOF2 Huffman JPEG, exact against the source and `djxl` in every direction, `.111` ↔ `.50`/`.51` without decoding for SOF0/SOF1 respectively; progressive SOF2 is refused under both UIDs), exact against libjxl in both directions; the own VarDCT decoder reads lossy `.112` streams (progressive DC/AC, resampling, noise, lossy Modular, custom quantisation) within one code of libjxl and lossy output is written only for an explicit `DicomEncodingIntent.jpegXL(options:)` distance with the derivation record; the 8/12/16-bit grayscale and RGB8 encoder meets size ≤ 1.25× cjxl and PSNR ≥ cjxl − 0.5 dB on the declared 68-case corpus at the same distance and effort 7 (`DISTRIBUTION.md`). The decoder meets the eight-case single-thread Release budget of ≤ 3× `djxl` (maximum 2.464×, process/PNM IO included for `djxl`), preserving all 68 decoded output hashes and DC/AC group cancellation. The `.111` bridge also meets its eight-case Release budget of ≤ 5× cjxl/djxl (maximum 4.727× to recompress and 2.925× to reconstruct), with 25/25 accepted JXL output hashes unchanged and exact JPEG reconstruction (`DISTRIBUTION.md`). The #2378 matrix cell `codec.jxl.vardct.excluded-profiles` lists tested refusals for patches/splines, nonzero AC in six DCT128/256 strategies, upsampled extra channels, custom geometry/opsin, standalone DC extraction, more than eight DC frames, lossy animation beyond its first image, blending and Modular XYB EPF; RGB of 9–16 bits is decoded to 16-bit RGB in the DICOM frame path and never written (#3398): cjxl 0.13 lossless frames of 16 and 12 bits are read exactly under .110 and .112 and `djxl` reads the own codestreams as written, and a cjxl VarDCT RGB16 frame under .112 stays within two codes (of 65535) of `djxl`. Implicit DIMSE negotiation and sole clinical archive use remain excluded.
+- Color display conversion: inspect `DicomColorDisplayConversionMatrix.standard` separately from compressed pixel support. `displayRGBPixelBuffer(frame:)` converts supported MONOCHROME1, MONOCHROME2, RGB, PALETTE COLOR, YBR_FULL, and YBR_FULL_422 native frames to interleaved RGB8 display data. Unsupported YBR variants, alpha/extra samples, unsupported planar layouts, and unsupported bit depths throw `DicomColorConversionError.unsupportedColorPath` with photometric interpretation, samples per pixel, planar configuration, bits allocated, and transfer syntax context. `displayRGB8(decodedFrame:)` also applies a Supplemental Palette Color LUT (PS3.3 C.7.6.19; `DicomSupplementalPaletteColor.isDeclared(in:)`: MONOCHROME2 with Pixel Presentation COLOR or MIXED and palette tables): stored values from the palette's first mapped value up take their palette entry, the values below it the gray of the frame's own window. In a MIXED object a frame whose own Pixel Presentation, in its frame type functional group (per frame, else shared), is MONOCHROME is not converted (`DicomSupplementalPaletteColor.isDeclared(in:frameIndex:)`). `DicomDecodedFrameReader.metadata(forFrame:)` gives one frame's header metadata, functional groups included, without decoding it.
 - Dataset and file writing: inspect `DicomTransferSyntaxRegistry.standard.writeSupportMatrix` before writing. `DicomDataSetWriter` writes native and Deflated datasets, writes referenced JPIP metadata only when Pixel Data Provider URL is present, and preserves already encapsulated Pixel Data for compressed/video syntaxes. It does not recompress native pixels or decompress encapsulated payloads during reserialization; those attempts return stable `DicomDataSetWriterError` values before Part 10 output is generated.
 - Safe metadata rewrite: `DicomPart10Rewriter` accepts only recognized writable source transfer syntaxes and top-level non-structural edits. It recursively replaces exact UI values while preserving path order and multiplicity, SOP Class, file-meta implementation identity, and native or encapsulated Pixel Data bytes. Other element ordering, padding, and the Deflated zlib bitstream can be normalized by reserialization.
 - DICOMweb scope: inspect `DicomWebConformanceMatrix.packageDefault` before treating the package helpers as a production integration surface. `DicomWebClient` serializes tested QIDO-RS, WADO-RS, WADO-URI, STOW-RS, single/multiple frame, rendered-frame, and BulkDataURI requests through the configured transport. Its complete in-memory STOW body defaults to a 128 MiB `maximumSTOWRequestBodyBytes` budget; callers needing larger requests must opt up or supply a streaming transport. `DicomWebServer` is a test/demo server for QIDO study, series and instance search, WADO metadata/instance/frame/rendered-frame, WADO-URI, and STOW Part 10 payloads. Raw byte-aligned native frames are emitted Little Endian in one representation; supported encapsulated syntaxes are passed through as one part per frame. Rendering covers native grayscale and color pixels with optional `quality`, two-dimensional `viewport`, and center/width `window` parameters. One-bit native repacking, compressed/video rendering, crop annotations, UPS, JPIP proxying, authorization policy, audit logging, persistent storage, and zero-copy streaming remain caller-owned or unsupported. Configure `maximumFrameListLength`, `maximumFramesPerRequest`, `maximumFrameResponseBytes`, `maximumRenderedPixels`, and `maximumRenderedResponseBytes` for deployment-specific limits.
@@ -2338,4 +2373,5 @@ searches inside value bytes or rewrites payloads. Truncated, conflicting or
 ambiguous framing is rejected. Implicit VR and deflated datasets, non-Part-10 bodies, MIME root
 selection and arbitrary epilogues are outside this narrow compatibility profile.
 Existing multipart size/count budgets apply to original wire bytes and payloads;
-structural traversal also limits nesting to 64 and element headers to 1,000,000.
+structural traversal also limits nesting to 64, and element headers and sequence items to those of
+`DicomDataSetParseLimits.default`.

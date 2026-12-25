@@ -18,13 +18,16 @@ public struct DicomEnhancedMultiframeFunctionalGroups: Equatable, Sendable {
     public let frames: [DicomEnhancedFrame]
     public let dimensionOrganization: DicomEnhancedDimensionOrganization?
 
+    /// - Parameter storableFrameCount: The most frames the Pixel Data can hold. Declared frames past it that have no
+    ///   item in `perFrame` are left out of `frames`.
     public init(
         shared: DicomFrameFunctionalGroups?,
         perFrame: [DicomFrameFunctionalGroups],
         declaredFrameCount: Int,
-        dimensionOrganization: DicomEnhancedDimensionOrganization? = nil
+        dimensionOrganization: DicomEnhancedDimensionOrganization? = nil,
+        storableFrameCount: Int = .max
     ) {
-        let frameCount = max(declaredFrameCount, perFrame.count)
+        let frameCount = max(min(declaredFrameCount, storableFrameCount), perFrame.count)
         self.shared = shared
         self.perFrame = perFrame
         self.declaredFrameCount = declaredFrameCount
@@ -130,6 +133,9 @@ public struct DicomFrameFunctionalGroups: Equatable, Sendable {
     public let derivationImage: DicomDerivationImage?
     public let pixelValueTransformation: DicomPixelValueTransformation?
     public let frameVOI: DicomFrameVOI?
+    /// Imager Pixel Spacing (0018,1164) of the Frame Pixel Data Properties macro of an Enhanced XA or XRF image: the
+    /// row spacing, then the column spacing, at the detector.
+    public let imagerPixelSpacing: SIMD2<Double>?
 
     public init(
         frameContent: DicomFrameContent? = nil,
@@ -138,7 +144,8 @@ public struct DicomFrameFunctionalGroups: Equatable, Sendable {
         planeOrientation: DicomPlaneOrientation? = nil,
         derivationImage: DicomDerivationImage? = nil,
         pixelValueTransformation: DicomPixelValueTransformation? = nil,
-        frameVOI: DicomFrameVOI? = nil
+        frameVOI: DicomFrameVOI? = nil,
+        imagerPixelSpacing: SIMD2<Double>? = nil
     ) {
         self.frameContent = frameContent
         self.pixelMeasures = pixelMeasures
@@ -147,6 +154,7 @@ public struct DicomFrameFunctionalGroups: Equatable, Sendable {
         self.derivationImage = derivationImage
         self.pixelValueTransformation = pixelValueTransformation
         self.frameVOI = frameVOI
+        self.imagerPixelSpacing = imagerPixelSpacing
     }
 
     public func resolving(shared: DicomFrameFunctionalGroups?) -> DicomFrameFunctionalGroups {
@@ -157,7 +165,8 @@ public struct DicomFrameFunctionalGroups: Equatable, Sendable {
             planeOrientation: planeOrientation ?? shared?.planeOrientation,
             derivationImage: derivationImage ?? shared?.derivationImage,
             pixelValueTransformation: pixelValueTransformation ?? shared?.pixelValueTransformation,
-            frameVOI: frameVOI ?? shared?.frameVOI
+            frameVOI: frameVOI ?? shared?.frameVOI,
+            imagerPixelSpacing: imagerPixelSpacing ?? shared?.imagerPixelSpacing
         )
     }
 }
@@ -228,6 +237,7 @@ enum DicomEnhancedMultiframeParser {
         sharedItems: [DicomSequenceItem],
         perFrameItems: [DicomSequenceItem],
         declaredFrameCount: Int,
+        storableFrameCount: Int = .max,
         dimensionOrganizationItems: [DicomSequenceItem] = [],
         dimensionIndexItems: [DicomSequenceItem] = [],
         littleEndian: Bool = true
@@ -240,7 +250,8 @@ enum DicomEnhancedMultiframeParser {
             dimensionOrganization: dimensionOrganization(
                 organizationItems: dimensionOrganizationItems,
                 indexItems: dimensionIndexItems
-            )
+            ),
+            storableFrameCount: storableFrameCount
         )
     }
 
@@ -281,6 +292,11 @@ enum DicomEnhancedMultiframeParser {
                 .flatMap(pixelValueTransformation),
             frameVOI: dataSet.firstNestedDataSet(for: .frameVOILUTSequence).flatMap {
                 frameVOI(from: $0, littleEndian: littleEndian)
+            },
+            // Frame Pixel Data Properties Sequence
+            imagerPixelSpacing: dataSet.sequenceItems(for: 0x0028_9443).first.flatMap {
+                let spacing = $0.dataSet.decimalStrings(for: 0x0018_1164)
+                return spacing.count >= 2 ? SIMD2<Double>(spacing[0], spacing[1]) : nil
             }
         )
     }
@@ -311,14 +327,22 @@ enum DicomEnhancedMultiframeParser {
         return DicomFrameVOI(windows: windows, voiLUTs: voiLUTs, lutFunction: lutFunction)
     }
 
+    /// Whether the Pixel Value Transformation of a functional groups item has the Rescale Slope 0 that is read as 1.
+    static func declaresZeroRescaleSlope(_ item: DicomSequenceItem) -> Bool {
+        item.dataSet.firstNestedDataSet(for: .pixelValueTransformationSequence)?.decimalString(for: .rescaleSlope) == 0
+    }
+
     private static func pixelValueTransformation(from dataSet: DicomDataSet) -> DicomPixelValueTransformation? {
         let intercept = dataSet.decimalString(for: .rescaleIntercept)
         let slope = dataSet.decimalString(for: .rescaleSlope)
         guard intercept != nil || slope != nil else { return nil }
+        // A Rescale Slope of 0 maps every sample to the intercept; the classic object's is read as 1 too (issues #3053,
+        // #4444). The items of the data set keep the value.
+        let usableSlope = slope == 0 ? 1 : slope ?? 1
         let rescaleType = dataSet.string(for: .rescaleType)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return DicomPixelValueTransformation(
             rescaleIntercept: intercept ?? 0,
-            rescaleSlope: slope ?? 1,
+            rescaleSlope: usableSlope,
             rescaleType: rescaleType?.isEmpty == false ? rescaleType : nil
         )
     }

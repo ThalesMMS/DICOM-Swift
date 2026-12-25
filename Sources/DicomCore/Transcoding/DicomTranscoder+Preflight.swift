@@ -27,8 +27,12 @@ extension DicomTranscoder {
             route = try resolveExecutionRoute(
                 decoder: decoder, source: source, destination: destination, intent: intent, environment: environment
             )
+            _ = try Self.extractingOverlaysOfDecodedFrames(
+                in: Self.converting(decoder.dataSet, of: decoder, to: destination), of: decoder, to: destination)
         } catch {
-            return .unavailable((error as? LocalizedError)?.errorDescription ?? "\(error)")
+            var result = DicomTranscodePreflightResult.unavailable((error as? LocalizedError)?.errorDescription ?? "\(error)")
+            if case .unreadableOverlay? = error as? TranscodeError { result.isStoppedByOverlay = true }
+            return result
         }
 
         if !verifyDecodedPixels, route.requiresDecodedSource, source.registryEntry.needsPixelCodec {

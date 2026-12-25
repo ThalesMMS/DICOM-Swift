@@ -14,8 +14,13 @@ import simd
 extension DicomSeriesLoader {
     /// Assembles a classic multi-frame object of a SOP Class that `DicomSOPClassGeometry` covers into a volume. The
     /// frames stay in stored order, one frame step apart along the normal of the object's orientation (the identity
-    /// when it has none); every frame takes the top-level rescale. Grayscale 8/16-bit frames only.
-    public func loadClassicMultiframeVolume(at url: URL) throws -> DicomSeriesVolume {
+    /// when it has none), or against it when the geometry says so (issue #4080): the third orientation column is the
+    /// direction from one frame to the next. Every frame takes the top-level rescale. Grayscale 8/16-bit frames only.
+    ///
+    /// A Nuclear Medicine object must be a reconstruction (`DicomNuclearMedicineFrames`): projections and other images
+    /// that are not slices are refused, and so is a gated one of several phases, whose volumes are loaded one at a time.
+    /// - Parameter frameIndices: The frames to stack, in slice order, such as those of one phase; nil for the whole object.
+    public func loadClassicMultiframeVolume(at url: URL, frameIndices: [Int]? = nil) throws -> DicomSeriesVolume {
         let anyDecoder = try decoderFactory(url.path)
         let format = enhancedPixelFormat(from: anyDecoder)
         guard let decoder = anyDecoder as? DCMDecoder, format.numberOfFrames > 1,
@@ -28,7 +33,27 @@ extension DicomSeriesLoader {
         }
         let width = decoder.width
         let height = decoder.height
-        let frameCount = format.numberOfFrames
+        let storedFrameCount = format.numberOfFrames
+        let organization = DicomNuclearMedicineFrames(
+            dataSet: decoder.dataSet, sopClassUID: decoder.info(for: .sopClassUID), frameCount: storedFrameCount
+        )
+        let stack: [Int]?
+        switch organization {
+        case .notReconstructed, .unplacedPhases:
+            throw DicomSeriesLoaderError.unsupportedMultiframe(format)
+        case .phases(let phases):
+            // A gated object of one phase is one volume. Every phase of several has a slice at each position.
+            guard let frames = frameIndices ?? (phases.count == 1 ? phases[0] : nil) else {
+                throw DicomSeriesLoaderError.duplicateSlicePosition
+            }
+            stack = frames
+        case .slices, .undeclared, nil:
+            stack = frameIndices
+        }
+        if let stack, stack.isEmpty || !stack.allSatisfy((0..<storedFrameCount).contains) {
+            throw DicomSeriesLoaderError.unsupportedMultiframe(format)
+        }
+        let frameCount = stack?.count ?? storedFrameCount
         let (pixelsPerFrame, frameOverflow) = width.multipliedReportingOverflow(by: height)
         let (voxelCount, volumeOverflow) = pixelsPerFrame.multipliedReportingOverflow(by: frameCount)
         let (byteCount, byteOverflow) = voxelCount.multipliedReportingOverflow(by: MemoryLayout<Int16>.size)
@@ -54,7 +79,7 @@ extension DicomSeriesLoader {
                 return min(Int(declared), decoder.dicomData.count - offset)
             }
             guard !storedOverflow, storedBytesPerFrame > 0, let availablePixelBytes,
-                  frameCount <= availablePixelBytes / storedBytesPerFrame else {
+                  storedFrameCount <= availablePixelBytes / storedBytesPerFrame else {
                 throw DicomSeriesLoaderError.failedToDecode(url)
             }
         }
@@ -66,7 +91,7 @@ extension DicomSeriesLoader {
                 try checkLoadCancellation()
                 let decoded: DicomDecodedFrame
                 do {
-                    decoded = try reader.volumeFrame(at: frame)
+                    decoded = try reader.volumeFrame(at: stack?[frame] ?? frame)
                 } catch {
                     throw DicomSeriesLoaderError.failedToDecode(url)
                 }
@@ -79,6 +104,7 @@ extension DicomSeriesLoader {
 
         let row = geometry.orientation?.row ?? SIMD3(1, 0, 0)
         let column = geometry.orientation?.column ?? SIMD3(0, 1, 0)
+        let normal = simd_normalize(simd_cross(row, column))
         let rescale = decoder.rescaleParametersV2
         let window = windowCenterWidth(from: decoder)
         func text(_ tag: DicomTag) -> String? {
@@ -91,7 +117,7 @@ extension DicomSeriesLoader {
             height: height,
             depth: frameCount,
             spacing: geometry.spacing,
-            orientation: simd_double3x3(columns: (row, column, simd_normalize(simd_cross(row, column)))),
+            orientation: simd_double3x3(columns: (row, column, geometry.stacksAgainstNormal ? -normal : normal)),
             origin: geometry.origin ?? .zero,
             rescaleSlope: rescale.slope,
             rescaleIntercept: rescale.intercept,
@@ -110,7 +136,8 @@ extension DicomSeriesLoader {
                                           count: frameCount),
             units: text(.units),
             geometryProvenance: DicomSeriesVolumeGeometryProvenance(
-                sliceOrdering: .storedFrames, sliceSpacingSource: geometry.frameStepSource,
+                sliceOrdering: organization == .undeclared ? .undeclaredFrames : .storedFrames,
+                sliceSpacingSource: geometry.frameStepSource,
                 isInPlaneSpacingCalibrated: geometry.isInPlaneSpacingCalibrated,
                 hasDeclaredOrientation: geometry.orientation != nil
             )

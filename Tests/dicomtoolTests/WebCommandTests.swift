@@ -206,6 +206,12 @@ final class WebCommandTests: XCTestCase {
         XCTAssertEqual(parameters.fuzzyMatching, true)
         XCTAssertEqual(parameters.offset, 20)
         XCTAssertTrue(command.allPages)
+        XCTAssertNil(parameters.emptyValueMatching)
+        XCTAssertNil(parameters.multipleValueMatching)
+        let matching = try WebCommand.Qido.parse(["--url", "https://pacs.example.com/dicom-web", "--key", "ModalitiesInStudy=CT,MR",
+            "--empty-value-matching", "--multiple-value-matching"]).parameters()
+        XCTAssertEqual(try matching.queryItems().map { "\($0.name)=\($0.value ?? "")" },
+                       ["ModalitiesInStudy=CT,MR", "emptyvaluematching=true", "multiplevaluematching=true", "includefield=all"])
     }
 
     func test_serve_independentPythonClientAndDurableStore() async throws {

@@ -42,18 +42,21 @@ public struct DicomSRSupportMatrix: Equatable, Sendable {
     /// Whether Current Requested Procedure Evidence and content IMAGE references are supported.
     public let supportsEvidenceReferences: Bool
 
-    /// Default DicomCore semantic scope: Comprehensive/Enhanced SR TID 1500 and KOS references.
+    /// Default DicomCore semantic scope: Comprehensive/Enhanced SR TID 1500, Basic Text/Enhanced/Comprehensive SR
+    /// TID 2000 reports and KOS references.
     public static let standard = DicomSRSupportMatrix(
         supportedSOPClassUIDs: [
+            DicomSRDocument.basicTextSRStorageSOPClassUID,
             DicomSRDocument.enhancedSRStorageSOPClassUID,
             DicomSRDocument.comprehensiveSRStorageSOPClassUID,
             DicomSRDocument.comprehensive3DSRStorageSOPClassUID,
             DicomSRDocument.keyObjectSelectionDocumentStorageSOPClassUID
         ],
         supportedTemplateIdentifiersBySOPClassUID: [
-            DicomSRDocument.enhancedSRStorageSOPClassUID: ["1500"],
-            DicomSRDocument.comprehensiveSRStorageSOPClassUID: ["1500"],
-            DicomSRDocument.comprehensive3DSRStorageSOPClassUID: ["1500"],
+            DicomSRDocument.basicTextSRStorageSOPClassUID: ["2000"],
+            DicomSRDocument.enhancedSRStorageSOPClassUID: ["1500", "2000"],
+            DicomSRDocument.comprehensiveSRStorageSOPClassUID: ["1500", "2000"],
+            DicomSRDocument.comprehensive3DSRStorageSOPClassUID: ["1500", "2000"],
             DicomSRDocument.keyObjectSelectionDocumentStorageSOPClassUID: ["2010"]
         ],
         supportedValueTypes: [
@@ -70,8 +73,11 @@ public struct DicomSRSupportMatrix: Equatable, Sendable {
             "TIME",
             "PNAME"
         ],
+        // A.35.1.3.1.1: Basic Text SR holds no NUM, SCOORD or TCOORD.
         supportedValueTypesBySOPClassUID: Dictionary(uniqueKeysWithValues:
-            DicomSRProfileConstraints.allCases.map { ($0.sopClassUID, $0.valueTypes) }),
+            DicomSRProfileConstraints.allCases.map { ($0.sopClassUID, $0.valueTypes) }
+            + [(DicomSRDocument.basicTextSRStorageSOPClassUID,
+                Set(["TEXT", "CODE", "DATETIME", "DATE", "TIME", "UIDREF", "PNAME", "COMPOSITE", "IMAGE", "WAVEFORM", "CONTAINER"]))]),
         supportedRelationshipTypes: [
             "CONTAINS",
             "HAS OBS CONTEXT",
@@ -331,7 +337,10 @@ public enum DicomSRSemanticValidator {
             errors.append(.unsupportedRootValueType(document.root.valueType))
         }
 
-        if sopClassUID == DicomSRDocument.comprehensiveSRStorageSOPClassUID ||
+        // TID 2000 takes its title from a report title context group, so only its presence is checked.
+        if document.templateIdentifier == "2000" {
+            if document.root.conceptName == nil { errors.append(.missingConceptName(path: "root")) }
+        } else if sopClassUID == DicomSRDocument.comprehensiveSRStorageSOPClassUID ||
             sopClassUID == DicomSRDocument.enhancedSRStorageSOPClassUID ||
             sopClassUID == DicomSRDocument.comprehensive3DSRStorageSOPClassUID {
             validateExpectedRootConcept(

@@ -78,8 +78,10 @@ private extension DicomJPIPHTTPTransport {
         private let configuration: DicomJPIPTransportConfiguration
         private let httpClient: any DicomJPIPHTTPClient
         private let authorizationProvider: (any DicomJPIPAuthorizationProviding)?
-        private var layerIndices: [Int]?
+        /// The last layer of each request, nil for one without a limit.
+        private var layerIndices: [Int?]?
         private var position = 0
+        private var hasWholeCodestream = false
         private var totalBytes = 0
         private var isCancelled = false
         private var cache: DicomJPIPDatabinCache
@@ -104,6 +106,7 @@ private extension DicomJPIPHTTPTransport {
             let indices = try resolvedLayerIndices()
             guard position < indices.count else { return nil }
             let layerIndex = indices[position]
+            if layerIndex == nil, hasWholeCodestream { return nil }
             let urlRequest = try await makeURLRequest(layerIndex: layerIndex)
             let response: DicomJPIPHTTPResponse
             if request.streamMode != .completeEntity, let streaming = httpClient as? any DicomJPIPStreamingHTTPClient {
@@ -133,9 +136,12 @@ private extension DicomJPIPHTTPTransport {
                 response = try await httpClient.response(for: urlRequest, maximumBytes: responseBudget,
                     resourceTimeout: configuration.resourceTimeout, redirectPolicy: configuration.redirectPolicy)
             }
+            if let session = request.session, let header = response.header(named: "JPIP-cnew") {
+                await session.opened(channelHeader: header) { cid in try await self.close(channelID: cid) }
+            }
             try Task.checkCancellation()
             guard !isCancelled else { throw CancellationError() }
-            try validate(response)
+            try validate(response, limitsLayers: layerIndex != nil)
 
             let (updatedTotalBytes, overflowedTotalBytes) = totalBytes.addingReportingOverflow(response.body.count)
             guard !overflowedTotalBytes, updatedTotalBytes <= configuration.maximumTotalBytes else {
@@ -171,7 +177,7 @@ private extension DicomJPIPHTTPTransport {
                     let repairRequest = try await makeURLRequest(layerIndex: layerIndex, statelessRepair: true)
                     let repair = try await httpClient.response(for: repairRequest, maximumBytes: responseBudget,
                         resourceTimeout: configuration.resourceTimeout, redirectPolicy: configuration.redirectPolicy)
-                    try validate(repair)
+                    try validate(repair, limitsLayers: layerIndex != nil)
                     guard repair.body.count <= configuration.maximumTotalBytes - totalBytes else {
                         throw DicomJPIPTransportError.totalResponseTooLarge(limit: configuration.maximumTotalBytes)
                     }
@@ -191,6 +197,7 @@ private extension DicomJPIPHTTPTransport {
                 data = reconstruction.data
                 reconstructionInfo = reconstruction.info
                 isFinal = parser.endOfResponse?.windowDone == true && reconstruction.info.completeness == .full
+                hasWholeCodestream = isFinal
             }
             let quality: DicomProgressiveUpdateQuality = if position == 0 && !isFinal {
                 .preview
@@ -201,7 +208,7 @@ private extension DicomJPIPHTTPTransport {
             }
             let payload = DicomJPIPLayerPayload(
                 layer: DicomProgressiveLayer(
-                    index: layerIndex,
+                    index: layerIndex ?? (reconstructionInfo.map { $0.codestreamLayers - 1 } ?? position),
                     totalLayerCount: indices.count,
                     quality: quality,
                     byteRange: 0..<data.count,
@@ -223,7 +230,7 @@ private extension DicomJPIPHTTPTransport {
             return messages.first(where: { $0.classID != 8 })?.codestream ?? cache.activeCodestream
         }
 
-        private func resolvedLayerIndices() throws -> [Int] {
+        private func resolvedLayerIndices() throws -> [Int?] {
             if let layerIndices { return layerIndices }
             let range = request.requestedLayerRange ?? request.window?.layers.map { ($0 - 1)..<$0 } ?? 0..<configuration.defaultLayerCount
             guard !range.isEmpty, range.lowerBound >= 0 else {
@@ -236,7 +243,7 @@ private extension DicomJPIPHTTPTransport {
                     requested: range.upperBound
                 )
             }
-            let resolved = Array(range)
+            let resolved: [Int?] = Array(range) + (request.includesRemainingLayers ? [nil] : [])
             layerIndices = resolved
             return resolved
         }
@@ -260,7 +267,7 @@ private extension DicomJPIPHTTPTransport {
             }
         }
 
-        private func makeURLRequest(layerIndex: Int, closing: Bool = false, statelessRepair: Bool = false) async throws -> URLRequest {
+        private func makeURLRequest(layerIndex: Int?, closing: Bool = false, statelessRepair: Bool = false) async throws -> URLRequest {
             guard closing || responseBudget > 0 else {
                 throw DicomJPIPTransportError.totalResponseTooLarge(limit: configuration.maximumTotalBytes)
             }
@@ -289,14 +296,15 @@ private extension DicomJPIPHTTPTransport {
             if let conflict = originalItems.first(where: { managedNames.contains($0.name.lowercased()) }) {
                 throw DicomJPIPTransportError.conflictingQueryParameter(conflict.name)
             }
-            let (layerNumber, overflowedLayerNumber) = layerIndex.addingReportingOverflow(1)
-            guard !overflowedLayerNumber else {
-                throw DicomJPIPTransportError.invalidLayerRange
+            var appendedItems: [URLQueryItem] = []
+            if let layerIndex {
+                let (layerNumber, overflowedLayerNumber) = layerIndex.addingReportingOverflow(1)
+                guard !overflowedLayerNumber else {
+                    throw DicomJPIPTransportError.invalidLayerRange
+                }
+                appendedItems.append(URLQueryItem(name: "layers", value: String(layerNumber)))
             }
-            var appendedItems = [
-                URLQueryItem(name: "layers", value: String(layerNumber)),
-                URLQueryItem(name: "len", value: String(responseBudget))
-            ]
+            appendedItems.append(URLQueryItem(name: "len", value: String(responseBudget)))
             appendedItems += request.window?.queryItems ?? []
             if let model = request.cacheModel {
                 guard model.need == nil || request.session?.usesHTTPChannel != true else {
@@ -378,7 +386,7 @@ private extension DicomJPIPHTTPTransport {
             return urlRequest
         }
 
-        private func validate(_ response: DicomJPIPHTTPResponse) throws {
+        private func validate(_ response: DicomJPIPHTTPResponse, limitsLayers: Bool) throws {
             switch response.statusCode {
             case 200..<300:
                 break
@@ -405,7 +413,7 @@ private extension DicomJPIPHTTPTransport {
                 guard let layers = Int(layersHeader.trimmingCharacters(in: .whitespacesAndNewlines)), layers > 0 else {
                     throw DicomJPIPTransportError.invalidResponseHeader("JPIP-layers")
                 }
-                guard layers <= configuration.maximumLayerCount else {
+                guard !limitsLayers || layers <= configuration.maximumLayerCount else {
                     throw DicomJPIPTransportError.layerLimitExceeded(
                         limit: configuration.maximumLayerCount,
                         requested: layers

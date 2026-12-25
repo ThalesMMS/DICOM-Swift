@@ -48,6 +48,19 @@ final class DicomIngestCoordinatorTests: XCTestCase {
         XCTAssertEqual(records.count, 2)
     }
 
+    /// The host's catalog knows the object, no receipt does: the arrival never takes the place of the original.
+    func test_ingestConflict_withoutAReceiptOfTheOriginal_goesToConflicts() async throws {
+        let fixture = try IngestFixture()
+        defer { fixture.clean() }
+        let bytes = try ingestBytes()
+        let kept = try await fixture.coordinator.ingestConflict(part10Data: bytes)
+        XCTAssertTrue(kept.record.isConflict)
+        XCTAssertEqual(kept.record.path.deletingLastPathComponent().lastPathComponent, ".conflicts")
+        try assertIngestObject(kept.record, bytes: bytes)
+        let again = try await fixture.coordinator.ingestConflict(part10Data: bytes)
+        XCTAssertEqual(again.record, kept.record)
+    }
+
     func test_existingUnregisteredName_isPreserved() async throws {
         let fixture = try IngestFixture()
         defer { fixture.clean() }

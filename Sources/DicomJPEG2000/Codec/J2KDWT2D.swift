@@ -990,6 +990,8 @@ extension J2KDWT2D {
     ///   - hl: High-low subband.
     ///   - hh: High-high subband.
     ///   - boundaryExtension: How to handle signal boundaries.
+    ///   - originX: Horizontal coordinate of the first reconstructed sample, whose parity orders the bands.
+    ///   - originY: Vertical coordinate of the first reconstructed sample.
     /// - Returns: Reconstructed 2D image.
     /// - Throws: ``J2KError/invalidParameter(_:)`` if subbands have incompatible sizes.
     public static func inverseTransform97(
@@ -997,10 +999,12 @@ extension J2KDWT2D {
         lh: [[Double]],
         hl: [[Double]],
         hh: [[Double]],
-        boundaryExtension: J2KDWT1D.BoundaryExtension = .symmetric
+        boundaryExtension: J2KDWT1D.BoundaryExtension = .symmetric,
+        originX: Int = 0,
+        originY: Int = 0
     ) throws -> [[Double]] {
-        // Validate inputs (same validation as integer version)
-        guard !ll.isEmpty else {
+        // Validate inputs (same validation as integer version). One row at an odd coordinate is all highpass.
+        guard !ll.isEmpty || (originY & 1 == 1 && !lh.isEmpty) else {
             throw J2KError.invalidParameter("LL subband cannot be empty")
         }
         // Handle edge tiles where subbands may be empty (tile dimension=1 in some direction)
@@ -1009,11 +1013,11 @@ extension J2KDWT2D {
         }
 
         let llHeight = ll.count
-        let llWidth = ll[0].count
+        let llWidth = ll.first?.count ?? lh[0].count
         let lhHeight = lh.count
         let lhWidth = lh.isEmpty ? 0 : lh[0].count
         let hlHeight = hl.count
-        let hlWidth = hl.isEmpty ? 0 : hl[0].count
+        let hlWidth = hl.first?.count ?? hh.first?.count ?? 0
         let hhHeight = hh.count
         let hhWidth = hh.isEmpty ? 0 : hh[0].count
 
@@ -1068,21 +1072,19 @@ extension J2KDWT2D {
         }
 
         // Reconstruct low-frequency columns (LL + LH → vertical IDWT)
-        var columnInversed = [[Double]]()
+        var columnInversed = Array(repeating: [Double](), count: llHeight + lhHeight)
+        for i in 0..<columnInversed.count {
+            columnInversed[i].reserveCapacity(llWidth + hlWidth)
+        }
         for col in 0..<llWidth {
             let highpassCol: [Double] = col < transposedLH.count ? transposedLH[col] : []
             let reconstructedColumn = try J2KDWT1D.inverseTransform97(
                 lowpass: transposedLL[col],
                 highpass: highpassCol,
-                boundaryExtension: boundaryExtension
+                boundaryExtension: boundaryExtension,
+                origin: originY
             )
 
-            if columnInversed.isEmpty {
-                columnInversed = Array(repeating: [Double](), count: reconstructedColumn.count)
-                for i in 0..<columnInversed.count {
-                    columnInversed[i].reserveCapacity(llWidth + hlWidth)
-                }
-            }
             for i in 0..<reconstructedColumn.count {
                 columnInversed[i].append(reconstructedColumn[i])
             }
@@ -1095,7 +1097,8 @@ extension J2KDWT2D {
             let reconstructedColumn = try J2KDWT1D.inverseTransform97(
                 lowpass: transposedHL[col],
                 highpass: highpassCol,
-                boundaryExtension: boundaryExtension
+                boundaryExtension: boundaryExtension,
+                origin: originY
             )
 
             for i in 0..<reconstructedColumn.count {
@@ -1115,7 +1118,8 @@ extension J2KDWT2D {
             let reconstructedRow = try J2KDWT1D.inverseTransform97(
                 lowpass: lowpass,
                 highpass: highpass,
-                boundaryExtension: boundaryExtension
+                boundaryExtension: boundaryExtension,
+                origin: originX
             )
 
             result.append(reconstructedRow)

@@ -23,7 +23,10 @@ sets before writing. The operation never decodes pixels and never changes the
 video codec. PS3.5 8.2.5 leaves the MPEG-2 container unconstrained, so an MPEG-2
 Program Stream (pack header `00 00 01 BA`) or bare PES packets are first reduced
 to the first video elementary stream; audio, padding and private streams are
-dropped.
+dropped. A transport stream with 188-, 192- or 204-byte packets is recognized
+too: MPEG-2 keeps its 188-byte packets unchanged, and H.264 and H.265 are read
+out of it first. Missing, damaged or scrambled packets throw
+``DicomVideoRemuxError/malformedTransportStream(codec:)``.
 
 H.264 B-slices are supported in a qualified subset: progressive Main or High
 profile, 8-bit 4:2:0, picture-order-count type 0, one slice per picture, and

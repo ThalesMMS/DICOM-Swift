@@ -127,6 +127,105 @@ final class DicomBackupCopierVerifierTests: XCTestCase {
         XCTAssertThrowsError(try evidence.recordVerified(report: report))
     }
 
+    /// The Finder, Windows or a NAS adds these to a folder someone opens. They used to fail an intact backup.
+    @MainActor
+    func test_systemMetadataAtTheDestination_isNeitherUnexpectedNorRead() async throws {
+        let fixture = try BackupFixture()
+        defer { fixture.cleanup() }
+        _ = try await fixture.copy()
+        let metadata = [".DS_Store", "._object0.dcm", ".localized", "Thumbs.db", "desktop.ini",
+                        ".Spotlight-V100/store", ".fseventsd/log", ".Trashes/501", "@eaDir/index.db"]
+        for name in metadata {
+            let file = fixture.destination.root.appendingPathComponent(name)
+            try fixture.fs.createDirectory(file.deletingLastPathComponent())
+            try Data("metadata".utf8).write(to: file)
+        }
+        let fileSystem = ReadCountingFileSystem()
+        let destination = DicomLocalDiskProvider(id: "destination", root: fixture.destination.root, fileSystem: fileSystem)
+
+        let report = try await DicomBackupVerifier().verify(inventory: fixture.inventory, at: destination,
+            scratch: fixture.root.appendingPathComponent("scratch"))
+
+        XCTAssertEqual(report.status, .verified)
+        XCTAssertEqual(report.unexpected, [])
+        XCTAssertTrue(fileSystem.readNames.contains("object0.dcm"))
+        let metadataNames = Set(metadata.map { URL(fileURLWithPath: $0).lastPathComponent })
+        XCTAssertTrue(metadataNames.isDisjoint(with: fileSystem.readNames), "\(fileSystem.readNames)")
+
+        try Data("extra".utf8).write(to: fixture.destination.root.appendingPathComponent(".hidden"))
+        let failed = try await fixture.verify()
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.unexpected, [".hidden"], "only the known names are skipped")
+    }
+
+    /// On a network volume every read of the content is a transfer.
+    @MainActor
+    func test_verification_readsEachObjectOnceAtTheDestination() async throws {
+        let fixture = try BackupFixture()
+        defer { fixture.cleanup() }
+        _ = try await fixture.copy()
+        let root = fixture.destination.root
+        try Data("extra".utf8).write(to: root.appendingPathComponent("extra"))
+        let providers: [(ReadCountingFileSystem) -> any DicomStorageProvider] = [
+            { DicomLocalDiskProvider(id: "disk", root: root, fileSystem: $0) },
+            { DicomNetworkVolumeProvider(id: "network", root: root, fileSystem: $0) },
+            { DicomObjectStoreProvider(id: "objects", store: DicomDirectoryObjectStore(root: root, fileSystem: $0)) }
+        ]
+        for makeProvider in providers {
+            let fileSystem = ReadCountingFileSystem()
+            let provider = makeProvider(fileSystem)
+            let report = try await DicomBackupVerifier().verify(inventory: fixture.inventory, at: provider,
+                scratch: fixture.root.appendingPathComponent("scratch"))
+            XCTAssertEqual(report.verifiedObjects, 2, provider.id)
+            XCTAssertEqual(report.unexpected, ["extra"], provider.id)
+            // The copies in the scratch folder are read too, under other names.
+            let stored = Set(try fixture.fs.contentsOf(root).map(\.lastPathComponent))
+            XCTAssertEqual(fileSystem.readNames.filter { stored.contains($0) }.sorted(),
+                           ["inventory.json", "object0.dcm", "object1.dcm"], provider.id)
+        }
+    }
+
+    @MainActor
+    func test_providerLostForAMoment_endsTheVerificationInsteadOfCondemningTheObject() async throws {
+        let fixture = try BackupFixture()
+        defer { fixture.cleanup() }
+        _ = try await fixture.copy()
+        let destination = DicomLocalDiskProvider(id: "destination", root: fixture.destination.root,
+            fileSystem: MomentaryOutageFileSystem(root: fixture.destination.root))
+        await storageError(.unreachable("destination")) {
+            _ = try await DicomBackupVerifier().verify(inventory: fixture.inventory, at: destination,
+                scratch: fixture.root.appendingPathComponent("scratch"))
+        }
+    }
+
+    /// A bad sector at the destination, or no space left in the scratch folder, with the provider still there.
+    @MainActor
+    func test_objectThatCannotBeReadOrWritten_endsTheVerificationInsteadOfCondemningTheObject() async throws {
+        let fixture = try BackupFixture()
+        defer { fixture.cleanup() }
+        _ = try await fixture.copy()
+        let root = fixture.destination.root
+        let providers: [(FailingCopyFileSystem) -> any DicomStorageProvider] = [
+            { DicomLocalDiskProvider(id: "disk", root: root, fileSystem: $0) },
+            { DicomObjectStoreProvider(id: "objects", store: DicomDirectoryObjectStore(root: root, fileSystem: $0)) }
+        ]
+        for makeProvider in providers {
+            for fileSystem in [FailingCopyFileSystem(unreadable: "object1.dcm"), FailingCopyFileSystem(isFull: true)] {
+                let provider = makeProvider(fileSystem)
+                do {
+                    let report = try await DicomBackupVerifier().verify(inventory: fixture.inventory, at: provider,
+                        scratch: fixture.root.appendingPathComponent("scratch"))
+                    XCTFail("\(provider.id): \(report.mismatched)")
+                } catch {
+                    guard case .io = error as? DicomStorageProviderError else {
+                        XCTFail("\(provider.id): \(error)")
+                        continue
+                    }
+                }
+            }
+        }
+    }
+
     @MainActor
     func test_missingInventory_verificationFails() async throws {
         let fixture = try BackupFixture()
@@ -210,6 +309,67 @@ private final class BackupCancellation: @unchecked Sendable {
     private var cancelled = false
     var value: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
     func cancel() { lock.lock(); defer { lock.unlock() }; cancelled = true }
+}
+
+/// The first read of an object fails with its volume away; the volume is back right after.
+private final class MomentaryOutageFileSystem: DicomIngestFileSystem, @unchecked Sendable {
+    private let root: URL
+    private let base = DicomLocalIngestFileSystem()
+    private let lock = NSLock()
+    private var hasFailed = false
+    private var isAway = false
+    init(root: URL) { self.root = root }
+    func createDirectory(_ path: URL) throws { try base.createDirectory(path) }
+    func write(_ data: Data, to path: URL, append: Bool) throws { try base.write(data, to: path, append: append) }
+    func fsyncFile(_ path: URL) throws { try base.fsyncFile(path) }
+    func fsyncDirectory(_ path: URL) throws { try base.fsyncDirectory(path) }
+    func rename(_ source: URL, to destination: URL) throws { try base.rename(source, to: destination) }
+    func remove(_ path: URL) throws { try base.remove(path) }
+    func contentsOf(_ directory: URL) throws -> [URL] { try base.contentsOf(directory) }
+    func exists(_ path: URL) throws -> Bool {
+        let away = lock.withLock { () -> Bool in
+            guard isAway, path.path == root.path else { return false }
+            isAway = false
+            return true
+        }
+        return try !away && base.exists(path)
+    }
+    func read(_ path: URL) throws -> Data {
+        let fails = lock.withLock { () -> Bool in
+            guard !hasFailed, path.pathExtension == "dcm" else { return false }
+            hasFailed = true
+            isAway = true
+            return true
+        }
+        if fails { throw POSIXError(.EIO) }
+        return try base.read(path)
+    }
+}
+
+/// Never reads the file called `unreadable`, or never writes a byte when `isFull`.
+private struct FailingCopyFileSystem: DicomIngestFileSystem {
+    var unreadable: String?
+    var isFull = false
+    private let base = DicomLocalIngestFileSystem()
+    init(unreadable: String? = nil, isFull: Bool = false) {
+        self.unreadable = unreadable
+        self.isFull = isFull
+    }
+    func createDirectory(_ path: URL) throws { try base.createDirectory(path) }
+    func write(_ data: Data, to path: URL, append: Bool) throws {
+        if isFull, !data.isEmpty { throw POSIXError(.ENOSPC) }
+        try base.write(data, to: path, append: append)
+    }
+    func fsyncFile(_ path: URL) throws { try base.fsyncFile(path) }
+    func fsyncDirectory(_ path: URL) throws { try base.fsyncDirectory(path) }
+    func rename(_ source: URL, to destination: URL) throws { try base.rename(source, to: destination) }
+    func remove(_ path: URL) throws { try base.remove(path) }
+    func exists(_ path: URL) throws -> Bool { try base.exists(path) }
+    func read(_ path: URL) throws -> Data {
+        if path.lastPathComponent == unreadable { throw POSIXError(.EIO) }
+        return try base.read(path)
+    }
+    func contentsOf(_ directory: URL) throws -> [URL] { try base.contentsOf(directory) }
 }
 
 private struct CancellingBackupFileSystem: DicomIngestFileSystem {

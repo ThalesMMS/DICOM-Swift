@@ -22,6 +22,9 @@ final class DicomWebServerTests: XCTestCase {
         XCTAssertTrue(capabilities.offers(path: "studies/{study}/series/{series}"))
         XCTAssertTrue(capabilities.mediaTypes.contains("application/dicom"))
         XCTAssertFalse(capabilities.offers(path: "missing"))
+        XCTAssertEqual(capabilities.fuzzyMatching, false)
+        XCTAssertEqual(capabilities.emptyValueMatching, true)
+        XCTAssertEqual(capabilities.multipleValueMatching, true)
     }
 
     func test_addPart10_rejectsMalformedDataWithoutStoringAnInstance() throws {

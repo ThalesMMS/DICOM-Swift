@@ -21,6 +21,9 @@ public struct DicomTranscodePreflightResult: Equatable, Sendable {
     /// Stable explanation when `canExecute` is false.
     public let unavailableReason: String?
 
+    /// Whether what stops the transcode is an overlay in spare bits of Pixel Data that cannot be read out.
+    var isStoppedByOverlay = false
+
     static let verificationUnavailableReason = "No codec in this build can verify its decoded pixels"
 
     static var executable: Self {

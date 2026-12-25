@@ -60,6 +60,18 @@ final class DicomSpatialRegistrationBuilderTests: XCTestCase {
         XCTAssertEqual(DicomFrameOfReferenceTransformationMatrixType(rawValue: "CUSTOM"), .other("CUSTOM"))
     }
 
+    /// IsiX issue #3786.
+    func test_builder_accentedComment_isWrittenAndReadBack() throws {
+        let item = DicomSpatialRegistrationItem(sourceFrameOfReferenceUID: "2.25.2347100", referencedSOPInstanceUIDs: [],
+            matrices: [Self.identity], transformationComment: "Correção manual")
+        let document = DicomSpatialRegistrationDocument(sopInstanceUID: "2.25.2347102",
+            registeredFrameOfReferenceUID: "2.25.2347103", registrations: [item],
+            contentDate: "20260910", contentTime: "120000")
+        let data = try DicomDataSetWriter.part10Data(fromNewObject: Self.data(document))
+        XCTAssertEqual(try DCMDecoder(data: data).spatialRegistration?.registrations.first?.transformationComment,
+                       "Correção manual")
+    }
+
     func test_builder_missingHierarchyIsRejected() {
         XCTAssertThrowsError(try DicomSpatialRegistrationBuilder.dataSet(from: Self.document(usedReferences: true),
             studyInstanceUID: "2.25.1", seriesInstanceUID: "2.25.2"))

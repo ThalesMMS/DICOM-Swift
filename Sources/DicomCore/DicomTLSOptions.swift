@@ -15,6 +15,34 @@ import Network
 import Security
 #endif
 
+extension DicomTLSSecurityProfile {
+    /// The cipher suites a connection under the profile may negotiate, as IANA TLS Cipher Suite values in order of
+    /// preference; nil leaves the choice to the operating system (issue #3414).
+    ///
+    /// PS3.15 B.12 follows BCP 195 (RFC 9325), which for TLS 1.2 recommends only ephemeral elliptic-curve key
+    /// exchange with an AEAD cipher: no static RSA or static Diffie-Hellman key exchange, no CBC, no SHA-1. The
+    /// list is the TLS 1.3 suites and the TLS 1.2 suites of that kind the operating system implements, which are
+    /// also among those PS3.15 B.13 permits. It has no CCM suite, so the whole B.13 server list is not claimed.
+    public var cipherSuites: [UInt16]? {
+        switch self {
+        case .none:
+            return nil
+        case .bcp195RFC8996:
+            return [
+                0x1302, // TLS_AES_256_GCM_SHA384
+                0x1303, // TLS_CHACHA20_POLY1305_SHA256
+                0x1301, // TLS_AES_128_GCM_SHA256
+                0xC02C, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                0xC030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                0xCCA9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                0xCCA8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                0xC02B, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                0xC02F  // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ]
+        }
+    }
+}
+
 #if canImport(Network)
 enum DicomTLSRole: Sendable {
     case client
@@ -112,6 +140,13 @@ enum DicomTLSOptionsFactory {
         }
         if let version = minimumTLSProtocolVersion(for: tls.securityProfile) {
             sec_protocol_options_set_min_tls_protocol_version(options.securityProtocolOptions, version)
+        }
+        for suite in tls.securityProfile.cipherSuites ?? [] {
+            guard let suite = tls_ciphersuite_t(rawValue: suite) else {
+                throw DicomNetworkError.tlsConfigurationInvalid(
+                    "The operating system does not implement TLS cipher suite \(String(format: "0x%04X", suite)).")
+            }
+            sec_protocol_options_append_tls_ciphersuite(options.securityProtocolOptions, suite)
         }
         let trustedCertificates = try trustAnchors(from: tls.material)
         let verifiesPeer: Bool

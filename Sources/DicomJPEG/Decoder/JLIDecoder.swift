@@ -81,7 +81,6 @@ public struct JLIDecoder: Sendable {
         // Lossless (SOF3) is predictive, not DCT — fully separate path.
         if frame.isLossless {
             return try decodeLossless(frame: frame, scans: parsed.scans, configuration: configuration,
-                                      restartInterval: parsed.restartInterval,
                                       iccProfile: parsed.iccProfile, exif: parsed.exif)
         }
 
@@ -115,9 +114,8 @@ public struct JLIDecoder: Sendable {
         let mcuCountH = (frame.width + mcuW - 1) / mcuW
         let mcuCountV = (frame.height + mcuH - 1) / mcuH
 
-        // Step 5: Allocate one flat zigzag-coefficient buffer per component.
-        // Block `b` of component `c` lives at `componentZigzag[c][b*64 ..< (b+1)*64]`.
-        var componentZigzag = [[Int32]]()
+        // Step 5: Lay the components out. Coefficients turn into samples in bands of whole MCU rows, with enough
+        // blocks for every core in Step 6, so the buffers between the two hold one band and not the whole frame.
         var componentBlocksPerRow = [Int]()
         var componentDimensions = [(blocksH: Int, blocksV: Int)]()
         for comp in components {
@@ -125,13 +123,243 @@ public struct JLIDecoder: Sendable {
             let blocksV = mcuCountV * comp.verticalSampling
             componentBlocksPerRow.append(blocksH)
             componentDimensions.append((blocksH, blocksV))
-            componentZigzag.append([Int32](repeating: 0, count: blocksH * blocksV * 64))
+        }
+        let blocksPerMCURow = components.map { mcuCountH * $0.horizontalSampling * $0.verticalSampling }.max() ?? 1
+        let parallelBlocks = JLIDecoder.reconstructMinBlocksPerChunk * ProcessInfo.processInfo.activeProcessorCount
+        let bandMCURows = min(mcuCountV, (parallelBlocks + blocksPerMCURow - 1) / blocksPerMCURow)
+        let bandBlockCounts = components.indices.map {
+            componentDimensions[$0].blocksH * bandMCURows * components[$0].verticalSampling
         }
 
-        // Step 6: Decode entropy data into the flat per-component buffers.
-        // Progressive (SOF2) uses multiple scans with spectral selection and
-        // successive approximation; sequential scans each carry complete components.
-        if frame.isProgressive {
+        // 12-bit (grayscale or color) decodes to a uint16 buffer (little-endian
+        // samples); 8-bit stays uint8.
+        let isExtendedPrecision = frame.precision > 8
+        // Float32 output: emit the reconstructed sample planes as 32-bit
+        // little-endian floats — the RAW sample values (e.g. 0…4095 for 12-bit),
+        // NOT normalized to [0,1] (that asymmetry vs the encoder's float32 *input*
+        // is intentional; see JLIDecoderConfiguration.outputPixelFormat). This is
+        // a zero-rounding passthrough of the same float planes the integer path
+        // rounds, so it never loses precision. Grayscale and XYB are supported;
+        // the YCbCr→RGB path is not (its integer helper does not expose floats).
+        let wantsFloat32 = configuration.outputPixelFormat == .float32
+
+        // Step 6: Per component and band — fused dequantize+IDCT straight from the
+        // entropy-order coefficients, level-shift, then write each block into
+        // its (exactly component-sized) plane — in parallel across block ranges
+        // for large bands (every 8×8 block writes a disjoint plane tile, so
+        // any block partition is race-free and the result is bit-identical to
+        // a serial pass; gated by ``reconstructMinBlocksPerChunk`` and proven
+        // by `test_everyBandSize_reconstructsTheSameSamples`).
+        //
+        // Integer grayscale converts each band as soon as it is reconstructed, so its plane holds one band as well.
+        // The other outputs combine or return whole planes. Every sample is written before it is read, so nothing is
+        // zero-filled, and a scan that ends early leaves the rest of the memory untouched.
+        let convertsBands = numComponents == 1 && !wantsFloat32
+        let blockSide = 8 / scale
+        var componentPlanes = components.indices.map { index -> (data: [Float], width: Int, height: Int) in
+            let comp = components[index]
+            let compWidth = (frame.width * comp.horizontalSampling + hMaxSampling - 1) / hMaxSampling
+            let compHeight = (frame.height * comp.verticalSampling + vMaxSampling - 1) / vMaxSampling
+            let width = (compWidth + scale - 1) / scale, height = (compHeight + scale - 1) / scale
+            let rows = convertsBands ? min(height, bandMCURows * comp.verticalSampling * blockSide) : height
+            return ([Float](unsafeUninitializedCapacity: width * rows) { _, c in c = width * rows }, width, height)
+        }
+        let grayByteCount = convertsBands
+            ? componentPlanes[0].width * componentPlanes[0].height * (isExtendedPrecision ? 2 : 1) : 0
+        var grayBytes: [UInt8] = convertsBands
+            ? [UInt8](unsafeUninitializedCapacity: grayByteCount) { _, c in c = grayByteCount } : []
+        // Issue #3397: full-resolution integer output is reconstructed in the integer arithmetic of the IJG decoder
+        // (inverse DCT, chroma upsampling, YCbCr conversion), so it equals libjpeg-turbo sample for sample. Float32
+        // output and XYB keep the floating-point reconstruction, whose extra precision they exist for.
+        let exactIJG = scale == 1 && configuration.outputPixelFormat != .float32
+            && !(numComponents == 3 && frame.precision <= 8 && parsed.iccProfile == XYBICCProfile.data)
+        // Scratch reused by every band; each band fully writes its used
+        // region before reading it, so skip the zero-fill (a per-decode bzero).
+        let scratchN = (bandBlockCounts.max() ?? 0) * 64
+        var pixelsBuf = [Float](unsafeUninitializedCapacity: scratchN) { _, c in c = scratchN }
+        var idctScratch = [Float](unsafeUninitializedCapacity: scratchN) { _, c in c = scratchN }
+        // The separate inverse-zigzag + dequantize buffers are only needed by
+        // the 1/2 & 1/4 box-average preview path; the full-resolution path
+        // fuses both into the IDCT pack pass.
+        let needsNatural = scale == 2 || scale == 4
+        // Not `unsafeUninitializedCapacity: 0`: that initializer writes the count into the shared
+        // empty-array singleton, a data race between concurrent decodes (issue #3011).
+        var natural: [Int32] = needsNatural
+            ? [Int32](unsafeUninitializedCapacity: scratchN) { _, c in c = scratchN }
+            : []
+        var dctBuf: [Float] = needsNatural
+            ? [Float](unsafeUninitializedCapacity: scratchN) { _, c in c = scratchN }
+            : []
+
+        /// Turns the block rows `blockRows` of a component, at most one band of them, into samples. The first of those
+        /// blocks is block `firstBlock` of `coefficients`.
+        func reconstruct(_ compIdx: Int, blockRows: Range<Int>, coefficients: [Int32], firstBlock: Int = 0) {
+            let comp = components[compIdx]
+            let blocksH = componentDimensions[compIdx].blocksH
+            let blockCount = blocksH * blockRows.count
+            let qtF = quantTables[comp.quantTableIndex].map { Float($0) }
+
+            // The sample rows of the band inside the component, and where they go in its plane.
+            let planeWidth = componentPlanes[compIdx].width
+            let firstRow = blockRows.lowerBound * blockSide
+            let bandRows = min(blockRows.count * blockSide, componentPlanes[compIdx].height - firstRow)
+            let planeOffset = convertsBands ? 0 : firstRow * planeWidth
+            defer {
+                if convertsBands {
+                    Self.writeGray(componentPlanes[0].data, count: bandRows * planeWidth, wide: isExtendedPrecision,
+                                   into: &grayBytes, at: firstRow * planeWidth)
+                }
+            }
+
+            // 1/8 DC-only path: each 8×8 block reduces to one pixel — its average,
+            // which for the normalized DCT is (1/8)·dequant(DC) + level shift. No
+            // inverse DCT; the output plane is the component's own block grid.
+            if scale == 8 {
+                let center = Float(1 << (frame.precision - 1))
+                let maxV = Float((1 << frame.precision) - 1)
+                let dcStep = Float(quantTables[comp.quantTableIndex][0])  // DC quant (natural order)
+                for y in 0..<bandRows {
+                    for x in 0..<planeWidth {
+                        let dc = Float(coefficients[(firstBlock + y * blocksH + x) * 64]) * dcStep
+                        componentPlanes[compIdx].data[planeOffset + y * planeWidth + x] = min(max(dc * (1.0 / 8.0) + center, 0), maxV)
+                    }
+                }
+                return
+            }
+
+            // 1/2 & 1/4 box-average path: each 8×8 block reduces to a bs×bs tile
+            // (bs = 8/scale) whose samples are the exact means of the scale×scale
+            // source-pixel boxes, formed straight from the coefficients via the
+            // separable A·F·Aᵀ contraction (A = ``boxAverageMatrix``). No IDCT.
+            // This preview path keeps the separate inverse-zigzag + dequantize
+            // passes (the contraction reads natural-order coefficients).
+            if scale == 2 || scale == 4 {
+                let zigzag = Quantization.zigzagOrder
+                coefficients.withUnsafeBufferPointer { srcBuf in
+                    natural.withUnsafeMutableBufferPointer { dstBuf in
+                        let src = srcBuf.baseAddress! + firstBlock * 64
+                        let dst = dstBuf.baseAddress!
+                        for b in 0..<blockCount {
+                            let base = b * 64
+                            for i in 0..<64 { dst[base + zigzag[i]] = src[base + i] }
+                        }
+                    }
+                }
+                AccelerateDSP.dequantizeBatch(
+                    natural, table: qtF, into: &dctBuf, blockCount: blockCount
+                )
+                let bs = blockSide
+                let a = Self.boxAverageMatrix(scale: scale)        // bs×8, row-major
+                let pw = planeWidth, ph = bandRows
+                let center = Float(1 << (frame.precision - 1))
+                let maxV = Float((1 << frame.precision) - 1)
+                dctBuf.withUnsafeBufferPointer { fb in
+                    componentPlanes[compIdx].data.withUnsafeMutableBufferPointer { pb in
+                        let f = fb.baseAddress!
+                        var tmp = [Float](repeating: 0, count: bs * 8)   // tmp[J*8+u]
+                        for b in 0..<blockCount {
+                            let base = b * 64
+                            // tmp[J,u] = Σ_v A[J,v]·F[v*8+u]
+                            for j in 0..<bs {
+                                for u in 0..<8 {
+                                    var acc: Float = 0
+                                    for v in 0..<8 { acc += a[j * 8 + v] * f[base + v * 8 + u] }
+                                    tmp[j * 8 + u] = acc
+                                }
+                            }
+                            let blockX = (b % blocksH) * bs
+                            let blockY = (b / blocksH) * bs
+                            for j in 0..<bs {
+                                let py = blockY + j
+                                if py >= ph { break }
+                                let rowBase = planeOffset + py * pw
+                                for i in 0..<bs {
+                                    let px = blockX + i
+                                    if px >= pw { break }
+                                    // out[i,j] = Σ_u A[i,u]·tmp[J,u]
+                                    var acc: Float = 0
+                                    for u in 0..<8 { acc += a[i * 8 + u] * tmp[j * 8 + u] }
+                                    pb[rowBase + px] = min(max(acc + center, 0), maxV)
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
+            // Full-resolution path: fused dequant+IDCT per block range, scattered
+            // straight into an exactly component-sized plane (no padded plane,
+            // no trim copy — edge blocks write only their in-bounds rows/columns,
+            // and every in-bounds pixel belongs to some block, so the
+            // uninitialized plane is fully covered). All scratch is block-indexed,
+            // so parallel workers slice disjoint subranges of the SAME buffers.
+            let chunks = min(ProcessInfo.processInfo.activeProcessorCount,
+                             max(1, blockCount / JLIDecoder.reconstructMinBlocksPerChunk))
+            let quantI = quantTables[comp.quantTableIndex]
+            coefficients.withUnsafeBufferPointer { zzb in
+                qtF.withUnsafeBufferPointer { qtb in
+                    quantI.withUnsafeBufferPointer { qib in
+                        pixelsBuf.withUnsafeMutableBufferPointer { pxb in
+                            idctScratch.withUnsafeMutableBufferPointer { scb in
+                                componentPlanes[compIdx].data.withUnsafeMutableBufferPointer { plb in
+                                    let ptrs = ReconstructPtrs(
+                                        zz: zzb.baseAddress! + firstBlock * 64, qt: qtb.baseAddress!, qi: qib.baseAddress!,
+                                        px: pxb.baseAddress!, scratch: scb.baseAddress!,
+                                        plane: plb.baseAddress! + planeOffset)
+                                    if chunks <= 1 {
+                                        JLIDecoder.reconstructBlocks(
+                                            0..<blockCount, ptrs: ptrs, blocksH: blocksH,
+                                            compWidth: planeWidth, compHeight: bandRows,
+                                            precision: frame.precision, exactIJG: exactIJG)
+                                    } else {
+                                        let span = (blockCount + chunks - 1) / chunks
+                                        DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                                            let lo = c * span, hi = min(lo + span, blockCount)
+                                            if lo < hi {
+                                                JLIDecoder.reconstructBlocks(
+                                                    lo..<hi, ptrs: ptrs, blocksH: blocksH,
+                                                    compWidth: planeWidth, compHeight: bandRows,
+                                                    precision: frame.precision, exactIJG: exactIJG)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Reconstructs a frame whose coefficients are complete, and releases those of each component after its use.
+        func reconstructFrame(_ coefficients: inout [[Int32]]) {
+            for compIdx in 0..<numComponents {
+                let (blocksH, blocksV) = componentDimensions[compIdx]
+                let rowsPerBand = bandMCURows * components[compIdx].verticalSampling
+                for row in stride(from: 0, to: blocksV, by: rowsPerBand) {
+                    reconstruct(compIdx, blockRows: row..<min(row + rowsPerBand, blocksV),
+                                coefficients: coefficients[compIdx], firstBlock: row * blocksH)
+                }
+                coefficients[compIdx] = []
+            }
+        }
+
+        // Step 7: Decode entropy data into flat per-component buffers of zigzag coefficients, 64 per block, and
+        // reconstruct them. Progressive (SOF2) uses multiple scans with spectral selection and
+        // successive approximation, so its coefficients are complete only after the last scan; sequential Huffman
+        // scans each carry complete components, which are reconstructed band by band as they are read.
+        if frame.isArithmetic {
+            // Issue #3394: SOF9 / SOF10, the same coefficients behind the arithmetic coder of T.81 Annex D.
+            var arithmetic = ArithmeticScanDecoder(
+                components: components, mcuCountH: mcuCountH, mcuCountV: mcuCountV,
+                blocksPerRow: componentBlocksPerRow,
+                realBlocksW: components.map { ((frame.width * $0.horizontalSampling + hMaxSampling - 1) / hMaxSampling + 7) / 8 },
+                realBlocksH: components.map { ((frame.height * $0.verticalSampling + vMaxSampling - 1) / vMaxSampling + 7) / 8 },
+                coeffs: componentDimensions.map { [Int32](repeating: 0, count: $0.blocksH * $0.blocksV * 64) })
+            try arithmetic.decode(scans: parsed.scans, progressive: frame.isProgressive)
+            reconstructFrame(&arithmetic.coeffs)
+        } else if frame.isProgressive {
             // Non-interleaved (AC) scans address each component's own data-unit
             // grid: ceil(compW/8) × ceil(compH/8), where compW/H = the component's
             // dimensions after subsampling. Smaller than the MCU-padded grid for
@@ -144,17 +372,28 @@ public struct JLIDecoder: Sendable {
                 let compH = (frame.height * comp.verticalSampling + vMaxSampling - 1) / vMaxSampling
                 return (compH + 7) / 8
             }
+            // A DC scan spends at least one bit on every block. One too short for its blocks is refused before the
+            // coefficients of the whole frame are allocated; decoding it could only run out of data.
+            for scan in parsed.scans where scan.header.spectralStart == 0 {
+                let indices = scan.header.components.compactMap { selector in components.firstIndex { $0.id == selector.componentSelector } }
+                let blocks = indices.count == 1 ? realW[indices[0]] * realH[indices[0]]
+                    : indices.reduce(0) { $0 + componentDimensions[$1].blocksH * componentDimensions[$1].blocksV }
+                guard scan.entropyData.count * 8 >= blocks else {
+                    throw JLIError.decodingFailed("Unexpected end of entropy-coded data")
+                }
+            }
             var prog = ProgressiveDecoder(
                 components: components,
                 mcuCountH: mcuCountH, mcuCountV: mcuCountV,
                 blocksPerRow: componentBlocksPerRow,
                 blocksPerCol: componentDimensions.map { $0.blocksV },
-                realBlocksW: realW, realBlocksH: realH,
-                restartInterval: parsed.restartInterval
+                realBlocksW: realW, realBlocksH: realH
             )
             try prog.decode(scans: parsed.scans)
-            componentZigzag = prog.coeffs
+            reconstructFrame(&prog.coeffs)
         } else {
+            // One band of each component. Block `b` of the band lives at `componentZigzag[c][b*64 ..< (b+1)*64]`.
+            var componentZigzag = bandBlockCounts.map { [Int32](repeating: 0, count: $0 * 64) }
             var decodedComponents = Set<Int>()
             for scan in parsed.scans {
                 let header = scan.header
@@ -201,7 +440,9 @@ public struct JLIDecoder: Sendable {
                     acTables[selector.acTableId] ?? StandardHuffmanTables.acLuminance
                 }
 
+                let bandRows = nonInterleaved ? bandMCURows * first.verticalSampling : bandMCURows
                 for mcuY in 0..<scanMCUsV {
+                    let bandRow = mcuY % bandRows
                     for mcuX in 0..<scanMCUsH {
                         // Every `restartInterval` MCUs, skip the RST0–RST7 marker
                         // (cycled) and reset DC predictors.
@@ -224,14 +465,16 @@ public struct JLIDecoder: Sendable {
                             for by in 0..<blocksV {
                                 for bx in 0..<blocksH {
                                     let blockX = mcuX * blocksH + bx
-                                    let blockY = mcuY * blocksV + by
+                                    let blockY = bandRow * blocksV + by
                                     let blockIndex = blockY * blocksPerRow + blockX
                                     let dst = blockIndex * 64
 
                                     let dcDiff = try HuffmanDecoder.decodeDC(
                                         from: &bitReader, table: dcTable
                                     )
-                                    prevDC[compIdx] += dcDiff
+                                    // Wraps, as in libjpeg: in a damaged scan enough differences of a valid
+                                    // category reach 2^31 and must not stop the process (issue #3738).
+                                    prevDC[compIdx] &+= dcDiff
 
                                     try HuffmanDecoder.decodeAC(
                                         from: &bitReader, table: acTable, into: &acBuf
@@ -250,6 +493,13 @@ public struct JLIDecoder: Sendable {
                             }
                         }
                     }
+                    if bandRow == bandRows - 1 || mcuY == scanMCUsV - 1 {
+                        for compIdx in scanIndices {
+                            let blocksV = nonInterleaved ? 1 : components[compIdx].verticalSampling
+                            reconstruct(compIdx, blockRows: (mcuY - bandRow) * blocksV..<(mcuY + 1) * blocksV,
+                                        coefficients: componentZigzag[compIdx])
+                        }
+                    }
                 }
             }
             guard decodedComponents.count == numComponents else {
@@ -257,237 +507,26 @@ public struct JLIDecoder: Sendable {
             }
         }
 
-        // Step 7: Per component — fused dequantize+IDCT straight from the
-        // entropy-order coefficients, level-shift, then write each block into
-        // its (exactly component-sized) plane — in parallel across block ranges
-        // for large images (every 8×8 block writes a disjoint plane tile, so
-        // any block partition is race-free and the result is bit-identical to
-        // a serial pass; gated by ``reconstructMinBlocksPerChunk`` and proven
-        // by `parallelDecodeDeterministic`).
-        var componentPlanes = [(data: [Float], width: Int, height: Int)]()
-        let maxBlockCount = componentDimensions.map { $0.blocksH * $0.blocksV }.max() ?? 0
-        // Reused per-component scratch; each component fully writes its used
-        // region before reading it, so skip the zero-fill (a per-decode bzero).
-        let scratchN = maxBlockCount * 64
-        var pixelsBuf = [Float](unsafeUninitializedCapacity: scratchN) { _, c in c = scratchN }
-        var idctScratch = [Float](unsafeUninitializedCapacity: scratchN) { _, c in c = scratchN }
-        // The separate inverse-zigzag + dequantize buffers are only needed by
-        // the 1/2 & 1/4 box-average preview path; the full-resolution path
-        // fuses both into the IDCT pack pass.
-        let needsNatural = scale == 2 || scale == 4
-        // Not `unsafeUninitializedCapacity: 0`: that initializer writes the count into the shared
-        // empty-array singleton, a data race between concurrent decodes (issue #3011).
-        var natural: [Int32] = needsNatural
-            ? [Int32](unsafeUninitializedCapacity: scratchN) { _, c in c = scratchN }
-            : []
-        var dctBuf: [Float] = needsNatural
-            ? [Float](unsafeUninitializedCapacity: scratchN) { _, c in c = scratchN }
-            : []
-
-        for compIdx in 0..<numComponents {
-            let comp = components[compIdx]
-            let blocksH = componentDimensions[compIdx].blocksH
-            let blocksV = componentDimensions[compIdx].blocksV
-            let blockCount = blocksH * blocksV
-            let qtF = quantTables[comp.quantTableIndex].map { Float($0) }
-
-            let compWidth = (frame.width * comp.horizontalSampling + hMaxSampling - 1) / hMaxSampling
-            let compHeight = (frame.height * comp.verticalSampling + vMaxSampling - 1) / vMaxSampling
-
-            // 1/8 DC-only path: each 8×8 block reduces to one pixel — its average,
-            // which for the normalized DCT is (1/8)·dequant(DC) + level shift. No
-            // inverse DCT; output plane is the block grid, trimmed to ceil(comp/8).
-            if scale == 8 {
-                let center = Float(1 << (frame.precision - 1))
-                let maxV = Float((1 << frame.precision) - 1)
-                let dcStep = Float(quantTables[comp.quantTableIndex][0])  // DC quant (natural order)
-                var small = [Float](repeating: 0, count: blocksH * blocksV)
-                componentZigzag[compIdx].withUnsafeBufferPointer { src in
-                    for b in 0..<blockCount {
-                        let dc = Float(src[b * 64]) * dcStep
-                        small[b] = min(max(dc * (1.0 / 8.0) + center, 0), maxV)
-                    }
-                }
-                let cwS = (compWidth + 7) / 8
-                let chS = (compHeight + 7) / 8
-                if blocksH != cwS || blocksV != chS {
-                    var trimmed = [Float](repeating: 0, count: cwS * chS)
-                    for y in 0..<chS {
-                        for x in 0..<cwS { trimmed[y * cwS + x] = small[y * blocksH + x] }
-                    }
-                    componentPlanes.append((trimmed, cwS, chS))
-                } else {
-                    componentPlanes.append((small, blocksH, blocksV))
-                }
-                continue
-            }
-
-            // 1/2 & 1/4 box-average path: each 8×8 block reduces to a bs×bs tile
-            // (bs = 8/scale) whose samples are the exact means of the scale×scale
-            // source-pixel boxes, formed straight from the coefficients via the
-            // separable A·F·Aᵀ contraction (A = ``boxAverageMatrix``). No IDCT.
-            // This preview path keeps the separate inverse-zigzag + dequantize
-            // passes (the contraction reads natural-order coefficients).
-            if scale == 2 || scale == 4 {
-                let zigzag = Quantization.zigzagOrder
-                componentZigzag[compIdx].withUnsafeBufferPointer { srcBuf in
-                    natural.withUnsafeMutableBufferPointer { dstBuf in
-                        let src = srcBuf.baseAddress!
-                        let dst = dstBuf.baseAddress!
-                        for b in 0..<blockCount {
-                            let base = b * 64
-                            for i in 0..<64 { dst[base + zigzag[i]] = src[base + i] }
-                        }
-                    }
-                }
-                AccelerateDSP.dequantizeBatch(
-                    natural, table: qtF, into: &dctBuf, blockCount: blockCount
-                )
-                let bs = 8 / scale
-                let a = Self.boxAverageMatrix(scale: scale)        // bs×8, row-major
-                let pw = blocksH * bs, ph = blocksV * bs
-                var plane = [Float](repeating: 0, count: pw * ph)
-                let center = Float(1 << (frame.precision - 1))
-                let maxV = Float((1 << frame.precision) - 1)
-                dctBuf.withUnsafeBufferPointer { fb in
-                    plane.withUnsafeMutableBufferPointer { pb in
-                        let f = fb.baseAddress!
-                        var tmp = [Float](repeating: 0, count: bs * 8)   // tmp[J*8+u]
-                        for b in 0..<blockCount {
-                            let base = b * 64
-                            // tmp[J,u] = Σ_v A[J,v]·F[v*8+u]
-                            for j in 0..<bs {
-                                for u in 0..<8 {
-                                    var acc: Float = 0
-                                    for v in 0..<8 { acc += a[j * 8 + v] * f[base + v * 8 + u] }
-                                    tmp[j * 8 + u] = acc
-                                }
-                            }
-                            let blockX = (b % blocksH) * bs
-                            let blockY = (b / blocksH) * bs
-                            for j in 0..<bs {
-                                let py = blockY + j
-                                if py >= ph { break }
-                                let rowBase = py * pw
-                                for i in 0..<bs {
-                                    let px = blockX + i
-                                    if px >= pw { break }
-                                    // out[i,j] = Σ_u A[i,u]·tmp[J,u]
-                                    var acc: Float = 0
-                                    for u in 0..<8 { acc += a[i * 8 + u] * tmp[j * 8 + u] }
-                                    pb[rowBase + px] = min(max(acc + center, 0), maxV)
-                                }
-                            }
-                        }
-                    }
-                }
-                let cwS = (compWidth + scale - 1) / scale
-                let chS = (compHeight + scale - 1) / scale
-                if pw != cwS || ph != chS {
-                    var trimmed = [Float](repeating: 0, count: cwS * chS)
-                    for y in 0..<chS {
-                        for x in 0..<cwS { trimmed[y * cwS + x] = plane[y * pw + x] }
-                    }
-                    componentPlanes.append((trimmed, cwS, chS))
-                } else {
-                    componentPlanes.append((plane, pw, ph))
-                }
-                continue
-            }
-
-            // Full-resolution path: fused dequant+IDCT per block range, scattered
-            // straight into an exactly component-sized plane (no padded plane,
-            // no trim copy — edge blocks write only their in-bounds rows/columns,
-            // and every in-bounds pixel belongs to some block, so the
-            // uninitialized plane is fully covered). All scratch is block-indexed,
-            // so parallel workers slice disjoint subranges of the SAME buffers.
-            var plane = [Float](unsafeUninitializedCapacity: compWidth * compHeight) {
-                _, c in c = compWidth * compHeight
-            }
-            let chunks = min(ProcessInfo.processInfo.activeProcessorCount,
-                             max(1, blockCount / JLIDecoder.reconstructMinBlocksPerChunk))
-            componentZigzag[compIdx].withUnsafeBufferPointer { zzb in
-                qtF.withUnsafeBufferPointer { qtb in
-                    pixelsBuf.withUnsafeMutableBufferPointer { pxb in
-                        idctScratch.withUnsafeMutableBufferPointer { scb in
-                            plane.withUnsafeMutableBufferPointer { plb in
-                                let ptrs = ReconstructPtrs(
-                                    zz: zzb.baseAddress!, qt: qtb.baseAddress!,
-                                    px: pxb.baseAddress!, scratch: scb.baseAddress!,
-                                    plane: plb.baseAddress!)
-                                if chunks <= 1 {
-                                    JLIDecoder.reconstructBlocks(
-                                        0..<blockCount, ptrs: ptrs, blocksH: blocksH,
-                                        compWidth: compWidth, compHeight: compHeight,
-                                        precision: frame.precision)
-                                } else {
-                                    let span = (blockCount + chunks - 1) / chunks
-                                    DispatchQueue.concurrentPerform(iterations: chunks) { c in
-                                        let lo = c * span, hi = min(lo + span, blockCount)
-                                        if lo < hi {
-                                            JLIDecoder.reconstructBlocks(
-                                                lo..<hi, ptrs: ptrs, blocksH: blocksH,
-                                                compWidth: compWidth, compHeight: compHeight,
-                                                precision: frame.precision)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            componentPlanes.append((plane, compWidth, compHeight))
-        }
-
-        // Step 8: Chroma upsample and color convert. Output dimensions are the
+        // Step 8: Upsample the components and color convert. Output dimensions are the
         // image dimensions reduced by `scale` (= full dims when scale == 1).
         let outW = (frame.width + scale - 1) / scale
         let outH = (frame.height + scale - 1) / scale
         let outputData: [UInt8]
         let outputColorModel: JLIColorModel
-        // 12-bit (grayscale or color) decodes to a uint16 buffer (little-endian
-        // samples); 8-bit stays uint8.
-        let isExtendedPrecision = frame.precision > 8
-
-        // Float32 output: emit the reconstructed sample planes as 32-bit
-        // little-endian floats — the RAW sample values (e.g. 0…4095 for 12-bit),
-        // NOT normalized to [0,1] (that asymmetry vs the encoder's float32 *input*
-        // is intentional; see JLIDecoderConfiguration.outputPixelFormat). This is
-        // a zero-rounding passthrough of the same float planes the integer path
-        // rounds, so it never loses precision. Grayscale and XYB are supported;
-        // the YCbCr→RGB path is not (its integer helper does not expose floats).
-        let wantsFloat32 = configuration.outputPixelFormat == .float32
 
         if numComponents == 1 {
             // Grayscale
-            let plane = componentPlanes[0]
-            if wantsFloat32 {
-                outputData = Self.floatsToLE(plane.data)
-            } else if isExtendedPrecision {
-                var bytes = [UInt8](repeating: 0, count: plane.data.count * 2)
-                for i in 0..<plane.data.count {
-                    let v = UInt16(clamping: Int(plane.data[i].rounded()))
-                    bytes[i * 2] = UInt8(v & 0xFF)
-                    bytes[i * 2 + 1] = UInt8(v >> 8)
-                }
-                outputData = bytes
-            } else {
-                outputData = plane.data.map { UInt8(clamping: Int($0.rounded())) }
-            }
+            outputData = wantsFloat32 ? Self.floatsToLE(componentPlanes[0].data) : grayBytes
             outputColorModel = configuration.outputColorModel ?? .grayscale
         } else if numComponents == 3 && !isExtendedPrecision
                     && parsed.iccProfile == XYBICCProfile.data {
             // XYB color: the three full-resolution planes are scaled-XYB samples
             // (4:4:4). Invert the XYB transform per pixel to recover sRGB. (The
             // embedded ICC also lets non-XYB-aware decoders display it.)
-            func trim(_ p: (data: [Float], width: Int, height: Int)) -> [Float] {
-                if p.width == outW && p.height == outH { return p.data }
-                var t = [Float](repeating: 0, count: outW * outH)
-                for y in 0..<outH { for x in 0..<outW { t[y * outW + x] = p.data[y * p.width + x] } }
-                return t
+            guard componentPlanes.allSatisfy({ $0.width == outW && $0.height == outH }) else {
+                throw JLIError.unsupportedJPEGFeature("subsampled XYB components (only 4:4:4 supported)")
             }
-            let xs = trim(componentPlanes[0]), ys = trim(componentPlanes[1]), bs = trim(componentPlanes[2])
+            let xs = componentPlanes[0].data, ys = componentPlanes[1].data, bs = componentPlanes[2].data
             if wantsFloat32 {
                 var rgbF = [Float](repeating: 0, count: outW * outH * 3)
                 for i in 0..<(outW * outH) {
@@ -516,41 +555,32 @@ public struct JLIDecoder: Sendable {
                 throw JLIError.unsupportedJPEGFeature(
                     "float32 output for YCbCr color (supported for grayscale and XYB)")
             }
-            let yPlane = componentPlanes[0]
 
-            // Upsample Cb and Cr to full resolution
-            let cbUp = ChromaSampling.upsample(
-                componentPlanes[1].data,
-                width: componentPlanes[1].width,
-                height: componentPlanes[1].height,
-                targetWidth: outW, targetHeight: outH
-            )
-            let crUp = ChromaSampling.upsample(
-                componentPlanes[2].data,
-                width: componentPlanes[2].width,
-                height: componentPlanes[2].height,
-                targetWidth: outW, targetHeight: outH
-            )
-
-            // Trim Y plane if padded
-            let yTrimmed: [Float]
-            if yPlane.width != outW || yPlane.height != outH {
-                var trimmed = [Float](repeating: 0, count: outW * outH)
-                for y in 0..<outH {
-                    for x in 0..<outW {
-                        trimmed[y * outW + x] = yPlane.data[y * yPlane.width + x]
-                    }
+            // Upsample the components to full resolution: in the IJG integer arithmetic for exact output, where the
+            // sampling factors are the integral ones that decoder implements. Any of the three may be the subsampled
+            // one, the first included (issue #4062); a component with the largest factors is returned as it is.
+            func upsampled(_ index: Int) -> [Float] {
+                let plane = componentPlanes[index], component = components[index]
+                if exactIJG, hMaxSampling % component.horizontalSampling == 0, vMaxSampling % component.verticalSampling == 0,
+                   let exact = IJGUpsampling.upsampled(
+                       plane.data, width: plane.width, height: plane.height,
+                       horizontalFactor: hMaxSampling / component.horizontalSampling,
+                       verticalFactor: vMaxSampling / component.verticalSampling,
+                       targetWidth: outW, targetHeight: outH) {
+                    return exact
                 }
-                yTrimmed = trimmed
-            } else {
-                yTrimmed = yPlane.data
+                return ChromaSampling.upsample(plane.data, width: plane.width, height: plane.height,
+                                               targetWidth: outW, targetHeight: outH)
             }
+            let yUp = upsampled(0)
+            let cbUp = upsampled(1)
+            let crUp = upsampled(2)
 
             if !configuration.appliesColorTransform {
                 // Components coded as R, G and B (issue #3043): interleave the reconstructed planes, rounded and
                 // clamped to the sample range exactly as the grayscale path does.
                 let maximum = (1 << frame.precision) - 1
-                let planes = [yTrimmed, cbUp, crUp]
+                let planes = [yUp, cbUp, crUp]
                 let pixelCount = outW * outH
                 if isExtendedPrecision {
                     var bytes = [UInt8](repeating: 0, count: pixelCount * 6)
@@ -571,11 +601,13 @@ public struct JLIDecoder: Sendable {
                     }
                     outputData = bytes
                 }
+            } else if exactIJG {
+                outputData = IJGColorConversion.interleavedRGB(y: yUp, cb: cbUp, cr: crUp, precision: frame.precision)
             } else if isExtendedPrecision {
                 // 12-bit color → little-endian UInt16 RGB. Planes are already
                 // reconstructed in 0...2^P-1 with chroma centered at 2^(P-1).
                 outputData = ColorConversion.imageYCbCr16ToRGB(
-                    y: yTrimmed, cb: cbUp, cr: crUp,
+                    y: yUp, cb: cbUp, cr: crUp,
                     width: outW, height: outH,
                     center: Float(1 << (frame.precision - 1)),
                     maxValue: Float((1 << frame.precision) - 1)
@@ -586,7 +618,7 @@ public struct JLIDecoder: Sendable {
                 // RMSE 0.68 against libjpeg on gdcmData LEADTOOLS_FLOWERS-24-RGB-JpegLossy, 0.17 with integer samples).
                 func samples(_ plane: [Float]) -> [Float] { plane.map { min(max($0.rounded(), 0), 255) } }
                 outputData = ColorConversion.imageYCbCrToRGB(
-                    y: samples(yTrimmed), cb: samples(cbUp), cr: samples(crUp),
+                    y: samples(yUp), cb: samples(cbUp), cr: samples(crUp),
                     width: outW, height: outH
                 )
             }
@@ -616,7 +648,7 @@ public struct JLIDecoder: Sendable {
     /// stored directly — no color transform, like libjpeg-turbo's lossless).
     private func decodeLossless(
         frame: JPEGFrameInfo, scans: [JPEGScanData], configuration: JLIDecoderConfiguration,
-        restartInterval: Int = 0, iccProfile: [UInt8]? = nil, exif: [UInt8]? = nil
+        iccProfile: [UInt8]? = nil, exif: [UInt8]? = nil
     ) throws -> JLIImage {
         let precision = frame.precision
         guard (2...16).contains(precision) else {
@@ -695,6 +727,7 @@ public struct JLIDecoder: Sendable {
         // segment's rows treats its first row as the \"first row\" (y == 0),
         // which IS the post-restart prediction state.
         var segRows = 0
+        let restartInterval = scan.restartInterval
         if restartInterval > 0 {
             guard restartInterval % w == 0 else {
                 throw JLIError.unsupportedJPEGFeature(
@@ -836,7 +869,7 @@ public struct JLIDecoder: Sendable {
                             iccProfile: iccProfile, exif: exif)
     }
 
-    /// Minimum block count before Step-7 reconstruction fans out across cores;
+    /// Minimum block count before Step-6 reconstruction fans out across cores;
     /// below a few thousand blocks the dispatch overhead wins. Lock-protected
     /// because the serial/parallel equality tests mutate it while other tests
     /// may decode concurrently — both gate values are behaviorally equivalent
@@ -866,12 +899,14 @@ public struct JLIDecoder: Sendable {
         let plane: UnsafeMutablePointer<Int32>
     }
 
-    /// `@unchecked Sendable` carrier for parallel Step-7 reconstruction: each
+    /// `@unchecked Sendable` carrier for parallel Step-6 reconstruction: each
     /// worker reads the shared `zz`/`qt` and writes only its own block range's
     /// subranges of `px`/`scratch` plus the disjoint plane tiles of its blocks.
     private struct ReconstructPtrs: @unchecked Sendable {
         let zz: UnsafePointer<Int32>
         let qt: UnsafePointer<Float>
+        /// The quantization table as integers (natural order), for the exact integer reconstruction.
+        let qi: UnsafePointer<Int>
         let px: UnsafeMutablePointer<Float>
         let scratch: UnsafeMutablePointer<Float>
         let plane: UnsafeMutablePointer<Float>
@@ -884,23 +919,46 @@ public struct JLIDecoder: Sendable {
     /// range; block tiles never overlap, so partitioning is race-free.
     private static func reconstructBlocks(
         _ blocks: Range<Int>, ptrs: ReconstructPtrs, blocksH: Int,
-        compWidth: Int, compHeight: Int, precision: Int
+        compWidth: Int, compHeight: Int, precision: Int, exactIJG: Bool
     ) {
         let m = blocks.count
         guard m > 0 else { return }
         let base = blocks.lowerBound
         let px = ptrs.px + base * 64
-        AccelerateDSP.inverseDCTBatchDequantized(
-            zigzag: ptrs.zz + base * 64, quantTable: ptrs.qt,
-            output: px, scratch: ptrs.scratch + base * 64, blockCount: m)
+        if exactIJG {
+            // Issue #3397: dequantize in integers and run the IJG integer inverse DCT, which level-shifts and
+            // range-limits. A valid coefficient is far inside the bound below; it only keeps the integer
+            // arithmetic of a corrupt stream from overflowing.
+            let bound = 1 << 24
+            var coefficients = [Int](repeating: 0, count: 64), workspace = [Int](repeating: 0, count: 64)
+            Quantization.zigzagOrder.withUnsafeBufferPointer { order in
+                coefficients.withUnsafeMutableBufferPointer { natural in
+                    workspace.withUnsafeMutableBufferPointer { work in
+                        for bi in 0..<m {
+                            let source = ptrs.zz + (base + bi) * 64
+                            for i in 0..<64 {
+                                let position = order[i]
+                                natural[position] = min(max(Int(source[i]) * ptrs.qi[position], -bound), bound)
+                            }
+                            IntegerIDCT.inverse(natural.baseAddress!, precision: precision, output: px + bi * 64,
+                                                workspace: work.baseAddress!)
+                        }
+                    }
+                }
+            }
+        } else {
+            AccelerateDSP.inverseDCTBatchDequantized(
+                zigzag: ptrs.zz + base * 64, quantTable: ptrs.qt,
+                output: px, scratch: ptrs.scratch + base * 64, blockCount: m)
 
-        // Level shift +2^(P-1) + clamp [0, 2^P-1] — 128/255 for 8-bit,
-        // 2048/4095 for 12-bit; per-element ops, so chunking changes nothing.
-        var center = Float(1 << (precision - 1))
-        var lo: Float = 0.0, hi = Float((1 << precision) - 1)
-        let n = vDSP_Length(m * 64)
-        vDSP_vsadd(px, 1, &center, px, 1, n)
-        vDSP_vclip(px, 1, &lo, &hi, px, 1, n)
+            // Level shift +2^(P-1) + clamp [0, 2^P-1] — 128/255 for 8-bit,
+            // 2048/4095 for 12-bit; per-element ops, so chunking changes nothing.
+            var center = Float(1 << (precision - 1))
+            var lo: Float = 0.0, hi = Float((1 << precision) - 1)
+            let n = vDSP_Length(m * 64)
+            vDSP_vsadd(px, 1, &center, px, 1, n)
+            vDSP_vclip(px, 1, &lo, &hi, px, 1, n)
+        }
 
         for bi in 0..<m {
             let b = base + bi
@@ -1064,6 +1122,24 @@ public struct JLIDecoder: Sendable {
             }
         }
         return out
+    }
+
+    /// Rounds the first `count` samples of `plane` into the integer grayscale output from sample `first` on: bytes, or
+    /// little-endian 16-bit words when `wide`.
+    private static func writeGray(_ plane: [Float], count: Int, wide: Bool, into bytes: inout [UInt8], at first: Int) {
+        plane.withUnsafeBufferPointer { source in
+            bytes.withUnsafeMutableBufferPointer { target in
+                if wide {
+                    for i in 0..<count {
+                        let v = UInt16(clamping: Int(source[i].rounded()))
+                        target[(first + i) * 2] = UInt8(v & 0xFF)
+                        target[(first + i) * 2 + 1] = UInt8(v >> 8)
+                    }
+                } else {
+                    for i in 0..<count { target[first + i] = UInt8(clamping: Int(source[i].rounded())) }
+                }
+            }
+        }
     }
 
     /// AC Huffman tables keyed by table id, with standard tables filled in for

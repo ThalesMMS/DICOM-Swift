@@ -1,0 +1,92 @@
+{
+  "comment": "Divergences between `dicomtool convert --to json` and pydicom 3.0.2 `Dataset.to_json_dict()` over pydicom's own test files (issue #3400). `match` holds shell patterns (one or a list) over the fields of a divergence record: file, path, tag, vr, kind, pydicom, dicomtool and, for a VR mismatch, dicomtool_vr. `justified` entries are differences by design, with the rule that makes them correct; `pending-issue` entries are defects of dicomtool waiting for their own issue, kept here so the run stays usable and each one is removed with its fix.",
+  "exceptions": [
+    {
+      "id": "group-length-not-carried",
+      "disposition": "justified",
+      "reason": "Group Length (gggg,0000) is retired (PS3.5 7.2) and describes the encoding of the source file, not the data set; the reader does not keep it and a writer would have to recompute it. pydicom keeps it as an ordinary element.",
+      "match": {"kind": "missing-in-dicomtool", "vr": "UL", "tag": "????0000"}
+    },
+    {
+      "id": "data-set-trailing-padding-not-carried",
+      "disposition": "justified",
+      "reason": "Data Set Trailing Padding (FFFC,FFFC) has no meaning beyond padding the file (PS3.10 7.2) and is not part of the object.",
+      "match": {"kind": "missing-in-dicomtool", "tag": "FFFCFFFC"}
+    },
+    {
+      "id": "empty-sequence-has-no-value",
+      "disposition": "justified",
+      "reason": "PS3.18 F.2.5: an attribute with zero items is written without Value. pydicom writes \"Value\": [].",
+      "match": {"kind": "representation-mismatch", "vr": "SQ", "pydicom": "{\"Value\": ??, \"vr\": \"SQ\"}", "dicomtool": "{\"vr\": \"SQ\"}"}
+    },
+    {
+      "id": "empty-value-of-several-is-null",
+      "disposition": "justified",
+      "reason": "PS3.18 F.2.5: an empty value among several is null. pydicom writes an empty string.",
+      "match": {"kind": "empty-value-notation"}
+    },
+    {
+      "id": "code-string-padding-trimmed",
+      "disposition": "justified",
+      "reason": "PS3.5 6.2: leading and trailing spaces of a CS value are not significant. pydicom strips only the end of the whole element, so \"DERIVED \\PRIMARY\" keeps its inner pad.",
+      "match": {"kind": "padding-mismatch", "vr": "CS"}
+    },
+    {
+      "id": "inline-binary-is-little-endian",
+      "disposition": "justified",
+      "reason": "PS3.18 F.2.7: InlineBinary carries the value in Little Endian. For an Explicit VR Big Endian file dicomtool swaps the 16-bit and 32-bit words; pydicom copies the big-endian bytes of the file.",
+      "match": {"kind": "value-mismatch", "vr": "OW", "tag": "7FE00010",
+                "file": ["test_files/MR_small_bigendian.dcm", "test_files/MR_small_expb.dcm", "test_files/rtdose_expb.dcm", "test_files/rtdose_expb_1frame.dcm"]}
+    },
+    {
+      "id": "encapsulated-pixel-data-is-ob",
+      "disposition": "justified",
+      "reason": "PS3.5 A.4: encapsulated Pixel Data is OB. These files declare OW (or UN) on a fragment sequence; dicomtool reports the VR the standard requires, pydicom repeats the file. The bytes agree.",
+      "match": {"kind": "vr-mismatch", "vr": "OW", "path": "7FE00010", "dicomtool_vr": "OB",
+                "file": ["test_files/693_J2KI.dcm", "test_files/MR_small_jp2klossless.dcm", "test_files/MR_small_jpeg_ls_lossless.dcm",
+                         "test_files/SC_rgb_rle_16bit.dcm", "test_files/SC_rgb_rle_16bit_2frame.dcm", "test_files/rtdose_rle.dcm",
+                         "test_files/rtdose_rle_1frame.dcm"]}
+    },
+    {
+      "id": "native-8-bit-pixel-data-is-ob",
+      "disposition": "justified",
+      "reason": "Native Pixel Data with Bits Allocated 8 that the file declares OW (PS3.5 8.2 and A.1 allow either VR): dicomtool writes the samples in raster order as OB, without the pad byte of an odd length. For the little-endian files those are the bytes of the file. For the Explicit VR Big Endian one the file holds byte-swapped 16-bit words (PS3.5 7.6.1.1.1), which dicomtool swaps back, so its output equals that of the little-endian twin SC_rgb_small_odd.dcm; pydicom copies the big-endian words.",
+      "match": {"kind": "vr-mismatch", "vr": "OW", "path": "7FE00010", "dicomtool_vr": "OB",
+                "file": ["test_files/SC_rgb_jpeg_dcmd.dcm", "test_files/examples_palette.dcm", "test_files/SC_rgb_small_odd.dcm",
+                         "test_files/SC_rgb_small_odd_big_endian.dcm"]}
+    },
+    {
+      "id": "un-of-the-file-is-kept",
+      "disposition": "justified",
+      "reason": "These Explicit VR files encode standard and private-creator elements with VR UN (a GDCM and a DCMTK conversion). dicomtool keeps the VR and the bytes of the file; pydicom replaces UN by the VR of its dictionary (config.replace_un_with_known_vr). PS3.5 6.2.2 allows the conversion and does not require it. A private element whose creator is read and has a definition in the private dictionary is not kept as UN: it takes the VR of that definition (issue #3438).",
+      "match": {"kind": "vr-mismatch", "vr": ["AT", "CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI"], "dicomtool_vr": "UN",
+                "file": ["test_files/rtdose_rle.dcm", "test_files/rtdose_rle_1frame.dcm", "test_files/J2K_pixelrep_mismatch.dcm"]}
+    },
+    {
+      "id": "oracle-cannot-serialise",
+      "disposition": "justified",
+      "reason": "pydicom raises on the IS value '1A' of this deliberately invalid file; there is no oracle object to compare with.",
+      "match": {"kind": "pydicom-error", "file": "test_files/badVR.dcm"}
+    },
+    {
+      "id": "input-without-part-10-prefix",
+      "disposition": "justified",
+      "reason": "`dicomtool convert` takes a Part 10 file by contract and tells apart Part 10, JSON and XML by their first bytes. These files have no preamble or File Meta Information; pydicom reads them only with force=True, guessing the transfer syntax.",
+      "match": {"kind": "dicomtool-error", "dicomtool": "*neither Part 10, DICOM JSON nor Native DICOM XML",
+                "file": ["test_files/ExplVR_BigEndNoMeta.dcm", "test_files/ExplVR_LitEndNoMeta.dcm", "test_files/no_meta.dcm", "test_files/rtstruct.dcm"]}
+    },
+    {
+      "id": "truncated-pixel-data-refused",
+      "disposition": "justified",
+      "reason": "The Pixel Data of this file ends before its declared length. dicomtool refuses to write a value it cannot recover whole; pydicom returns the bytes that are there.",
+      "match": {"kind": "dicomtool-error", "dicomtool": "*Pixel Data value could not be recovered safely.", "file": "test_files/MR_truncated.dcm"}
+    },
+    {
+      "id": "truncated-sequence-refused",
+      "disposition": "justified",
+      "reason": "The file ends inside an item of the sequence: the first item of (300A,00B0) in rtplan_truncated.dcm, and the last directory record of (0004,1220) in DICOMDIR-nooffset, which declares 248 bytes where 224 remain. dicomtool refuses to convert a sequence it cannot read whole (exit 65, issue #3438), as it does for truncated Pixel Data; pydicom returns the items that are whole and the elements of the broken item.",
+      "match": {"kind": "dicomtool-error", "dicomtool": "*could not be read whole (*",
+                "file": ["test_files/rtplan_truncated.dcm", "test_files/dicomdirtests/DICOMDIR-nooffset"]}
+    }
+  ]
+}

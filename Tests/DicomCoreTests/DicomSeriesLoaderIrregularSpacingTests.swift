@@ -36,6 +36,49 @@ final class DicomSeriesLoaderIrregularSpacingTests: XCTestCase {
         XCTAssertEqual(volume.geometryProvenance?.sliceSpacingSource, .imagePositionPatient)
     }
 
+    /// Issue #3380: 0.625 mm slices whose positions were written with one decimal have gaps of 0.6 and 0.7 mm.
+    func test_regularStackWithPositionsRoundedToOneDecimal_buildsAtTheMeanInterval_withoutWarning() throws {
+        let positions = (0..<9).map { (Double($0) * 6.25).rounded() / 10 }
+        let directory = try Self.makeSeries(positions: positions)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let volume = try DicomSeriesLoader().loadSeries(in: directory)
+
+        XCTAssertEqual(volume.spacing.z, 0.625, accuracy: 1e-9)
+        XCTAssertEqual(volume.geometryProvenance?.sliceSpacingSource, .imagePositionPatient)
+    }
+
+    /// Positions written with two decimals give gaps such as 0.33, 0.33 and 0.34 mm, whose median is not the spacing.
+    func test_regularStackWithPositionsRoundedToTwoDecimals_hasTheExtentOfItsPositions() throws {
+        for (spacing, count) in [(1.0 / 3, 1_000), (0.625, 300), (0.335, 1_000)] {
+            let positions = (0..<count).map { (Double($0) * spacing * 100).rounded() / 100 }
+            let slices = positions.enumerated().map { index, position in
+                SliceMeta(url: URL(fileURLWithPath: "/\(index).dcm"), position: SIMD3(0, 0, position),
+                          instanceNumber: index, projection: nil)
+            }
+            let measured = try XCTUnwrap(try DicomSeriesLoader().computeZSpacing(from: slices, normal: SIMD3(0, 0, 1)))
+            XCTAssertEqual(measured * Double(count - 1), positions[count - 1], accuracy: 1e-6)
+            XCTAssertEqual(measured, spacing, accuracy: 1e-4)
+        }
+
+        let directory = try Self.makeSeries(positions: (0..<10).map { (Double($0) * 100 / 3).rounded() / 100 })
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let volume = try DicomSeriesLoader().loadSeries(in: directory)
+        XCTAssertEqual(volume.spacing.z, 1.0 / 3, accuracy: 1e-9)
+        XCTAssertEqual(volume.geometryProvenance?.sliceSpacingSource, .imagePositionPatient)
+    }
+
+    func test_roundedStackWithAMissingSlice_staysIrregular() throws {
+        var positions = (0..<9).map { (Double($0) * 6.25).rounded() / 10 }
+        positions.remove(at: 4)
+        let directory = try Self.makeSeries(positions: positions)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let volume = try DicomSeriesLoader().loadSeries(in: directory)
+
+        XCTAssertEqual(volume.geometryProvenance?.sliceSpacingSource, .irregularImagePositionPatient)
+    }
+
     // MARK: - Fixtures
 
     /// 4×4 unsigned 16-bit slices along +z at `positions`; slice `n` holds `n * 100 + index`.

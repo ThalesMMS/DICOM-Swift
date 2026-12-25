@@ -141,7 +141,7 @@ public enum DicomPrintManagementError: Error, Equatable, LocalizedError, Sendabl
     /// were accepted. Explicit color never falls back to grayscale.
     case printModeNotNegotiated(DicomPrintMode)
 
-    case limitExceeded(String)
+    case limitExceeded(DicomPrintLimitViolation)
     case expectedImageBoxCountRequired
     case invalidPresentationLUT
     case sopClassMismatch(expected: String, received: String?)
@@ -424,22 +424,35 @@ public struct DicomPrintAnnotation: Equatable, Sendable {
             throw DicomPrintManagementError.invalidAnnotation(
                 reason: "annotation position must be positive, got \(position).")
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Composed, so that an accented letter is one character of the narrower sets.
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
         guard trimmed.isEmpty == false else {
             throw DicomPrintManagementError.invalidAnnotation(
                 reason: "annotation text at position \(position) is empty.")
         }
-        guard trimmed.count <= Self.maximumTextLength else {
+        guard trimmed.unicodeScalars.count <= Self.maximumTextLength else {
             throw DicomPrintManagementError.invalidAnnotation(
                 reason: "annotation text at position \(position) exceeds "
                     + "\(Self.maximumTextLength) characters (LO). Truncating silently is not this type's call.")
+        }
+        guard !trimmed.contains("\\"), trimmed.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw DicomPrintManagementError.invalidAnnotation(
+                reason: "annotation text at position \(position) has a backslash or a control character, which LO does not hold.")
         }
         self.position = position
         self.text = trimmed
     }
 
+    /// The Specific Character Set (0008,0005) the text needs: none for ASCII, else Latin alphabet No. 1 when it holds
+    /// every character, which more printers read than UTF-8 (issue #3803).
+    var characterSet: String? {
+        if text.allSatisfy(\.isASCII) { return nil }
+        let latin1 = "ISO_IR 100"
+        return (try? DicomSpecificCharacterSet(latin1).encodeValidated(text)) == nil ? "ISO_IR 192" : latin1
+    }
+
     public var dataSet: DicomDataSet {
-        DicomDataSet(elements: [
+        DicomDataSet(elements: (characterSet.map { [printString(DicomTag.specificCharacterSet.rawValue, .CS, $0)] } ?? []) + [
             printUnsigned(DicomPrintTag.annotationPosition, .US, UInt(position)),
             printString(DicomPrintTag.textString, .LO, text)
         ])
@@ -945,6 +958,37 @@ public struct DicomFilm: Equatable, Sendable {
     }
 }
 
+/// The limit a print job exceeds, with what the job asks for and what the limit admits.
+public enum DicomPrintLimitViolation: Equatable, Sendable, CustomStringConvertible {
+    case filmsPerJob(requested: Int, limit: Int)
+    /// `requested` is the number of image boxes of the film's layout.
+    case imageBoxesPerFilm(requested: Int, limit: Int)
+    case annotationsPerFilm(requested: Int, limit: Int)
+    /// A side that is not positive or does not fit Rows (0028,0010) and Columns (0028,0011).
+    case imageDimensions(width: Int, height: Int)
+    case bytesPerImageBox(requested: Int64, limit: Int64)
+    case bytesPerFilm(requested: Int64, limit: Int64)
+    case bytesPerJob(requested: Int64, limit: Int64)
+    /// Maximum Collated Films (2010,0154) of the printer.
+    case collatedFilms(requested: Int, limit: Int)
+    /// The rendered bitmap is not of the size its input declared, which is the one the budgets admitted.
+    case bitmapSizeMismatch
+
+    public var description: String {
+        switch self {
+        case .filmsPerJob(let requested, let limit): return "\(requested) films in the job, maximum \(limit)"
+        case .imageBoxesPerFilm(let requested, let limit): return "\(requested) image boxes on a film, maximum \(limit)"
+        case .annotationsPerFilm(let requested, let limit): return "\(requested) annotations on a film, maximum \(limit)"
+        case .imageDimensions(let width, let height): return "image of \(width) x \(height) pixels, maximum 65535 x 65535"
+        case .bytesPerImageBox(let requested, let limit): return "\(requested) bytes in an image box, maximum \(limit)"
+        case .bytesPerFilm(let requested, let limit): return "\(requested) bytes on a film, maximum \(limit)"
+        case .bytesPerJob(let requested, let limit): return "\(requested) bytes in the job, maximum \(limit)"
+        case .collatedFilms(let requested, let limit): return "\(requested) films to collate, maximum \(limit)"
+        case .bitmapSizeMismatch: return "the bitmap differs from its declared dimensions"
+        }
+    }
+}
+
 public struct DicomPrintLimits: Equatable, Sendable {
     public var maximumFilmsPerJob: Int
     public var imageBoxesPerFilm: Int
@@ -960,13 +1004,15 @@ public struct DicomPrintLimits: Equatable, Sendable {
         self.bytesPerJob = bytesPerJob; self.annotationsPerFilm = annotationsPerFilm
     }
     public func validateDimensions(width: Int, height: Int) throws -> Int {
-        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
-        let (bytes, byteOverflow) = pixels.multipliedReportingOverflow(by: 3)
-        guard width > 0, height > 0, width <= 65535, height <= 65535,
-              !overflow, !byteOverflow, bytes <= bytesPerImageBox else {
-            throw DicomPrintManagementError.limitExceeded("bytesPerImageBox or dimensions")
+        guard width > 0, height > 0, width <= 65535, height <= 65535 else {
+            throw DicomPrintManagementError.limitExceeded(.imageDimensions(width: width, height: height))
         }
-        return bytes
+        let bytes = Int64(width) * Int64(height) * 3
+        guard bytes <= Int64(bytesPerImageBox) else {
+            throw DicomPrintManagementError.limitExceeded(
+                .bytesPerImageBox(requested: bytes, limit: Int64(bytesPerImageBox)))
+        }
+        return Int(bytes)
     }
     public func validate(films: [DicomFilm]) throws {
         try validate(inputs: films.map { film in
@@ -1012,6 +1058,17 @@ public struct DicomPrintFilmResult: Equatable, Sendable {
     public var annotationBoxSOPInstanceUIDs: [String] = []
     public var state: DicomPrintJobState = .queued
     public var failureDescription: String?
+    /// The error behind `failureDescription`, when it is one of Print Management.
+    public var failure: DicomPrintManagementError?
+    /// The error that ended the job of the film in `sendPrintBatch`, as `sendPrintJob` throws it: `outcomeUncertain` when
+    /// the connection was lost after a request. A film the printer had accepted keeps its state and has it too.
+    public var cause: DicomPrintFailureCause?
+}
+/// An error kept in a print result. Two are equal when they say the same.
+public struct DicomPrintFailureCause: Equatable, Sendable {
+    public let error: any Error
+    public init(error: any Error) { self.error = error }
+    public static func == (lhs: Self, rhs: Self) -> Bool { String(reflecting: lhs.error) == String(reflecting: rhs.error) }
 }
 public struct DicomPrintBatch: Equatable, Sendable {
     public let jobs: [DicomPrintJob]
@@ -1063,20 +1120,49 @@ public struct DicomPrinterConfiguration: Equatable, Sendable {
         printers.flatMap { $0.sequenceItems(for: DicomPrintTag.supportedImageDisplayFormatsSequence).map(\.dataSet) }
     }
     public var printers: [DicomDataSet] { dataSet.sequenceItems(for: 0x2000_001E).map(\.dataSet) }
+    /// SOP Classes Supported (0008,115A) of every item.
+    public var supportedSOPClassUIDs: Set<String> {
+        Set(printers.flatMap { Self.values(in: $0, for: DicomPrintTag.sopClassesSupported) })
+    }
     public func configuration(for metaSOPClassUID: String) -> DicomDataSet? {
-        printers.first { ($0.string(for: 0x0008_115A) ?? "").components(separatedBy: "\\").contains(metaSOPClassUID) }
+        printers.first { Self.values(in: $0, for: DicomPrintTag.sopClassesSupported).contains(metaSOPClassUID) }
     }
     public func requestedImageSizeAllowed(filmBox: DicomFilmBox, metaSOPClassUID: String) -> Bool? {
+        guard configuration(for: metaSOPClassUID) != nil else { return nil }
+        let format = displayFormat(filmBox: filmBox, metaSOPClassUID: metaSOPClassUID)
+        guard let value = format?.string(for: DicomPrintTag.requestedImageSizeFlag) else { return false }
+        return value == "YES"
+    }
+    /// Printer Pixel Spacing (2010,0376), row then column, of the film's display format; nil without two positive numbers.
+    public func printerPixelSpacing(filmBox: DicomFilmBox, metaSOPClassUID: String) -> [Double]? {
+        guard let format = displayFormat(filmBox: filmBox, metaSOPClassUID: metaSOPClassUID) else { return nil }
+        let spacing = Self.values(in: format, for: DicomPrintTag.printerPixelSpacing).compactMap { Double($0) }
+        return spacing.count == 2 && spacing.allSatisfy { $0.isFinite && $0 > 0 } ? spacing : nil
+    }
+    /// Height then width, in millimetres, of what an image box of the film's display format prints: its Rows and Columns
+    /// at Printer Pixel Spacing. nil when the configuration does not give both.
+    public func imageBoxSize(filmBox: DicomFilmBox, metaSOPClassUID: String) -> [Double]? {
+        guard let format = displayFormat(filmBox: filmBox, metaSOPClassUID: metaSOPClassUID),
+              let spacing = printerPixelSpacing(filmBox: filmBox, metaSOPClassUID: metaSOPClassUID),
+              let rows = format.int(for: .rows), let columns = format.int(for: .columns),
+              rows > 0, columns > 0 else { return nil }
+        return [Double(rows) * spacing[0], Double(columns) * spacing[1]]
+    }
+    /// The Supported Image Display Formats item for the film's layout, orientation, size and resolution.
+    func displayFormat(filmBox: DicomFilmBox, metaSOPClassUID: String) -> DicomDataSet? {
         guard let configuration = configuration(for: metaSOPClassUID) else { return nil }
-        let resolution = filmBox.requestedResolutionID ?? configuration.string(for: 0x2010_0054)
-        let item = configuration.sequenceItems(for: 0x2000_00A8).map(\.dataSet).first {
+        let resolution = filmBox.requestedResolutionID ?? configuration.string(for: DicomPrintTag.defaultPrinterResolutionID)
+        return configuration.sequenceItems(for: DicomPrintTag.supportedImageDisplayFormatsSequence).map(\.dataSet).first {
             $0.string(for: DicomPrintTag.imageDisplayFormat) == filmBox.imageDisplayFormat &&
             $0.string(for: DicomPrintTag.filmOrientation) == filmBox.orientation.rawValue &&
             $0.string(for: DicomPrintTag.filmSizeID) == filmBox.filmSizeID &&
-            (resolution == nil || $0.string(for: 0x2010_0052) == resolution)
+            (resolution == nil || $0.string(for: DicomPrintTag.printerResolutionID) == resolution)
         }
-        guard let value = item?.string(for: 0x2020_00A0) else { return false }
-        return value == "YES"
+    }
+    /// Every value of a multi-valued attribute. The reader holds them apart; a data set built in memory may hold them
+    /// in one text, separated by backslashes.
+    static func values(in dataSet: DicomDataSet, for tag: Int) -> [String] {
+        dataSet.strings(for: tag).flatMap(\.dicomMultiValues)
     }
 }
 public struct DicomPrintPeerCapabilities: Equatable, Sendable {
@@ -1250,9 +1336,20 @@ extension DicomPrintJob {
                 limits: DicomPrintLimits = DicomPrintLimits(),
                 makeBitmap: () throws -> DicomRenderedBitmap) throws {
         let bytes = try limits.validateDimensions(width: width, height: height)
-        guard limits.maximumFilmsPerJob >= 1, limits.imageBoxesPerFilm >= 1,
-              bytes <= limits.bytesPerFilm, bytes <= limits.bytesPerJob else {
-            throw DicomPrintManagementError.limitExceeded("film or job budget")
+        guard limits.maximumFilmsPerJob >= 1 else {
+            throw DicomPrintManagementError.limitExceeded(.filmsPerJob(requested: 1, limit: limits.maximumFilmsPerJob))
+        }
+        guard limits.imageBoxesPerFilm >= 1 else {
+            throw DicomPrintManagementError.limitExceeded(
+                .imageBoxesPerFilm(requested: 1, limit: limits.imageBoxesPerFilm))
+        }
+        guard bytes <= limits.bytesPerFilm else {
+            throw DicomPrintManagementError.limitExceeded(
+                .bytesPerFilm(requested: Int64(bytes), limit: Int64(limits.bytesPerFilm)))
+        }
+        guard bytes <= limits.bytesPerJob else {
+            throw DicomPrintManagementError.limitExceeded(
+                .bytesPerJob(requested: Int64(bytes), limit: Int64(limits.bytesPerJob)))
         }
         let format = try DicomImageDisplayFormat(wireValue: template.filmBox.imageDisplayFormat)
         guard let capacity = format.imageBoxCapacity ?? template.filmBox.expectedImageBoxCount, capacity > 0 else {
@@ -1260,7 +1357,7 @@ extension DicomPrintJob {
         }
         let bitmap = try makeBitmap()
         guard bitmap.width == width, bitmap.height == height else {
-            throw DicomPrintManagementError.limitExceeded("bitmap differs from declared dimensions")
+            throw DicomPrintManagementError.limitExceeded(.bitmapSizeMismatch)
         }
         try self.init(filmSession: template.filmSession, filmBox: template.filmBox,
                       imageBoxes: [DicomImageBox(bitmap: bitmap)], limits: limits)
@@ -1289,21 +1386,25 @@ public struct DicomPrintFilmInput {
 }
 extension DicomPrintLimits {
     public func validate(inputs: [DicomPrintFilmInput]) throws {
-        guard !inputs.isEmpty, inputs.count <= maximumFilmsPerJob else {
-            throw DicomPrintManagementError.limitExceeded("maximumFilmsPerJob")
+        guard !inputs.isEmpty else { throw DicomPrintManagementError.emptyImageList }
+        guard inputs.count <= maximumFilmsPerJob else {
+            throw DicomPrintManagementError.limitExceeded(
+                .filmsPerJob(requested: inputs.count, limit: maximumFilmsPerJob))
         }
-        var total = 0
+        var jobBytes: Int64 = 0
         for film in inputs {
             guard !film.images.isEmpty else { throw DicomPrintManagementError.emptyImageList }
-            guard film.images.count <= imageBoxesPerFilm, film.annotations.count <= annotationsPerFilm else {
-                throw DicomPrintManagementError.limitExceeded("imageBoxesPerFilm or annotationsPerFilm")
+            guard film.annotations.count <= annotationsPerFilm else {
+                throw DicomPrintManagementError.limitExceeded(
+                    .annotationsPerFilm(requested: film.annotations.count, limit: annotationsPerFilm))
             }
             let format = try DicomImageDisplayFormat(wireValue: film.filmBox.imageDisplayFormat)
             guard let capacity = format.imageBoxCapacity ?? film.filmBox.expectedImageBoxCount, capacity > 0 else {
                 throw DicomPrintManagementError.expectedImageBoxCountRequired
             }
             guard capacity <= imageBoxesPerFilm else {
-                throw DicomPrintManagementError.limitExceeded("imageBoxesPerFilm layout capacity")
+                throw DicomPrintManagementError.limitExceeded(
+                    .imageBoxesPerFilm(requested: capacity, limit: imageBoxesPerFilm))
             }
             guard film.images.count <= capacity else {
                 throw DicomPrintManagementError.imageCountExceedsLayout(imageCount: film.images.count, capacity: capacity)
@@ -1314,14 +1415,19 @@ extension DicomPrintLimits {
                     throw DicomPrintManagementError.invalidAnnotation(reason: "Missing format or duplicate positions.")
                 }
             }
-            var filmBytes = 0
+            var filmBytes: Int64 = 0
             for image in film.images {
-                let bytes = try validateDimensions(width: image.width, height: image.height)
-                guard bytes <= bytesPerFilm - filmBytes, bytes <= bytesPerJob - total else {
-                    throw DicomPrintManagementError.limitExceeded("bytesPerFilm or bytesPerJob")
-                }
-                total += bytes; filmBytes += bytes
+                filmBytes += try Int64(validateDimensions(width: image.width, height: image.height))
             }
+            guard filmBytes <= Int64(bytesPerFilm) else {
+                throw DicomPrintManagementError.limitExceeded(
+                    .bytesPerFilm(requested: filmBytes, limit: Int64(bytesPerFilm)))
+            }
+            jobBytes += filmBytes
+        }
+        guard jobBytes <= Int64(bytesPerJob) else {
+            throw DicomPrintManagementError.limitExceeded(
+                .bytesPerJob(requested: jobBytes, limit: Int64(bytesPerJob)))
         }
     }
 }
@@ -1337,7 +1443,7 @@ extension DicomPrintJob {
                 if cancellationToken.isCancelled { throw DicomPrintManagementError.cancelled }
                 let bitmap = try image.makeBitmap()
                 guard bitmap.width == image.width, bitmap.height == image.height else {
-                    throw DicomPrintManagementError.limitExceeded("bitmap differs from declared dimensions")
+                    throw DicomPrintManagementError.limitExceeded(.bitmapSizeMismatch)
                 }
                 return try DicomImageBox(position: index + 1, bitmap: bitmap)
             }, annotations: film.annotations)

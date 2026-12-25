@@ -22,7 +22,8 @@ public struct DicomWebError: Error, Equatable, Sendable, LocalizedError, CustomS
     public let kind: Kind
     public let statusCode: Int
     public let code: String?
-    /// Seconds the server asked to wait before trying again (`Retry-After`, given in seconds or as an HTTP date).
+    /// Seconds the server asked to wait before trying again (`Retry-After`, given in seconds or as an HTTP date); nil
+    /// when it asked for more than seven days.
     public private(set) var retryAfter: TimeInterval? = nil
     /// The response's `Warning` header.
     public private(set) var warning: String? = nil
@@ -87,8 +88,17 @@ public struct DicomWebError: Error, Equatable, Sendable, LocalizedError, CustomS
 
     static let maximumBodyPreviewBytes = 4 * 1024
 
-    /// `Retry-After` as delta-seconds or an HTTP date (RFC 9110 10.2.3); a date already past means no wait.
-    static func retryAfter(_ value: String, now: Date) -> TimeInterval? {
+    /// The longest `Retry-After` kept, in seconds: seven days.
+    package static let maximumRetryAfter: TimeInterval = 7 * 24 * 60 * 60
+
+    /// `Retry-After` as delta-seconds or an HTTP date (RFC 9110 10.2.3); a date already past means no wait, and a wait
+    /// beyond `maximumRetryAfter` is dropped, as is a number of digits too long for a finite value.
+    package static func retryAfter(_ value: String, now: Date) -> TimeInterval? {
+        guard let seconds = retryAfterSeconds(value, now: now), seconds <= maximumRetryAfter else { return nil }
+        return seconds
+    }
+
+    private static func retryAfterSeconds(_ value: String, now: Date) -> TimeInterval? {
         let value = value.trimmingCharacters(in: .whitespaces)
         if !value.isEmpty, value.allSatisfy(\.isASCIIDigit) { return TimeInterval(value) }
         for format in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"] {

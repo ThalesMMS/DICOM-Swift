@@ -28,6 +28,8 @@ public struct DicomWebCapabilities: Codable, Equatable, Sendable {
     public let application: Application
     public let mediaTypes: [String]
     public let fuzzyMatching: Bool?
+    public let emptyValueMatching: Bool?
+    public let multipleValueMatching: Bool?
     public let maximumSearchResults: Int?
     public let maximumRequestBodyBytes: Int?
     public let notificationConnection: String?

@@ -40,12 +40,18 @@ public struct DicomIngestCoordinator: Sendable {
     public func ingest(part10Data: Data) async throws -> DicomIngestResult {
         try await ingest(part10Data: part10Data, stagingFrom: nil)
     }
+    /// Keeps `part10Data` in `.conflicts` even when no receipt names another object of its UID: the host's own
+    /// catalog does. Bytes a receipt already names are a duplicate, as in `ingest(part10Data:)`.
+    public func ingestConflict(part10Data: Data) async throws -> DicomIngestResult {
+        try await ingest(part10Data: part10Data, stagingFrom: nil, asConflict: true)
+    }
     /// `file`, when given, holds `part10Data` and is renamed into staging instead of written.
-    private func ingest(part10Data: Data, stagingFrom file: URL?) async throws -> DicomIngestResult {
+    private func ingest(part10Data: Data, stagingFrom file: URL?,
+                        asConflict: Bool = false) async throws -> DicomIngestResult {
         await registrar.gate.acquire()
         do {
             try await completePendingPromotions()
-            let result = try await receive(part10Data, stagingFrom: file)
+            let result = try await receive(part10Data, stagingFrom: file, asConflict: asConflict)
             await registrar.gate.release()
             return result
         } catch {
@@ -70,8 +76,10 @@ public struct DicomIngestCoordinator: Sendable {
               request.transferSyntax == instance.transferSyntax else { throw DicomIngestError.invalidIdentity }
         return try await ingest(part10Data: bytes, stagingFrom: instance.part10FileURL)
     }
-    private func receive(_ bytes: Data, stagingFrom file: URL?) async throws -> DicomIngestResult {
+    private func receive(_ bytes: Data, stagingFrom file: URL?, asConflict: Bool) async throws -> DicomIngestResult {
         var entry = DicomIngestJournalEntry(root: root)
+        // Journaled from the first checkpoint, so a replay publishes the object as a conflict too.
+        if asConflict { entry.conflictSHA256 = "unknown" }
         var checkpoints = [checkpoint(&entry, .received, .intent),
                            checkpoint(&entry, .received, .done),
                            checkpoint(&entry, .validated, .intent)]
@@ -160,7 +168,7 @@ public struct DicomIngestCoordinator: Sendable {
             }
             let conflict: Bool
             if case .conflict(let existing) = classification { conflict = true; entry.conflictSHA256 = existing ?? "unknown" }
-            else { conflict = false }
+            else { conflict = entry.conflictSHA256 != nil }
             entry.finalPath = try uniquePath(uid: uid, hash: hash, conflict: conflict)
             try await mark(&entry, .published, .intent)
         }
@@ -208,7 +216,7 @@ public struct DicomIngestCoordinator: Sendable {
             registrationConfirmed = true
             try await mark(&entry, .registered, .done)
             await emitLifecycle(.available, entry: entry, subject: subject, durability: achieved)
-            if record.isConflict {
+            if record.isConflict, !registrar.retainsConflicts {
                 DicomConflictRetention.enforce(in: record.path.deletingLastPathComponent(),
                                               preserving: preservingConflicts.union([record.path]), fileSystem: fileSystem)
             }

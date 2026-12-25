@@ -160,6 +160,8 @@ public struct DicomDirectoryDiagnostic: Equatable, Sendable {
         case sequentialFallback
         /// Offset of the Last Directory Record of the Root Directory Entity does not name the last root record reached.
         case lastRootOffsetMismatch
+        /// The lower-level chains of the generic record tree nest deeper than the reader follows; the chain was cut there.
+        case depthLimitExceeded
     }
 
     public let code: Code
@@ -244,9 +246,18 @@ public enum DicomDirectoryReader {
         })
         guard !recordsByOffset.isEmpty else { return nil }
 
-        func siblingRecords(startingAt offset: Int, expecting types: Set<String>) -> [DicomDirectoryRecord] {
+        // One set per level for the whole hierarchy: a record belongs to a single directory entity, and records that
+        // share a lower-level list would otherwise expand it once each, at every level (issue #4065). The levels do
+        // not share a set: a chain that runs into records of another level only reports them, and their own parent
+        // still places them.
+        var visitedPatients: Set<Int> = []
+        var visitedStudies: Set<Int> = []
+        var visitedSeries: Set<Int> = []
+        var visitedLeaves: Set<Int> = []
+        func siblingRecords(startingAt offset: Int,
+                            expecting types: Set<String>,
+                            visited visitedOffsets: inout Set<Int>) -> [DicomDirectoryRecord] {
             var siblings: [DicomDirectoryRecord] = []
-            var visitedOffsets: Set<Int> = []
             var currentOffset = offset
 
             while currentOffset > 0 {
@@ -269,17 +280,17 @@ public enum DicomDirectoryReader {
             return siblings
         }
 
-        let roots = siblingRecords(startingAt: firstRootOffset, expecting: ["PATIENT"])
+        let roots = siblingRecords(startingAt: firstRootOffset, expecting: ["PATIENT"], visited: &visitedPatients)
         if let last = dataSet.int(for: DicomDirectoryTags.offsetOfLastRootRecord), let reached = roots.last?.itemOffset, last != reached {
             diagnostics.append(.init(code: .lastRootOffsetMismatch, offset: last, detail: "last root record reached at \(reached)"))
         }
         return roots.compactMap { patientRecord in
             guard patientRecord.recordType == "PATIENT" else { return nil }
-            let studies = siblingRecords(startingAt: patientRecord.lowerRecordOffset, expecting: ["STUDY"]).compactMap { studyRecord -> DicomDirectoryStudy? in
+            let studies = siblingRecords(startingAt: patientRecord.lowerRecordOffset, expecting: ["STUDY"], visited: &visitedStudies).compactMap { studyRecord -> DicomDirectoryStudy? in
                 guard studyRecord.recordType == "STUDY" else { return nil }
-                let series = siblingRecords(startingAt: studyRecord.lowerRecordOffset, expecting: ["SERIES"]).compactMap { seriesRecord -> DicomDirectorySeries? in
+                let series = siblingRecords(startingAt: studyRecord.lowerRecordOffset, expecting: ["SERIES"], visited: &visitedSeries).compactMap { seriesRecord -> DicomDirectorySeries? in
                     guard seriesRecord.recordType == "SERIES" else { return nil }
-                    let images = siblingRecords(startingAt: seriesRecord.lowerRecordOffset, expecting: leafRecordTypes).compactMap { imageRecord -> DicomDirectoryImage? in
+                    let images = siblingRecords(startingAt: seriesRecord.lowerRecordOffset, expecting: leafRecordTypes, visited: &visitedLeaves).compactMap { imageRecord -> DicomDirectoryImage? in
                         guard leafRecordTypes.contains(imageRecord.recordType) else { return nil }
                         return image(from: imageRecord)
                     }
@@ -430,7 +441,10 @@ public enum DicomDirectoryWriter {
                 mediaStorageSOPInstanceUID: mediaStorageSOPInstanceUID ?? self.mediaStorageSOPInstanceUID(for: directory)
             )
         )
-        try patchRecordOffsets(records: records, in: &data)
+        let rootRecordIndices = records.indices.filter {
+            records[$0].dataSet.string(for: DicomDirectoryTags.directoryRecordType) == "PATIENT"
+        }
+        try patchRecordOffsets(records: records, rootRecordIndices: rootRecordIndices, in: &data)
         return data
     }
 
@@ -531,40 +545,71 @@ public enum DicomDirectoryWriter {
         return "2.25.\(hash)"
     }
 
-    private static func patchRecordOffsets(records: [WritableDicomDirectoryRecord], in data: inout Data) throws {
+    static func patchRecordOffsets(records: [WritableDicomDirectoryRecord], rootRecordIndices: [Int],
+                                   in data: inout Data) throws {
         let itemOffsets = findDirectoryRecordItemOffsets(in: data)
         guard itemOffsets.count == records.count else {
             throw DicomDirectoryError.invalidDICOMDIR("Unable to locate encoded directory record items")
         }
 
         for (index, record) in records.enumerated() {
-            let itemStart = itemOffsets[index].itemStart
-            let itemEnd = itemOffsets[index].itemEnd
+            let elements = itemOffsets[index].itemStart + 8..<itemOffsets[index].itemEnd
             let nextOffset = record.nextRecordIndex.map { UInt32(itemOffsets[$0].itemStart) } ?? 0
             let lowerOffset = record.lowerRecordIndex.map { UInt32(itemOffsets[$0].itemStart) } ?? 0
             try patchUL(tag: DicomDirectoryTags.offsetOfNextDirectoryRecord,
                         value: nextOffset,
                         in: &data,
-                        range: itemStart..<itemEnd)
+                        range: elements)
             try patchUL(tag: DicomDirectoryTags.offsetOfLowerLevelDirectoryEntity,
                         value: lowerOffset,
                         in: &data,
-                        range: itemStart..<itemEnd)
+                        range: elements)
         }
 
-        let rootRecordIndices = records.indices.filter {
-            records[$0].dataSet.string(for: DicomDirectoryTags.directoryRecordType) == "PATIENT"
-        }
         let firstRootOffset = rootRecordIndices.first.map { UInt32(itemOffsets[$0].itemStart) } ?? 0
         let lastRootOffset = rootRecordIndices.last.map { UInt32(itemOffsets[$0].itemStart) } ?? 0
         try patchUL(tag: DicomDirectoryTags.offsetOfFirstRootRecord,
                     value: firstRootOffset,
                     in: &data,
-                    range: 0..<data.count)
+                    range: fileElements(of: data))
         try patchUL(tag: DicomDirectoryTags.offsetOfLastRootRecord,
                     value: lastRootOffset,
                     in: &data,
-                    range: 0..<data.count)
+                    range: fileElements(of: data))
+    }
+
+    /// `output` is `source`, a DICOMDIR, after a rewrite of its data set that kept every directory record in its
+    /// place: the root, next-record and lower-level offsets of `output` still name byte positions of `source`, and
+    /// each is replaced by the position the same record has in `output` (issue #3438). An offset of `source` that
+    /// names no record is left as it is.
+    static func relinkingRecordOffsets(in output: Data, from source: Data) throws -> Data {
+        let before = try DicomDirectoryDataSetParser.parsePart10DataWithDirectoryRecordOffsets(source)
+        let after = try DicomDirectoryDataSetParser.parsePart10DataWithDirectoryRecordOffsets(output)
+        let items = before.dataSet.sequenceItems(for: DicomDirectoryTags.directoryRecordSequence)
+        guard before.directoryRecordItemOffsets.count == items.count,
+              after.directoryRecordItemOffsets.count == items.count else {
+            throw DicomDirectoryError.invalidDICOMDIR("A rewrite of a DICOMDIR cannot add or remove directory records")
+        }
+        // The nested records have offsets of their own, and only those of the records of the directory are moved here.
+        guard items.allSatisfy({ $0.dataSet.sequenceItems(for: DicomDirectoryTags.directoryRecordSequence).isEmpty }) else {
+            throw DicomDirectoryError.invalidDICOMDIR("A rewrite cannot relink records with a nested Directory Record Sequence")
+        }
+        let moved = Dictionary(zip(before.directoryRecordItemOffsets, after.directoryRecordItemOffsets),
+                               uniquingKeysWith: { first, _ in first })
+        var data = output
+        func relink(_ tag: Int, in dataSet: DicomDataSet, range: Range<Int>) throws {
+            guard let old = dataSet.int(for: tag), let new = moved[old] else { return }
+            try patchUL(tag: tag, value: UInt32(new), in: &data, range: range)
+        }
+        for (index, item) in items.enumerated() {
+            let start = after.directoryRecordItemOffsets[index] + 8
+            let end = index + 1 < items.count ? after.directoryRecordItemOffsets[index + 1] : data.count
+            try relink(DicomDirectoryTags.offsetOfNextDirectoryRecord, in: item.dataSet, range: start..<end)
+            try relink(DicomDirectoryTags.offsetOfLowerLevelDirectoryEntity, in: item.dataSet, range: start..<end)
+        }
+        try relink(DicomDirectoryTags.offsetOfFirstRootRecord, in: before.dataSet, range: fileElements(of: data))
+        try relink(DicomDirectoryTags.offsetOfLastRootRecord, in: before.dataSet, range: fileElements(of: data))
+        return data
     }
 
     private static func findDirectoryRecordItemOffsets(in data: Data) -> [(itemStart: Int, itemEnd: Int)] {
@@ -588,18 +633,33 @@ public enum DicomDirectoryWriter {
         return offsets
     }
 
+    /// The File Meta Information and the root data set of a DICOMDIR, after its preamble and prefix.
+    private static func fileElements(of data: Data) -> Range<Int> { min(132, data.count)..<data.count }
+
+    /// `range` starts at an element in Explicit VR Little Endian. The element to patch is found by going from one to the
+    /// next, without looking into their values: a sequence inside a directory record can hold an offset with the same tag.
     private static func patchUL(tag: Int, value: UInt32, in data: inout Data, range: Range<Int>) throws {
-        let group = UInt16((tag >> 16) & 0xFFFF)
-        let element = UInt16(tag & 0xFFFF)
-        let header = Data([
-            UInt8(group & 0x00FF), UInt8(group >> 8),
-            UInt8(element & 0x00FF), UInt8(element >> 8),
-            0x55, 0x4C, 0x04, 0x00
-        ])
-        guard let headerRange = data[range].range(of: header) else {
-            throw DicomDirectoryError.invalidDICOMDIR("Unable to patch directory record offset")
+        var offset = range.lowerBound
+        while offset + 8 <= range.upperBound,
+              let group = data.dicomIntegerIfPresent(at: offset, as: UInt16.self, littleEndian: true),
+              let element = data.dicomIntegerIfPresent(at: offset + 2, as: UInt16.self, littleEndian: true),
+              let vr = DicomVR(code: String(decoding: data[offset + 4..<offset + 6], as: UTF8.self)),
+              let shortLength = data.dicomIntegerIfPresent(at: offset + 6, as: UInt16.self, littleEndian: true) {
+            offset += 8
+            var length = Int(shortLength)
+            if vr.uses32BitLength {
+                guard let longLength = data.dicomIntegerIfPresent(at: offset, as: UInt32.self, littleEndian: true) else { break }
+                length = Int(longLength)
+                offset += 4
+            }
+            if Int(group) << 16 | Int(element) == tag {
+                guard vr == .UL, length == 4, offset + 4 <= range.upperBound else { break }
+                writeUInt32LittleEndian(value, to: &data, at: offset)
+                return
+            }
+            offset += length
         }
-        writeUInt32LittleEndian(value, to: &data, at: headerRange.upperBound)
+        throw DicomDirectoryError.invalidDICOMDIR("Unable to patch directory record offset")
     }
 
     private static func writeUInt32LittleEndian(_ value: UInt32, to data: inout Data, at offset: Int) {
@@ -610,7 +670,7 @@ public enum DicomDirectoryWriter {
     }
 }
 
-private struct DicomDirectoryRecord {
+struct DicomDirectoryRecord {
     let dataSet: DicomDataSet
     let itemOffset: Int?
 
@@ -631,16 +691,17 @@ private struct DicomDirectoryRecord {
     }
 }
 
-private struct WritableDicomDirectoryRecord {
+struct WritableDicomDirectoryRecord {
     var dataSet: DicomDataSet
     var nextRecordIndex: Int?
     var lowerRecordIndex: Int?
 
+    /// A record declares the character set of its own text (issue #3866): one record inherits nothing from another.
     static func patient(_ patient: DicomDirectoryPatient) -> WritableDicomDirectoryRecord {
         WritableDicomDirectoryRecord(dataSet: DicomDataSet(elements: baseElements(type: "PATIENT") + [
             requiredString(DicomTag.patientID.rawValue, .LO, patient.patientID),
             requiredString(DicomTag.patientName.rawValue, .PN, patient.patientName)
-        ]))
+        ]).declaringCharacterSetForText())
     }
 
     static func study(_ study: DicomDirectoryStudy) -> WritableDicomDirectoryRecord {
@@ -651,7 +712,7 @@ private struct WritableDicomDirectoryRecord {
             requiredString(DicomTag.studyDescription.rawValue, .LO, study.studyDescription),
             requiredString(DicomTag.studyInstanceUID.rawValue, .UI, study.studyInstanceUID),
             requiredString(DicomTag.studyID.rawValue, .SH, study.studyID)
-        ]))
+        ]).declaringCharacterSetForText())
     }
 
     static func series(_ series: DicomDirectorySeries) -> WritableDicomDirectoryRecord {
@@ -661,7 +722,7 @@ private struct WritableDicomDirectoryRecord {
             series.seriesNumber.map {
                 DicomDataElement(tag: DicomTag.seriesNumber.rawValue, vr: .IS, value: .signedIntegers([$0]))
             } ?? DicomDataElement(tag: DicomTag.seriesNumber.rawValue, vr: .IS, value: .empty)
-        ]))
+        ]).declaringCharacterSetForText())
     }
 
     static func image(_ image: DicomDirectoryImage) -> WritableDicomDirectoryRecord {
@@ -676,10 +737,10 @@ private struct WritableDicomDirectoryRecord {
         ].compactMap { $0 }))
     }
 
-    private static func baseElements(type: String) -> [DicomDataElement] {
+    static func baseElements(type: String, inUse: Bool = true) -> [DicomDataElement] {
         [
             DicomDataElement(tag: DicomDirectoryTags.offsetOfNextDirectoryRecord, vr: .UL, value: .unsignedIntegers([0])),
-            DicomDataElement(tag: DicomDirectoryTags.recordInUseFlag, vr: .US, value: .unsignedIntegers([0xFFFF])),
+            DicomDataElement(tag: DicomDirectoryTags.recordInUseFlag, vr: .US, value: .unsignedIntegers([inUse ? 0xFFFF : 0])),
             DicomDataElement(tag: DicomDirectoryTags.offsetOfLowerLevelDirectoryEntity, vr: .UL, value: .unsignedIntegers([0])),
             DicomDataElement(tag: DicomDirectoryTags.directoryRecordType, vr: .CS, value: .strings([type]))
         ]
@@ -698,7 +759,7 @@ private struct WritableDicomDirectoryRecord {
     }
 }
 
-private enum DicomDirectoryTags {
+enum DicomDirectoryTags {
     static let fileSetID = 0x00041130
     static let offsetOfFirstRootRecord = 0x00041200
     static let offsetOfLastRootRecord = 0x00041202
@@ -714,12 +775,15 @@ private enum DicomDirectoryTags {
     static let referencedTransferSyntaxUIDInFile = 0x00041512
 }
 
-private struct ParsedDicomDirectoryDataSet {
+struct ParsedDicomDirectoryDataSet {
     let dataSet: DicomDataSet
     let directoryRecordItemOffsets: [Int]
 }
 
-private enum DicomDirectoryDataSetParser {
+enum DicomDirectoryDataSetParser {
+    /// Length of a sequence or an item that ends at its delimitation item (PS3.5 7.5.2).
+    private static let undefinedLength = 0xFFFF_FFFF
+
     static func parsePart10Data(_ data: Data) throws -> DicomDataSet {
         try parsePart10DataWithDirectoryRecordOffsets(data).dataSet
     }
@@ -736,24 +800,34 @@ private enum DicomDirectoryDataSetParser {
             data,
             offset: &offset,
             end: data.count,
+            endsAtDelimiter: false,
             littleEndian: true,
             inheritedCharacterSet: .defaultCharacterSet,
+            sequenceDepth: 0,
             directoryRecordItemOffsets: &directoryRecordItemOffsets
         )
         return ParsedDicomDirectoryDataSet(dataSet: dataSet,
                                            directoryRecordItemOffsets: directoryRecordItemOffsets)
     }
 
+    /// With `endsAtDelimiter`, the data set is an item of undefined length: it ends at its Item Delimitation Item,
+    /// which must come before `end`, the end of what holds the item.
     private static func parseDataSet(_ data: Data,
                                      offset: inout Int,
                                      end: Int,
+                                     endsAtDelimiter: Bool,
                                      littleEndian: Bool,
                                      inheritedCharacterSet: DicomSpecificCharacterSet,
+                                     sequenceDepth: Int,
                                      directoryRecordItemOffsets: inout [Int]) throws -> DicomDataSet {
         var elements: [DicomDataElement] = []
         var characterSet = inheritedCharacterSet
         while offset + 8 <= end {
             let tag = try readTag(data, offset: &offset, littleEndian: littleEndian)
+            if endsAtDelimiter, tag == 0xFFFEE00D {
+                offset += 4
+                return DicomDataSet(elements: elements)
+            }
             if tag == 0xFFFEE00D || tag == 0xFFFEE0DD {
                 break
             }
@@ -769,19 +843,29 @@ private enum DicomDirectoryDataSetParser {
             } else {
                 length = Int(try readUInt16(data, offset: &offset, littleEndian: littleEndian))
             }
-            guard offset + length <= end else {
+            let hasUndefinedLength = vr == .SQ && length == undefinedLength
+            guard hasUndefinedLength || offset + length <= end else {
                 throw DicomDirectoryError.invalidDICOMDIR("Element length exceeds DICOMDIR size")
             }
 
             if vr == .SQ {
-                let sequenceEnd = offset + length
+                // Each level costs 20 bytes of file: without a limit, a few kilobytes exhaust the stack while the
+                // levels are read or, later, while the nested items are released (issue #4064).
+                let maximumDepth = DicomDataSetParseLimits.default.maximumSequenceDepth
+                guard sequenceDepth < maximumDepth else {
+                    throw DicomDirectoryError.invalidDICOMDIR("Sequences nest deeper than \(maximumDepth) levels")
+                }
+                let sequenceEnd = hasUndefinedLength ? end : offset + length
                 let items = try parseSequenceItems(
                     data,
                     offset: &offset,
                     end: sequenceEnd,
+                    endsAtDelimiter: hasUndefinedLength,
                     littleEndian: littleEndian,
                     characterSet: characterSet,
-                    captureItemOffsets: tag == DicomDirectoryTags.directoryRecordSequence,
+                    sequenceDepth: sequenceDepth + 1,
+                    // The offsets pair with the records by index: a sequence nested in one would shift the later ones.
+                    captureItemOffsets: sequenceDepth == 0 && tag == DicomDirectoryTags.directoryRecordSequence,
                     directoryRecordItemOffsets: &directoryRecordItemOffsets
                 )
                 elements.append(DicomDataElement(tag: tag, vr: vr, value: .sequence(items)))
@@ -801,14 +885,19 @@ private enum DicomDirectoryDataSetParser {
                 }
             }
         }
+        guard !endsAtDelimiter else {
+            throw DicomDirectoryError.invalidDICOMDIR("Item of undefined length without its delimitation item")
+        }
         return DicomDataSet(elements: elements)
     }
 
     private static func parseSequenceItems(_ data: Data,
                                            offset: inout Int,
                                            end: Int,
+                                           endsAtDelimiter: Bool,
                                            littleEndian: Bool,
                                            characterSet: DicomSpecificCharacterSet,
+                                           sequenceDepth: Int,
                                            captureItemOffsets: Bool,
                                            directoryRecordItemOffsets: inout [Int]) throws -> [DicomSequenceItem] {
         var items: [DicomSequenceItem] = []
@@ -816,24 +905,35 @@ private enum DicomDirectoryDataSetParser {
             let itemStart = offset
             let itemTag = try readTag(data, offset: &offset, littleEndian: littleEndian)
             let length = Int(try readUInt32(data, offset: &offset, littleEndian: littleEndian))
+            if endsAtDelimiter, itemTag == 0xFFFEE0DD {
+                return items
+            }
+            let hasUndefinedLength = length == undefinedLength
             guard itemTag == 0xFFFEE000,
-                  offset + length <= end else {
+                  hasUndefinedLength || offset + length <= end else {
                 throw DicomDirectoryError.invalidDICOMDIR("Invalid sequence item")
             }
             if captureItemOffsets {
                 directoryRecordItemOffsets.append(itemStart)
             }
-            let itemEnd = offset + length
+            let itemEnd = hasUndefinedLength ? end : offset + length
             let dataSet = try parseDataSet(
                 data,
                 offset: &offset,
                 end: itemEnd,
+                endsAtDelimiter: hasUndefinedLength,
                 littleEndian: littleEndian,
                 inheritedCharacterSet: characterSet,
+                sequenceDepth: sequenceDepth,
                 directoryRecordItemOffsets: &directoryRecordItemOffsets
             )
             items.append(DicomSequenceItem(dataSet: dataSet))
-            offset = itemEnd
+            if !hasUndefinedLength {
+                offset = itemEnd
+            }
+        }
+        guard !endsAtDelimiter else {
+            throw DicomDirectoryError.invalidDICOMDIR("Sequence of undefined length without its delimitation item")
         }
         return items
     }

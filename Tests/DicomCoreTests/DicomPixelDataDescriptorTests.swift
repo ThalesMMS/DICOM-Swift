@@ -56,6 +56,90 @@ final class DicomPixelDataDescriptorTests: XCTestCase {
         XCTAssertEqual(descriptor.byteRange(forFrame: 1), 100..<101)
     }
 
+    func test_hugeFrameCount_layoutAnswersForAnyFrameWithoutAnOffsetPerFrame() throws {
+        let frames = 999_999_999_999
+        let descriptor = try XCTUnwrap(DicomPixelDataDescriptor(
+            rows: 512, columns: 512, numberOfFrames: frames,
+            bitsAllocated: 16, bitsStored: 16, highBit: 15,
+            pixelRepresentation: 0, samplesPerPixel: 1, planarConfiguration: nil,
+            photometricInterpretation: "MONOCHROME2", pixelDataOffset: 100
+        ))
+
+        let last = 100 + (frames - 1) * 524_288
+        XCTAssertEqual(descriptor.byteRange(forFrame: frames - 1), last..<(last + 524_288))
+        XCTAssertNil(descriptor.byteRange(forFrame: frames))
+    }
+
+    func test_frameOffsets_matchTheRangeOfEachFrame() throws {
+        for (rows, columns, bits) in [(3, 5, 1), (7, 1, 1), (4, 2, 1), (3, 5, 8), (2, 3, 16)] {
+            let descriptor = try XCTUnwrap(DicomPixelDataDescriptor(
+                rows: rows, columns: columns, numberOfFrames: 9,
+                bitsAllocated: bits, bitsStored: bits, highBit: bits - 1,
+                pixelRepresentation: 0, samplesPerPixel: 1, planarConfiguration: nil,
+                photometricInterpretation: "MONOCHROME2", pixelDataOffset: 11
+            ))
+            let expected = (0..<9).map { 11 * 8 + $0 * rows * columns * bits }
+
+            XCTAssertEqual(descriptor.frameBitOffsets, expected)
+            XCTAssertEqual(descriptor.frameOffsets, expected.map { $0 / 8 })
+            XCTAssertEqual((0..<9).map { descriptor.bitRange(forFrame: $0)?.lowerBound }, expected)
+            XCTAssertEqual((0..<9).map { descriptor.byteRange(forFrame: $0)?.lowerBound }, expected.map { $0 / 8 })
+        }
+    }
+
+    func test_declaredFramesBeyondTheFile_haveNoLayoutAndCountOnlyStorableFrames() throws {
+        for declared in [3, 3_000_000_000, 999_999_999_999, Int.max] {
+            let url = try makeTemporaryDICOM(
+                bitsAllocated: 8,
+                bitsStored: 8,
+                highBit: 7,
+                pixelRepresentation: 0,
+                samplesPerPixel: 1,
+                width: 2,
+                height: 2,
+                numberOfFrames: declared,
+                pixelBytes: Array(UInt8(0)..<UInt8(8))
+            )
+            defer { try? FileManager.default.removeItem(at: url) }
+
+            let decoder = try DCMDecoder(contentsOf: url)
+
+            XCTAssertEqual(decoder.nImages, declared)
+            XCTAssertNil(decoder.pixelDataDescriptor)
+            XCTAssertNil(decoder.getAllFrames())
+            XCTAssertEqual(decoder.storableFrameCount, 2)
+            let reader = DicomDecodedFrameReader(decoder: decoder)
+            XCTAssertEqual(reader.frameCount, 2)
+            XCTAssertThrowsError(try reader.frame(at: 0))
+        }
+    }
+
+    /// Pixels kept at a Pixel Data Provider URL leave nothing in the file to measure the declared frames by.
+    func test_framesAtAProviderURL_keepTheDeclaredCountUpToALimit() throws {
+        for (declared, expected) in [(10, 10), (999_999_999_999, 100_000)] {
+            let dataSet = DicomDataSet(elements: [
+                DicomDataElement(tag: DicomTag.samplesPerPixel.rawValue, vr: .US, value: .unsignedIntegers([1])),
+                DicomDataElement(tag: DicomTag.photometricInterpretation.rawValue, vr: .CS, value: .strings(["MONOCHROME2"])),
+                DicomDataElement(tag: DicomTag.numberOfFrames.rawValue, vr: .IS, value: .strings(["\(declared)"])),
+                DicomDataElement(tag: DicomTag.rows.rawValue, vr: .US, value: .unsignedIntegers([512])),
+                DicomDataElement(tag: DicomTag.columns.rawValue, vr: .US, value: .unsignedIntegers([512])),
+                DicomDataElement(tag: DicomTag.bitsAllocated.rawValue, vr: .US, value: .unsignedIntegers([16])),
+                DicomDataElement(tag: DicomTag.bitsStored.rawValue, vr: .US, value: .unsignedIntegers([16])),
+                DicomDataElement(tag: DicomTag.highBit.rawValue, vr: .US, value: .unsignedIntegers([15])),
+                DicomDataElement(tag: DicomTag.pixelRepresentation.rawValue, vr: .US, value: .unsignedIntegers([0])),
+                DicomDataElement(tag: DicomTag.pixelDataProviderURL.rawValue, vr: .UR, value: .strings(["https://example.test/jpip"]))
+            ])
+            let decoder = try DCMDecoder(data: DicomDataSetWriter.part10Data(from: dataSet, options: DicomPart10WriterOptions(
+                transferSyntax: .jpipReferenced, mediaStorageSOPClassUID: "1.2.840.10008.5.1.4.1.1.7.3",
+                mediaStorageSOPInstanceUID: "2.25.373401"
+            )))
+
+            XCTAssertEqual(decoder.nImages, declared)
+            XCTAssertEqual(decoder.storableFrameCount, expected)
+            XCTAssertEqual(DicomDecodedFrameReader(decoder: decoder).frameCount, expected)
+        }
+    }
+
     func testSingleFrame16BitUnsignedDescriptorAndFrameAccess() throws {
         let pixelBytes = littleEndianBytes(values: [UInt16(1), UInt16(2), UInt16(3), UInt16(4)])
         let url = try makeTemporaryDICOM(

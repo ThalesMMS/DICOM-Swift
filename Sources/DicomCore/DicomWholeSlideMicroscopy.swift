@@ -203,7 +203,7 @@ public extension DCMDecoder {
     static let confocalMicroscopyTiledPyramidalImageStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.77.1.9"
 
     var wholeSlideMicroscopyMetadata: DicomWholeSlideMicroscopyMetadata? {
-        let dataSet = dataSet
+        let dataSet = dataSetWithoutPixelData
         let sopClassUID = dataSet.stringValue(for: Tags.sopClassUID)
         guard sopClassUID == Self.wholeSlideMicroscopyImageStorageSOPClassUID ||
                 sopClassUID == Self.confocalMicroscopyTiledPyramidalImageStorageSOPClassUID else {
@@ -219,6 +219,10 @@ public extension DCMDecoder {
 
         let paths = Self.opticalPaths(in: dataSet)
         let organization = DicomDimensionOrganizationType(rawValue: dataSet.stringValue(for: 0x0020_9311))
+        // A TILED_FULL frame has no item of its own: its tile is made from the declared count, which has to be one
+        // the Pixel Data can hold (issue #4129). The other organizations need an item per frame.
+        if organization == .tiledFull,
+           synchronized({ storableFrameCountUnsafe(declared: frameCount) }) < frameCount { return nil }
         let imageType = DicomWholeSlideImageType(rawValues: dataSet.strings(for: 0x0008_0008))
         let originData = dataSet.sequenceItems(for: Tags.totalPixelMatrixOriginSequence).first?.dataSet
         let origin: DicomSlideOrigin? = originData.flatMap {
@@ -250,7 +254,7 @@ public extension DCMDecoder {
         } else if organization != .tiledFull {
             let frames = dataSet.sequenceItems(for: Tags.perFrameFunctionalGroupsSequence)
             focalOffsets = Array(Set(frames.compactMap {
-                $0.dataSet.sequenceItems(for: Tags.planePositionSlideSequence).first?.dataSet
+                Self.functionalGroup(Tags.planePositionSlideSequence, of: $0.dataSet, shared: shared)?
                     .doubleValue(for: Tags.zOffsetSlide).map { $0 / 1000 }
             }.filter(\.isFinite))).sorted()
         }
@@ -425,6 +429,12 @@ private extension DCMDecoder {
         return nil
     }
 
+    /// The item of a functional group for a frame: its own, or the shared one when the frame has none. PS3.3
+    /// A.32.8 lets every frame of a slide share its Optical Path Identification and Plane Position (issue #4128).
+    static func functionalGroup(_ tag: Int, of frame: DicomDataSet, shared: DicomDataSet?) -> DicomDataSet? {
+        (frame.sequenceItems(for: tag).first ?? shared?.sequenceItems(for: tag).first)?.dataSet
+    }
+
     static func positionTiles(
         in dataSet: DicomDataSet, matrixWidth: Int, matrixHeight: Int,
         tileWidth: Int, tileHeight: Int, frameCount: Int,
@@ -437,6 +447,9 @@ private extension DCMDecoder {
         var diagnostics: [DicomWholeSlideDiagnostic] = []
         var unpositioned: [Int] = []
         let perFrame = dataSet.sequenceItems(for: Tags.perFrameFunctionalGroupsSequence)
+        // The order of the frames gives the tiles of TILED_FULL, whatever the groups say.
+        let shared = organization == .tiledFull
+            ? nil : dataSet.sequenceItems(for: Tags.sharedFunctionalGroupsSequence).first?.dataSet
         let across = matrixWidth / tileWidth + (matrixWidth % tileWidth == 0 ? 0 : 1)
         let down = matrixHeight / tileHeight + (matrixHeight % tileHeight == 0 ? 0 : 1)
         let isAuxiliary = imageType.flavor.map { $0 != .volume } ?? false
@@ -465,8 +478,8 @@ private extension DCMDecoder {
         }
         for index in 0..<frameCount {
             let frame = index < perFrame.count ? perFrame[index].dataSet : DicomDataSet()
-            let position = frame.sequenceItems(for: Tags.planePositionSlideSequence).first?.dataSet
-            let pathData = frame.sequenceItems(for: Tags.opticalPathIdentificationSequence).first?.dataSet
+            let position = functionalGroup(Tags.planePositionSlideSequence, of: frame, shared: shared)
+            let pathData = functionalGroup(Tags.opticalPathIdentificationSequence, of: frame, shared: shared)
             let explicitPath = pathData?.stringValue(for: Tags.opticalPathIdentifier)
             let column: Int
             let row: Int

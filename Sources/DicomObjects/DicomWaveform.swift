@@ -610,7 +610,7 @@ public enum DicomWaveformBuilder {
             throw DicomWaveformError.nonfiniteAnnotationValue
         }
 
-        let now = currentDicomDateTime()
+        let now = DicomLocalDateTime.values()
         let sopInstanceUID = options.sopInstanceUID ?? DicomDataSetWriter.makeUID()
         let studyInstanceUID = options.studyInstanceUID ?? DicomDataSetWriter.makeUID()
         let seriesInstanceUID = options.seriesInstanceUID ?? DicomDataSetWriter.makeUID()
@@ -686,7 +686,7 @@ public enum DicomWaveformBuilder {
     ) throws -> Data {
         let dataSet = try dataSet(multiplexGroups: multiplexGroups, annotations: annotations, displayScale: displayScale, options: options)
         return try DicomDataSetWriter.part10Data(
-            from: dataSet,
+            fromNewObject: dataSet,
             options: DicomPart10WriterOptions(
                 mediaStorageSOPClassUID: options.kind.storageSOPClassUID,
                 mediaStorageSOPInstanceUID: dataSet.string(for: .sopInstanceUID)
@@ -923,10 +923,7 @@ public enum DicomWaveformBuilder {
     }
 
     private static func codedConceptDataSet(_ concept: DicomCodedConcept) -> DicomDataSet {
-        var elements = [
-            string(.codeValue, vr: .SH, concept.codeValue),
-            string(.codingSchemeDesignator, vr: .SH, concept.codingSchemeDesignator)
-        ]
+        var elements = concept.codeElements
         if let meaning = concept.codeMeaning {
             elements.append(string(.codeMeaning, vr: .LO, meaning))
         }
@@ -979,21 +976,6 @@ public enum DicomWaveformBuilder {
         data.append(UInt8((value >> 8) & 0xFF))
         data.append(UInt8((value >> 16) & 0xFF))
         data.append(UInt8((value >> 24) & 0xFF))
-    }
-
-    private static func currentDicomDateTime() -> (date: String, time: String) {
-        let date = Date()
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        dateFormatter.dateFormat = "yyyyMMdd"
-
-        let timeFormatter = DateFormatter()
-        timeFormatter.locale = Locale(identifier: "en_US_POSIX")
-        timeFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        timeFormatter.dateFormat = "HHmmss"
-
-        return (dateFormatter.string(from: date), timeFormatter.string(from: date))
     }
 }
 

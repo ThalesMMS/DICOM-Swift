@@ -99,6 +99,14 @@ public struct DicomWebMultipartStreamParser: Sendable {
     }
 
     public mutating func feed(_ chunk: Data) throws -> [DicomWebMultipartEvent] {
+        var events: [DicomWebMultipartEvent] = []
+        try feed(chunk, into: &events)
+        return events
+    }
+
+    /// Appends the events of `chunk`. When this throws, `events` still has those read before the failure: the parts
+    /// that ended before it are whole.
+    mutating func feed(_ chunk: Data, into events: inout [DicomWebMultipartEvent]) throws {
         try Task.checkCancellation()
         guard state != .finished else { throw DicomWebMultipartStreamError.invalidState }
         if var probe = compatibilityProbe {
@@ -109,21 +117,20 @@ public struct DicomWebMultipartStreamParser: Sendable {
             let folded = probe.map { (65...90).contains($0) ? $0 + 32 : $0 }
             if signature.starts(with: folded), probe.count < signature.count {
                 compatibilityProbe = probe
-                return []
+                return
             }
             compatibilityProbe = nil
             if folded == signature {
-                let events = try legacy!.feed(probe)
-                return events + (try legacy!.feed(chunk.dropFirst(needed)))
+                try legacy!.feed(probe, into: &events)
+                return try legacy!.feed(chunk.dropFirst(needed), into: &events)
             }
             legacy = nil
-            let events = try feed(probe)
-            return events + (try feed(chunk.dropFirst(needed)))
+            try feed(probe, into: &events)
+            return try feed(chunk.dropFirst(needed), into: &events)
         }
-        if legacy != nil { return try legacy!.feed(chunk) }
+        if legacy != nil { return try legacy!.feed(chunk, into: &events) }
         try check(total, adding: chunk.count, limit: limits.maximumTotalBytes, name: "maximumTotalBytes")
         total += chunk.count
-        var events: [DicomWebMultipartEvent] = []
         // Never copy an arbitrarily large caller chunk into the carry buffer.
         for offset in stride(from: 0, to: chunk.count, by: 16 * 1024) {
             try Task.checkCancellation()
@@ -134,7 +141,6 @@ public struct DicomWebMultipartStreamParser: Sendable {
             buffer.append(chunk[start..<end])
             try drain(into: &events, finishing: false)
         }
-        return events
     }
 
     public mutating func finish() throws -> [DicomWebMultipartEvent] {

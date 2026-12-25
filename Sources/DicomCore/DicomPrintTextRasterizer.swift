@@ -29,12 +29,7 @@ public struct DicomCoreTextPrintRasterizer: DicomPrintTextRasterizing {
               !text.contains("\n"), !text.contains("\r") else {
             throw DicomFilmCompositionError.textRasterizationFailed
         }
-        let font = CTFontCreateWithName("Helvetica" as CFString, Double(height) * 0.6, nil)
-        let attributed = NSAttributedString(string: text, attributes: [
-            NSAttributedString.Key(kCTFontAttributeName as String): font,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: 1)
-        ])
-        let line = CTLineCreateWithAttributedString(attributed)
+        let line = CTLineCreateWithAttributedString(Self.attributed(text, height: height))
         var ascent: CGFloat = 0, descent: CGFloat = 0
         let advance = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
         guard advance > 0 else { throw DicomFilmCompositionError.textRasterizationFailed }
@@ -44,7 +39,7 @@ public struct DicomCoreTextPrintRasterizer: DicomPrintTextRasterizing {
             guard !glyphs.contains(0) else { throw DicomFilmCompositionError.textRasterizationFailed }
         }
         let scale = min(1, Double(width - 2) / advance)
-        guard scale >= 0.25 else { throw DicomFilmCompositionError.textRasterizationFailed }
+        guard scale >= Self.minimumScale else { throw DicomFilmCompositionError.textRasterizationFailed }
         var mask = Data(count: count)
         let rendered = mask.withUnsafeMutableBytes { bytes -> Bool in
             guard let context = CGContext(data: bytes.baseAddress, width: width, height: height,
@@ -63,5 +58,43 @@ public struct DicomCoreTextPrintRasterizer: DicomPrintTextRasterizing {
         // film rows are. Reversing it again printed every caption and annotation
         // upside down (issue #3248, seen on an independent Print SCP's film).
         return mask
+    }
+
+    private static let minimumScale = 0.25
+
+    private static func attributed(_ text: String, height: Int) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String):
+                CTFontCreateWithName("Helvetica" as CFString, Double(height) * 0.6, nil),
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: 1)
+        ])
+    }
+
+    /// Whether `rasterize` can shrink `text` enough for one row of `width`×`height`.
+    public func fitsOneRow(_ text: String, width: Int, height: Int) -> Bool {
+        let available = Double(width - 2) / Self.minimumScale
+        // No character is wider than 1.5 em, so most captions need no measuring.
+        if Double(text.unicodeScalars.count) * Double(height) * 0.6 * 1.5 <= available { return true }
+        let line = CTLineCreateWithAttributedString(Self.attributed(text, height: height))
+        return CTLineGetTypographicBounds(line, nil, nil, nil) <= available
+    }
+
+    /// `text` in rows of `width`×`height` at full size, broken between words and inside a word wider than a row; empty
+    /// when a row holds nothing. No character but the spaces at the breaks is left out.
+    public func rows(of text: String, width: Int, height: Int) -> [String] {
+        guard width > 2, height > 2 else { return [] }
+        let string = text as NSString
+        let typesetter = CTTypesetterCreateWithAttributedString(Self.attributed(text, height: height))
+        var rows: [String] = []
+        var start = 0
+        while start < string.length {
+            // One character at least: `rasterize` shrinks it to the row.
+            let count = min(max(CTTypesetterSuggestLineBreak(typesetter, start, Double(width - 2)),
+                                string.rangeOfComposedCharacterSequence(at: start).length), string.length - start)
+            let row = string.substring(with: NSRange(location: start, length: count)).trimmingCharacters(in: .whitespaces)
+            if !row.isEmpty { rows.append(row) }
+            start += count
+        }
+        return rows
     }
 }

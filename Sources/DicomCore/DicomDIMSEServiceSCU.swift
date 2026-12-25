@@ -17,6 +17,10 @@ import Foundation
 public struct DicomDIMSEServiceSCU {
     public var configuration: DicomDIMSEConnectionConfiguration
     public var auditLogger: DicomNetworkAuditLogging?
+    /// Receives every PDU this SCU sends and receives; nil, the default, installs nothing (issue #3381).
+    public var pduTraceObserver: DicomPDUTraceObserver?
+    /// The set to read the text of C-FIND responses in when they declare none, or one that it is not valid in.
+    public var fallbackCharacterSet: DicomSpecificCharacterSet?
     let circuitBreaker: DicomNetworkCircuitBreaker?
     let transportFactory: (() throws -> DicomAssociationTransport)?
     let operationHandle: DicomDIMSEOperationHandle?
@@ -59,7 +63,7 @@ public struct DicomDIMSEServiceSCU {
         circuitBreaker: DicomNetworkCircuitBreaker?,
         operationHandle: DicomDIMSEOperationHandle?
     ) -> DicomDIMSEServiceSCU {
-        DicomDIMSEServiceSCU(
+        var scu = DicomDIMSEServiceSCU(
             configuration: configuration,
             auditLogger: auditLogger,
             circuitBreaker: circuitBreaker,
@@ -67,5 +71,8 @@ public struct DicomDIMSEServiceSCU {
             transportFactory: transportFactory,
             associationPool: associationPool
         )
+        scu.pduTraceObserver = pduTraceObserver
+        scu.fallbackCharacterSet = fallbackCharacterSet
+        return scu
     }
 }

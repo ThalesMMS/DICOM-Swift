@@ -303,7 +303,12 @@ public struct JLIDecoderConfiguration: Sendable {
     /// a zero-rounding passthrough of the reconstructed samples, so 12-bit values
     /// are exact. Supported for **grayscale** and **XYB** output; the YCbCr→RGB
     /// path and the lossless (SOF3) path reject `.float32` (use `.uint8`/`.uint16`,
-    /// which are already exact for lossless).
+    /// which are already exact for lossless). By decision (issue #3434) no float
+    /// YCbCr→RGB path is added: integer colour output at full resolution is
+    /// reconstructed in the IJG integer arithmetic and qualified sample for sample
+    /// against libjpeg-turbo, so the floating-point colour reconstruction (scaled
+    /// decode and sampling factors outside the IJG upsampler) cannot be compared
+    /// with it through a float32 output.
     public var outputPixelFormat: JLIPixelFormat?
 
     /// The desired output color model.

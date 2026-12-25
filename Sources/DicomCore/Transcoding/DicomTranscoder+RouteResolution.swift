@@ -18,6 +18,12 @@ extension DicomTranscoder {
         environment: [String: String],
         jpeg2000Options: DicomJPEG2000EncodingOptions? = nil
     ) throws -> DicomTranscodeExecutionRoute {
+        if intent.isLossy, decoder.info(for: .sopClassUID).dicomRTTrimmedValue == DicomRTDoseVolume.storageSOPClassUID {
+            throw TranscodeError.routeUnsupported(
+                sourceUID: source.rawValue, destinationUID: destination.rawValue,
+                diagnostics: ["Lossy compression would change the doses of an RT Dose grid."]
+            )
+        }
         if let jpeg2000Options {
             guard decoder.dataSet.contains(.pixelData) else {
                 throw DicomJPEG2000EncodingError.unsupportedConfiguration(reason: "encoding options require Pixel Data")
@@ -48,7 +54,7 @@ extension DicomTranscoder {
                 if DicomCodecFamily.family(for: source) == .jpegXL {
                     try validateJPEGXLRollout(source: source, destination: destination, environment: environment, operation: "decoding")
                 }
-                try validateDecompressionDestination(source: source, destination: destination)
+                try validateDecompressionDestination(decoder: decoder, source: source, destination: destination)
                 return .decompress
             }
         }
@@ -61,7 +67,7 @@ extension DicomTranscoder {
                 try validateJPEGXLRollout(source: source, destination: destination, environment: environment,
                                          operation: "decoding")
             }
-            try validateDecompressionDestination(source: source, destination: destination)
+            try validateDecompressionDestination(decoder: decoder, source: source, destination: destination)
             return .decompress
         case .compress, .recompress:
             if source == .jpegXLJPEGRecompression, destination == .jpegBaseline || destination == .jpegExtended {
@@ -132,12 +138,36 @@ extension DicomTranscoder {
         )
     }
 
-    func validateDecompressionDestination(source: DicomTransferSyntax, destination: DicomTransferSyntax) throws {
+    func validateDecompressionDestination(decoder: DCMDecoder, source: DicomTransferSyntax, destination: DicomTransferSyntax) throws {
         guard [.explicitVRLittleEndian, .implicitVRLittleEndian, .deflatedExplicitVRLittleEndian].contains(destination) else {
             throw TranscodeError.routeUnsupported(
                 sourceUID: source.rawValue, destinationUID: destination.rawValue,
                 diagnostics: ["Decompression targets the native little-endian syntaxes (Explicit, Implicit or Deflated Explicit VR)."]
             )
+        }
+        try Self.validateNativePixelDataLength(decoder: decoder, source: source)
+    }
+
+    /// Refuses, before a frame is decoded, a source whose decompressed Pixel Data would not fit one value: the length of
+    /// a native element has 32 bits and 0xFFFFFFFF of them means undefined length (PS3.5 7.1.1, issue #4339). A
+    /// whole-slide level in JPEG passes that with 5,462 tiles of 512x512.
+    private static func validateNativePixelDataLength(decoder: DCMDecoder, source: DicomTransferSyntax) throws {
+        guard decoder.dataSet.contains(.pixelData) else { return }
+        let samples = decoder.height * decoder.width * decoder.samplesPerPixel
+        let fragments = DicomNativeFrameFragmentCodec.handles(source)
+        var length: (partialValue: Int, overflow: Bool)
+        if fragments, decoder.bitDepth == 1 {
+            // The one-bit frames of these syntaxes are joined without padding between them.
+            length = samples.multipliedReportingOverflow(by: decoder.storableFrameCount)
+            length.partialValue = length.partialValue / 8 + (length.partialValue.isMultiple(of: 8) ? 0 : 1)
+        } else {
+            let frameBytes = fragments ? try deflatedFrameByteCount(decoder: decoder) : samples * max(1, decoder.bitDepth / 8)
+            length = frameBytes.multipliedReportingOverflow(by: decoder.storableFrameCount)
+        }
+        // The largest length that fits is even, so the byte that pads an odd one fits too.
+        guard !length.overflow, length.partialValue < Int(UInt32.max) else {
+            throw TranscodeError.unsupportedPixelShape(
+                reason: "The decompressed Pixel Data is 4 GiB or longer, more than one uncompressed DICOM element can hold.")
         }
     }
 

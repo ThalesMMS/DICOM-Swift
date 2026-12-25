@@ -145,6 +145,27 @@ final class DicomEncapsulatedDocumentTests: XCTestCase {
         ])
     }
 
+    func test_pdfFromCT_preservesFrameOfReferenceWithKnownOrEmptyPosition() throws {
+        for position in ["SN", ""] {
+            let source = DicomDataSet(elements: sourceImageDataSet().elements + [
+                string(.frameOfReferenceUID, vr: .UI, "2.25.9304"),
+                DicomDataElement(tag: 0x00201040, vr: .LO, value: .strings([position]))
+            ])
+            let options = DicomEncapsulatedDocumentBuildOptions.preservingClinicalContext(
+                from: try open(dataSet: source), kind: .pdf, documentTitle: "Report"
+            )
+            let data = try DicomEncapsulatedDocumentBuilder.part10Data(
+                documentData: Data("%PDF-1.4\n%%EOF".utf8), options: options
+            )
+            let report = try DicomInstanceValidator.validate(data)
+            let errors = report.diagnostics.filter { $0.severity == .error }
+            XCTAssertTrue(errors.isEmpty, "\(errors)")
+            let pdf = try XCTUnwrap(DCMDecoder(data: data).encapsulatedDocument)
+            XCTAssertEqual(pdf.frameOfReferenceUID, "2.25.9304")
+            XCTAssertEqual(pdf.positionReferenceIndicator ?? "", position)
+        }
+    }
+
     func testSeriesLoaderSkipsEncapsulatedDocumentAsNonImageVolumeInput() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("encapsulated_document_series_\(UUID().uuidString)", isDirectory: true)
@@ -214,9 +235,7 @@ final class DicomEncapsulatedDocumentTests: XCTestCase {
             XCTAssertEqual(document.listOfMIMETypes, options.listOfMIMETypes)
             XCTAssertEqual(document.manufacturing3DModel, options.manufacturing3DModel)
             XCTAssertEqual(document.frameOfReferenceUID, options.frameOfReferenceUID)
-            if kind == .stl || kind == .obj {
-                XCTAssertEqual(document.positionReferenceIndicator, options.positionReferenceIndicator)
-            }
+            XCTAssertEqual(document.positionReferenceIndicator, options.positionReferenceIndicator)
             if kind == .stl || kind == .obj || kind == .mtl {
                 XCTAssertEqual(document.manufacturer, options.manufacturer)
                 XCTAssertEqual(document.manufacturerModelName, options.manufacturerModelName)

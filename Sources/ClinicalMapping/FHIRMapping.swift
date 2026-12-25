@@ -42,8 +42,9 @@ public enum FHIRClinicalMapper {
         identifiers.filter { $0.type?.codings.contains { $0.code == code } ?? false }
     }
 
+    /// A worklist or an HL7 v2 message names the code system by a designator, such as SCT, where FHIR has a URI (#4779).
     static func code(_ clinical: ClinicalCode?) -> FHIRCodeableConcept? {
-        clinical.map { FHIRCodeableConcept(codings: [FHIRCoding(system: $0.system, code: $0.code, display: $0.display)], text: $0.display) }
+        clinical.map { FHIRCodeableConcept(codings: [FHIRCoding(system: DICOMClinicalMapper.system($0.system), code: $0.code, display: $0.display)], text: $0.display) }
     }
 
     static func clinicalCode(_ concept: FHIRCodeableConcept?) -> ClinicalCode? {

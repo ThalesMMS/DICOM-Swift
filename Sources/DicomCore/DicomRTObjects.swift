@@ -84,9 +84,13 @@ public struct DicomRTROIContour: Equatable, Sendable {
     public let displayColor: [Int]
     public let contours: [DicomRTContour]
     public let sourcePixelPlanes: DicomRTSourcePixelPlanes?
+    /// Items of the Contour Sequence left out of `contours`: a value that is not a number, no point at all, or another
+    /// number of points than Number of Contour Points.
+    public let unreadableContourCount: Int
 
     public init(referencedROINumber: Int, displayColor: [Int] = [], contours: [DicomRTContour],
-                sourcePixelPlanes: DicomRTSourcePixelPlanes? = nil) {
+                sourcePixelPlanes: DicomRTSourcePixelPlanes? = nil, unreadableContourCount: Int = 0) {
+        self.unreadableContourCount = unreadableContourCount
         self.referencedROINumber = referencedROINumber
         self.displayColor = displayColor
         self.sourcePixelPlanes = sourcePixelPlanes
@@ -112,6 +116,11 @@ public struct DicomRTStructureSet: Equatable, Sendable {
     public let structureSetTime: String?
     public let referencedFramesOfReference: [DicomRTReferencedFrameOfReference]
     public let observations: [DicomRTROIObservation]
+    /// Approval Status (300E,0002) as the file has it; nil without the optional Approval Module.
+    public let approvalStatus: String?
+    public let reviewDate: String?
+    public let reviewTime: String?
+    public let reviewerName: String?
 
     public init(
         sopInstanceUID: String? = nil,
@@ -124,8 +133,16 @@ public struct DicomRTStructureSet: Equatable, Sendable {
         structureSetDate: String? = nil,
         structureSetTime: String? = nil,
         referencedFramesOfReference: [DicomRTReferencedFrameOfReference] = [],
-        observations: [DicomRTROIObservation] = []
+        observations: [DicomRTROIObservation] = [],
+        approvalStatus: String? = nil,
+        reviewDate: String? = nil,
+        reviewTime: String? = nil,
+        reviewerName: String? = nil
     ) {
+        self.approvalStatus = approvalStatus?.dicomRTNonEmptyValue
+        self.reviewDate = reviewDate?.dicomRTNonEmptyValue
+        self.reviewTime = reviewTime?.dicomRTNonEmptyValue
+        self.reviewerName = reviewerName?.dicomRTNonEmptyValue
         self.sopInstanceUID = sopInstanceUID?.dicomRTNonEmptyValue
         self.label = label?.dicomRTNonEmptyValue
         self.name = name?.dicomRTNonEmptyValue
@@ -537,9 +554,23 @@ extension DCMDecoder {
         }
     }
 
+    /// The RT Dose of the object. Nil also for a grid whose Pixel Data is compressed, which `loadRTDose()` decodes.
     public var rtDose: DicomRTDoseVolume? {
         synchronized {
             DicomRTObjectParser.makeDoseVolume(from: self)
+        }
+    }
+
+    /// `rtDose` for any transfer syntax: a compressed grid of 16 bits is read by the frame decoders, and one of 32
+    /// bits from RLE Lossless. The stored values are the ones written in the object. Throws when a frame cannot be
+    /// decoded; nil when the object is not a readable RT Dose. A grid that went through lossy compression is read with
+    /// the `lossyPixelData` diagnostic.
+    public func loadRTDose() async throws -> DicomRTDoseVolume? {
+        guard synchronized({ DicomRTObjectParser.isCompressedDoseGrid(self) }) else { return rtDose }
+        let values = try await DicomRTObjectParser.decodedDoseValues(from: self)
+        let lossy = hasLossyCodestream
+        return synchronized {
+            DicomRTObjectParser.makeDoseVolume(from: self, decodedValues: values, lossyCodestream: lossy)
         }
     }
 
@@ -581,11 +612,67 @@ private enum DicomRTObjectParser {
             structureSetDate: decoder.info(for: 0x30060008),
             structureSetTime: decoder.info(for: 0x30060009),
             referencedFramesOfReference: DicomRTStructureSetBuilder.frames(from: decoder.dataSet),
-            observations: observations
+            observations: observations,
+            approvalStatus: decoder.dataSet.string(for: 0x300E0002),
+            reviewDate: decoder.dataSet.string(for: 0x300E0004),
+            reviewTime: decoder.dataSet.string(for: 0x300E0005),
+            reviewerName: decoder.dataSet.string(for: 0x300E0008)
         )
     }
 
-    static func makeDoseVolume(from decoder: DCMDecoder) -> DicomRTDoseVolume? {
+    static func isCompressedDoseGrid(_ decoder: DCMDecoder) -> Bool {
+        decoder.compressedImage && decoder.dataSet.contains(0x7FE00010)
+            && matches(decoder, sopClassUID: DicomRTDoseVolume.storageSOPClassUID, modality: "RTDOSE")
+    }
+
+    /// The stored words of every frame, with none of the level shift or inversion of the display buffers.
+    static func decodedDoseValues(from decoder: DCMDecoder) async throws -> [UInt32] {
+        let reader = DicomDecodedFrameReader(decoder: decoder)
+        let syntaxUID = decoder.transferSyntaxUID
+        func failure(_ reason: String) -> DicomDecodedFrameReader.ReadError {
+            .decodeFailed(transferSyntaxUID: syntaxUID, reason: reason)
+        }
+        let bitsAllocated = decoder.intValue(for: .bitsAllocated) ?? decoder.bitDepth
+        let rle = try bitsAllocated == 32 && syntaxUID == DicomTransferSyntax.rleLossless.rawValue
+            ? decoder.makeEncapsulatedPixelFrameReader() : nil
+        guard bitsAllocated == 16 || rle != nil else {
+            throw failure("a \(bitsAllocated)-bit dose grid is not decoded from this transfer syntax")
+        }
+        let frames = max(1, decoder.nImages)
+        guard reader.frameCount == frames else {
+            throw failure("the object declares \(frames) dose frame(s) and holds \(reader.frameCount)")
+        }
+        let width = decoder.width
+        let height = decoder.height
+        var values: [UInt32] = []
+        for index in 0..<frames {
+            try Task.checkCancellation()
+            if let rle {
+                // One segment per byte of the word, the most significant first.
+                let planes = try DicomRLECodec.decodeSegments(
+                    rle.frameData(at: index), width: width, height: height, allowNonzeroPadding: true
+                )
+                guard planes.count == 4 else { throw failure("a 32-bit RLE frame has \(planes.count) segment(s)") }
+                for pixel in 0..<(width * height) {
+                    values.append(planes.reduce(UInt32(0)) { $0 << 8 | UInt32($1[pixel]) })
+                }
+            } else {
+                let samples = try await reader.frameExecution(at: index).frame.storedSampleData()
+                guard samples.count == width * height * 2 else {
+                    throw failure("dose frame \(index) did not decode to 16-bit samples")
+                }
+                samples.withUnsafeBytes { bytes in
+                    for word in bytes.bindMemory(to: UInt16.self) { values.append(UInt32(UInt16(littleEndian: word))) }
+                }
+            }
+        }
+        return values
+    }
+
+    /// `decodedValues` are the samples of a compressed grid; nil reads the native Pixel Data.
+    static func makeDoseVolume(
+        from decoder: DCMDecoder, decodedValues: [UInt32]? = nil, lossyCodestream: Bool = false
+    ) -> DicomRTDoseVolume? {
         guard matches(decoder, sopClassUID: DicomRTDoseVolume.storageSOPClassUID, modality: "RTDOSE") else {
             return nil
         }
@@ -607,7 +694,9 @@ private enum DicomRTObjectParser {
             let (planeCount, planeOverflow) = rows.multipliedReportingOverflow(by: columns)
             let (pixelCount, volumeOverflow) = planeCount.multipliedReportingOverflow(by: frames)
             guard !planeOverflow, !volumeOverflow, pixelCount > 0,
-                  let values = storedDoseValues(decoder: decoder, count: pixelCount, bitsAllocated: bitsAllocated) else { return nil }
+                  let values = decodedValues
+                      ?? storedDoseValues(decoder: decoder, count: pixelCount, bitsAllocated: bitsAllocated),
+                  values.count == pixelCount else { return nil }
             storedValues = values
         } else if dvhItems.isEmpty {
             return nil
@@ -618,6 +707,10 @@ private enum DicomRTObjectParser {
         } : nil
         if representation == 1 && decoder.info(for: .doseType).dicomRTTrimmedValue != "ERROR" {
             diagnostics.append(.init(code: .signedNonErrorDose))
+        }
+        // The attribute stays "01" after the grid is decompressed, and its values stay altered.
+        if hasPixels, lossyCodestream || decoder.info(for: .lossyImageCompression).dicomRTTrimmedValue == "01" {
+            diagnostics.append(.init(code: .lossyPixelData))
         }
         let offsets = dataSet.decimalStrings(for: .gridFrameOffsetVector)
         let planeOrientation = orientation(from: dataSet.decimalStrings(for: .imageOrientationPatient))
@@ -775,25 +868,28 @@ private enum DicomRTObjectParser {
 
     private static func roiContour(from dataSet: DicomDataSet) -> DicomRTROIContour? {
         guard let referencedROINumber = dataSet.int(for: .referencedROINumber) else { return nil }
-        let contours = dataSet.sequenceItems(for: .contourSequence).compactMap {
-            contour(from: $0.dataSet)
-        }
+        let contourItems = dataSet.sequenceItems(for: .contourSequence)
+        let contours = contourItems.compactMap { contour(from: $0.dataSet) }
         return DicomRTROIContour(
             referencedROINumber: referencedROINumber,
             displayColor: dataSet.ints(for: .roiDisplayColor),
             contours: contours,
-            sourcePixelPlanes: DicomRTStructureSetBuilder.pixelPlanes(from: dataSet)
+            sourcePixelPlanes: DicomRTStructureSetBuilder.pixelPlanes(from: dataSet),
+            unreadableContourCount: contourItems.count - contours.count
         )
     }
 
     private static func contour(from dataSet: DicomDataSet) -> DicomRTContour? {
-        let values = dataSet.decimalStrings(for: .contourData)
+        let declaredCount = dataSet.int(for: .numberOfContourPoints)
+        // Without the declared count, nothing else tells that a value was left out and the ones after it moved.
+        let values = declaredCount == nil
+            ? dataSet.coordinates(for: DicomTag.contourData.rawValue)
+            : dataSet.decimalStrings(for: .contourData)
         let points = stride(from: 0, to: values.count - values.count % 3, by: 3).map {
             SIMD3<Double>(values[$0], values[$0 + 1], values[$0 + 2])
         }
         guard !points.isEmpty else { return nil }
-        if let declaredCount = dataSet.int(for: .numberOfContourPoints),
-           declaredCount != points.count {
+        if let declaredCount, declaredCount != points.count {
             return nil
         }
 
@@ -928,21 +1024,7 @@ private enum DicomRTObjectParser {
     }
 
     private static func parseItems(in decoder: DCMDecoder, for tag: DicomTag) -> [DicomSequenceItem] {
-        guard let metadata = decoder.tagMetadataCache[tag.rawValue],
-              metadata.offset >= 0,
-              metadata.elementLength >= 0,
-              metadata.offset + metadata.elementLength <= decoder.dicomData.count else {
-            return []
-        }
-        let syntax = DicomTransferSyntax(uid: decoder.transferSyntaxUID) ?? .explicitVRLittleEndian
-        return (try? DicomSequenceValueParser.parseItems(
-            in: decoder.dicomData,
-            valueOffset: metadata.offset,
-            valueLength: metadata.elementLength,
-            littleEndian: decoder.littleEndian,
-            explicitVR: syntax.isExplicitVR,
-            characterSet: decoder.activeCharacterSet
-        )) ?? []
+        decoder.sequenceItemsUnsafe(for: tag)
     }
 
     private static func vector3(from values: [Double]) -> SIMD3<Double>? {

@@ -150,6 +150,37 @@ final class InspectCommandTests: XCTestCase {
         XCTAssertFalse(output.contains("bad!"))
     }
 
+    /// Issue #3390: recovery prints what precedes the element a cut file ends inside, and where reading stopped.
+    func test_boundedInspect_recoveryPrintsTheReadablePartAndWhereACutFileStopped() async throws {
+        let leading = try DicomDataSetWriter.dataSetData(from: .init(elements: [
+            .init(tag: DicomTag.modality.rawValue, vr: .CS, value: .strings(["SR"])),
+            .init(tag: DicomTag.studyDescription.rawValue, vr: .LO, value: .strings(["SYNTHETIC CUT"]))
+        ]))
+        // (0008,103E) LO with 16 bytes declared and 5 present.
+        let wire = leading + Data([0x08, 0x00, 0x3E, 0x10, 0x4C, 0x4F, 16, 0]) + Data("CHEST".utf8)
+        let bytes = try DicomDataSetWriter.part10Data(fromEncodedDataSet: wire,
+            transferSyntax: .explicitVRLittleEndian,
+            mediaStorageSOPClassUID: "1.2.840.10008.5.1.4.1.1.88.11",
+            mediaStorageSOPInstanceUID: "2.25.3390002")
+        let url = try createTemporaryFile(contents: bytes)
+
+        var strict = try InspectCommand.parse([url.path, "--bounded", "--read-mode", "strict"])
+        do {
+            try await strict.run()
+            XCTFail("Strict inspect read a cut file")
+        } catch {}
+
+        var recover = try InspectCommand.parse([url.path, "--bounded", "--read-mode", "recover", "--format", "json"])
+        let output = try await captureStandardOutput { try await recover.run() }
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: String])
+        XCTAssertEqual(json["Modality"], "SR")
+        XCTAssertEqual(json["StudyDescription"], "SYNTHETIC CUT")
+        XCTAssertNil(json["SeriesDescription"])
+        XCTAssertEqual(json["ReadStoppedAtFileOffset"], String(bytes.count - 13))
+        XCTAssertEqual(json["ReadStoppedAtTag"], "0008103E")
+        XCTAssertEqual(json["ReadDataSetDiagnostic0"], "tag=0008103E offset=\(leading.count) reason=unreadableElement")
+    }
+
     func test_validatedInspect_requiresBoundedModeAndRejectsUnknownReadMode() async throws {
         let url = try createTemporaryFile(contents: Data())
         var command = try InspectCommand.parse([url.path, "--read-mode", "strict"])

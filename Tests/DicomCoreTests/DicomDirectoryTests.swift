@@ -36,6 +36,29 @@ final class DicomDirectoryTests: XCTestCase {
         XCTAssertEqual(parsed.patients.first?.patientName, patientName)
     }
 
+    func test_sequencesNestedPastTheDepthLimit_areRefusedInsteadOfExhaustingTheStack() async {
+        let refusal = DicomDirectoryError.invalidDICOMDIR("Sequences nest deeper than 64 levels")
+        for depth in [65, 1_000, 20_000] {
+            let refusals = await refusalsOffTheMainThread(of: directoryNestingSequences(depth: depth))
+            XCTAssertEqual(refusals, [refusal, refusal], "depth \(depth)")
+        }
+    }
+
+    func test_sequencesNestedUpToTheDepthLimit_areRead() async throws {
+        let data = directoryNestingSequences(depth: 64)
+
+        let refusals = await refusalsOffTheMainThread(of: data)
+        XCTAssertEqual(refusals, [nil, nil])
+        XCTAssertEqual(try DicomDirectoryReader.read(data: data).patients.count, 1)
+        var keys = try DicomDirectoryReader.readRecordTree(data: data).tree.roots[0].keys
+        var depth = 1
+        while let item = keys.first(where: { $0.vr == .SQ })?.sequenceItems.first {
+            keys = item.dataSet.elements
+            depth += 1
+        }
+        XCTAssertEqual(depth, 64)
+    }
+
     func testWriterAndReaderRoundTripHierarchy() throws {
         let directory = makeTwoPatientDirectory()
 
@@ -45,6 +68,50 @@ final class DicomDirectoryTests: XCTestCase {
 
         XCTAssertEqual(parsed, directory)
         XCTAssertEqual(parsed.patients.first?.studies.first?.series.first?.images.first?.referencedFileID, ["IMAGES", "IMG0001"])
+    }
+
+    func test_sequencesAndItemsOfUndefinedLength_areReadLikeThoseOfDefinedLength() throws {
+        let directory = makeDirectoryWithNestedSequence()
+        let defined = try DicomDirectoryWriter.part10Data(from: directory)
+        let expected = try DicomDirectoryReader.readWithDiagnostics(data: defined)
+        XCTAssertEqual(expected.directory.patients.map(\.patientID), ["P001", "P002"])
+        XCTAssertTrue(expected.isStructurallyConsistent)
+
+        for (sequence, items) in [(true, true), (true, false), (false, true)] {
+            let data = try DicomDirectoryUndefinedLengthFixture.data(from: directory, undefinedSequence: sequence, undefinedItems: items)
+            XCTAssertNotEqual(data, defined)
+            // Without diagnostics, the hierarchy came from the root, next-record and lower-level offsets.
+            XCTAssertEqual(try DicomDirectoryReader.readWithDiagnostics(data: data), expected,
+                           "undefined sequence \(sequence), undefined items \(items)")
+            XCTAssertEqual(try DicomDirectoryReader.readRecordTree(data: data), try DicomDirectoryReader.readRecordTree(data: defined),
+                           "undefined sequence \(sequence), undefined items \(items)")
+        }
+    }
+
+    func test_directoryCutShortOrWithoutADelimiter_isRefused() throws {
+        let directory = makeDirectoryWithNestedSequence()
+        for (sequence, items) in [(true, true), (true, false), (false, true), (false, false)] {
+            let data = try DicomDirectoryUndefinedLengthFixture.data(from: directory, undefinedSequence: sequence, undefinedItems: items)
+            // The first cuts drop only the delimiters that close the sequence and its last item.
+            for count in stride(from: data.count - 4, through: 132, by: -4) {
+                XCTAssertThrowsError(try DicomDirectoryReader.read(data: Data(data.prefix(count))), "\(count) of \(data.count) bytes") { error in
+                    guard case .invalidDICOMDIR = error as? DicomDirectoryError else { return XCTFail("\(error)") }
+                }
+            }
+        }
+    }
+
+    func test_sequencesOfUndefinedLengthNestedPastTheDepthLimit_areRefused() async {
+        let refusal = DicomDirectoryError.invalidDICOMDIR("Sequences nest deeper than 64 levels")
+        let opening = tagData(0x0008_1140) + Data("SQ".utf8) + Data([0, 0]) + uint32Data(.max) + tagData(0xFFFE_E000) + uint32Data(.max)
+        let closing = tagData(0xFFFE_E00D) + uint32Data(0) + tagData(0xFFFE_E0DD) + uint32Data(0)
+        for depth in [65, 1_000, 20_000] {
+            var data = Data(count: 128) + Data("DICM".utf8)
+            for _ in 0..<depth { data += opening }
+            for _ in 0..<depth { data += closing }
+            let refusals = await refusalsOffTheMainThread(of: data)
+            XCTAssertEqual(refusals, [refusal, refusal], "depth \(depth)")
+        }
     }
 
     func testWriterPatchesRootAndRecordOffsets() throws {
@@ -59,6 +126,62 @@ final class DicomDirectoryTests: XCTestCase {
         XCTAssertEqual(readUL(tag: Tags.offsetOfLowerLevelDirectoryEntity, in: data, range: items[1].range), UInt32(items[2].itemStart))
         XCTAssertEqual(readUL(tag: Tags.offsetOfLowerLevelDirectoryEntity, in: data, range: items[2].range), UInt32(items[3].itemStart))
         XCTAssertEqual(readUL(tag: Tags.offsetOfNextDirectoryRecord, in: data, range: items[3].range), 0)
+    }
+
+    func test_recordsSharingTheirLowerLevelLists_areEachPlacedOnceWithCycleDetected() throws {
+        let read = try DicomDirectoryReader.readWithDiagnostics(data: try DicomDirectorySharedListFixture.data(recordsPerLevel: 60))
+
+        let patients = read.directory.patients
+        let studies = patients.flatMap(\.studies)
+        let series = studies.flatMap(\.series)
+        let images = series.flatMap(\.images)
+        XCTAssertEqual([patients.count, studies.count, series.count, images.count], [60, 60, 60, 60])
+        XCTAssertEqual(Set(images.map(\.referencedFileID)).count, 60)
+        XCTAssertEqual(patients[0].studies[0].series[0].images.count, 60, "the first record that names a list keeps it")
+        // Every other patient, study and series names a list already placed.
+        XCTAssertEqual(read.diagnostics.map(\.code), Array(repeating: .cycleDetected, count: 3 * 59))
+    }
+
+    func test_severalPatientsStudiesAndSeries_areReadWithoutDiagnostics() throws {
+        let directory = DicomDirectory(fileSetID: "MEDIA2", patients: (1...3).map { patient in
+            DicomDirectoryPatient(patientID: "P\(patient)", patientName: "Synthetic^\(patient)", studies: (1...3).map { study in
+                DicomDirectoryStudy(studyInstanceUID: "1.2.\(patient).\(study)", studyID: "S\(study)", series: (1...3).map { (series: Int) in
+                    DicomDirectorySeries(seriesInstanceUID: "1.2.\(patient).\(study).\(series)", modality: "CT", seriesNumber: series, images: (1...3).map { (image: Int) in
+                        DicomDirectoryImage(referencedFileID: ["P\(patient)", "S\(study)", "E\(series)", "I\(image)"], instanceNumber: image)
+                    })
+                })
+            })
+        })
+
+        let read = try DicomDirectoryReader.readWithDiagnostics(data: try DicomDirectoryWriter.part10Data(from: directory))
+
+        XCTAssertEqual(read.directory, directory)
+        XCTAssertEqual(read.diagnostics, [])
+    }
+
+    func test_nextOffsetRunningIntoALowerLevel_leavesThoseRecordsToTheirOwnParent() throws {
+        let directory = makeTwoSeriesDirectory()
+        let data = try DicomDirectoryWriter.part10Data(from: directory)
+        // In file order: PATIENT, STUDY, SERIES, IMAGE, IMAGE, SERIES, IMAGE, IMAGE.
+        for (record, next, unexpectedRecords) in [(0, 1, 1), (1, 2, 2), (5, 6, 2)] {
+            let read = try DicomDirectoryReader.readWithDiagnostics(data: settingNextRecords([record: next], in: data))
+
+            XCTAssertEqual(read.directory, directory, "record \(record) followed by \(next)")
+            XCTAssertEqual(read.diagnostics.filter { $0.code == .unexpectedRecordType }.count, unexpectedRecords)
+            XCTAssertFalse(read.diagnostics.contains { $0.code == .cycleDetected })
+        }
+    }
+
+    func test_nextOffsetsInFileOrder_placeEveryImageOnce() throws {
+        let directory = makeTwoSeriesDirectory()
+        let nextInFile = Dictionary(uniqueKeysWithValues: (0..<7).map { ($0, $0 + 1) })
+
+        let read = try DicomDirectoryReader.readWithDiagnostics(
+            data: settingNextRecords(nextInFile, in: try DicomDirectoryWriter.part10Data(from: directory)))
+
+        let series = read.directory.patients.flatMap(\.studies).flatMap(\.series)
+        XCTAssertEqual(series.map(\.seriesInstanceUID), ["1.2.1.1", "1.2.1.2"])
+        XCTAssertEqual(series.flatMap(\.images), directory.patients[0].studies[0].series.flatMap(\.images))
     }
 
     func testReferencedFileIDResolutionRejectsTraversal() throws {
@@ -96,6 +219,31 @@ final class DicomDirectoryTests: XCTestCase {
 
         XCTAssertEqual(loaded, directory)
         XCTAssertTrue(FileManager.default.fileExists(atPath: try loadedImage.resolvedFileURL(relativeTo: root).path))
+    }
+
+    /// What `read` and `readRecordTree` throw on a thread of the cooperative pool, whose stack is as small as the
+    /// one the media browser reads on; nil when they read the data.
+    private func refusalsOffTheMainThread(of data: Data) async -> [DicomDirectoryError?] {
+        await Task.detached {
+            func refusal(_ read: () throws -> Void) -> DicomDirectoryError? {
+                do { try read(); return nil } catch { return error as? DicomDirectoryError }
+            }
+            return [refusal { _ = try DicomDirectoryReader.read(data: data) },
+                    refusal { _ = try DicomDirectoryReader.readRecordTree(data: data) }]
+        }.value
+    }
+
+    /// A PATIENT record holding sequences of defined length, one inside the other. The Directory Record Sequence is
+    /// the first of the `depth` levels.
+    private func directoryNestingSequences(depth: Int) -> Data {
+        var record = explicitStringElement(tag: 0x0004_1430, vr: "CS", value: Data("PATIENT".utf8))
+        for level in 1..<depth {
+            let itemLength = 20 * (depth - 1 - level)
+            record += tagData(0x0008_1140) + Data("SQ".utf8) + Data([0, 0]) + uint32Data(UInt32(itemLength + 8))
+            record += tagData(0xFFFE_E000) + uint32Data(UInt32(itemLength))
+        }
+        let item = tagData(0xFFFE_E000) + uint32Data(UInt32(record.count)) + record
+        return Data(count: 128) + Data("DICM".utf8) + explicitLongElement(tag: 0x0004_1220, vr: "SQ", value: item)
     }
 
     private func makeTwoPatientDirectory() -> DicomDirectory {
@@ -155,6 +303,39 @@ final class DicomDirectoryTests: XCTestCase {
                 ]
             )
         ])
+    }
+
+    /// The Referenced Image Sequence stands before the Instance Number of its record, which is read past it.
+    private func makeDirectoryWithNestedSequence() -> DicomDirectory {
+        var directory = makeTwoPatientDirectory()
+        let references = ["1.2.840.10008.1.1.8", "1.2.840.10008.1.1.9"].map {
+            DicomSequenceItem(dataSet: DicomDataSet(elements: [DicomDataElement(tag: 0x0008_1155, vr: .UI, value: .strings([$0]))]))
+        }
+        directory.patients[0].studies[0].series[0].images[0].keys = [
+            DicomDataElement(tag: DicomDirectoryUndefinedLengthFixture.referencedImageSequence, vr: .SQ, value: .sequence(references))
+        ]
+        return directory
+    }
+
+    private func makeTwoSeriesDirectory() -> DicomDirectory {
+        DicomDirectory(patients: [DicomDirectoryPatient(patientID: "P1", studies: [
+            DicomDirectoryStudy(studyInstanceUID: "1.2.1", series: (1...2).map { (series: Int) in
+                DicomDirectorySeries(seriesInstanceUID: "1.2.1.\(series)", modality: "CT", seriesNumber: series, images: (1...2).map { (image: Int) in
+                    DicomDirectoryImage(referencedFileID: ["E\(series)", "I\(image)"], instanceNumber: image)
+                })
+            })
+        ])])
+    }
+
+    /// `data` with the next-record offset of each key naming the record of its value, both in file order.
+    private func settingNextRecords(_ nextRecords: [Int: Int], in data: Data) throws -> Data {
+        let items = directoryRecordItems(in: data)
+        var patched = data
+        for (record, next) in nextRecords {
+            let value = try XCTUnwrap(elementValueOffset(tag: Tags.offsetOfNextDirectoryRecord, in: data, range: items[record].range))
+            patched.replaceSubrange(value..<value + 4, with: uint32Data(UInt32(items[next].itemStart)))
+        }
+        return patched
     }
 
     private func makeSinglePatientDirectory() -> DicomDirectory {

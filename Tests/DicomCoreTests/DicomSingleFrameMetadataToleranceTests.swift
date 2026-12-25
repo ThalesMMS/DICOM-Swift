@@ -10,6 +10,7 @@
 //  Thales Matheus Mendonça Santos — September 2026
 //
 
+import DicomCodecs
 import Foundation
 import XCTest
 @testable import DicomCore
@@ -32,12 +33,71 @@ final class DicomSingleFrameMetadataToleranceTests: XCTestCase {
     }
 
     func test_functionalGroupsThatDoNotEncode_refuseTheFrame() throws {
-        // A per-frame rescale intercept longer than a DS allows: the frame's rescale cannot be carried over.
-        let item = Self.element(0x0028, 0x1052, "DS", Data("1.23456789012345678 ".utf8))
+        // A code with a character no CS has: the frame's groups cannot be carried over whole.
+        let item = Self.element(0x0018, 0x9004, "CS", Data([0x52, 0xC9, 0x53, 0x20]))
         let groups = Self.sequence(0x5200, 0x9230, items: [item])
         let decoder = try DCMDecoder(data: Self.part10(pixelData: Self.element(0x7FE0, 0x0010, "OW", Data(count: 8)),
                                                        extra: groups))
         XCTAssertThrowsError(try decoder.singleFramePart10Data(at: 0))
+    }
+
+    /// Issue #4417: a Rescale Slope written with every digit of its Double is longer than a DS allows. The frame is
+    /// decoded with it, not with a slope of 1.
+    func test_rescaleAndSpacingLongerThanADSAllows_reachTheFrame() async throws {
+        let elements = Self.element(0x0018, 0x1164, "DS", Data("0.14300000667572021\\0.14300000667572022".utf8))
+        let rescale = Self.element(0x0028, 0x0030, "DS", Data("0.48828124999999994\\0.48828124999999995".utf8))
+            + Self.element(0x0028, 0x1052, "DS", Data("-1024.0000000000002".utf8))
+            + Self.element(0x0028, 0x1053, "DS", Data("0.36784741144414168".utf8))
+        // With a SOP Instance UID, which the transcoder writes and the frame does not need.
+        let native = Self.part10(pixelData: Self.element(0x7FE0, 0x0010, "OW", Data(count: 8)), extra: elements + rescale,
+                                 instanceUID: Data("2.25.1".utf8))
+        let compressed = try DicomTranscoder().transcode(native, to: .rleLossless)
+        for (label, file) in [("native", native), ("RLE", compressed)] {
+            let session = try await DicomSourceFrameSession.open(source: DicomByteSource(data: file))
+            var decoded = [("decoded", try await session.frame(at: 0).metadata)]
+            if session.index.readsStoredSamplesDirectly {
+                decoded.append(("stored samples", try await session.storedSampleFrame(at: 0).metadata))
+            }
+            await session.close()
+            XCTAssertEqual(decoded.count, label == "native" ? 2 : 1)
+            for (route, metadata) in decoded {
+                XCTAssertEqual(metadata.rescaleParameters.slope, 0.36784741144414168, "\(label), \(route)")
+                XCTAssertEqual(metadata.rescaleParameters.intercept, -1024.0000000000002, "\(label), \(route)")
+                XCTAssertEqual(metadata.pixelSpacing, [0.48828124999999994, 0.48828124999999995], "\(label), \(route)")
+                XCTAssertEqual(metadata.imagerPixelSpacing, [0.14300000667572021, 0.14300000667572022], "\(label), \(route)")
+            }
+        }
+    }
+
+    func test_functionalGroupRescaleLongerThanADSAllows_reachesTheFrame() async throws {
+        let transformation = Self.sequence(0x0028, 0x9145, items: [
+            Self.element(0x0028, 0x1052, "DS", Data("0 ".utf8))
+                + Self.element(0x0028, 0x1053, "DS", Data("0.36784741144414168".utf8))
+                + Self.element(0x0028, 0x1054, "LO", Data("US".utf8))
+        ])
+        let file = Self.part10(pixelData: Self.element(0x7FE0, 0x0010, "OW", Data(count: 8)),
+                               extra: Self.sequence(0x5200, 0x9229, items: [transformation]))
+        let session = try await DicomSourceFrameSession.open(source: DicomByteSource(data: file))
+        let frame = try await session.frame(at: 0)
+        await session.close()
+        XCTAssertEqual(frame.metadata.rescaleParameters.slope, 0.36784741144414168)
+    }
+
+    /// Issue #4417: a value the pixels or their measures need is never left out of the frame's header.
+    func test_pixelMeaningThatDoesNotEncode_refusesTheFrame() throws {
+        let decoder = try DCMDecoder(data: Self.part10(pixelData: Self.element(0x7FE0, 0x0010, "OW", Data(count: 8))))
+        for tag in [0x0028_1053, 0x0028_1052, 0x0028_0030, 0x0018_1164] {
+            var dataSet = decoder.dataSet
+            func write() throws -> Data {
+                try DicomSingleFramePart10Writer.data(
+                    dataSet: dataSet, transferSyntax: .explicitVRLittleEndian, frameCount: 1, frame: 0,
+                    rawFrame: Data(count: 8), nativeLayout: decoder.pixelDataDescriptor, packedBitOffset: 0, pixelDataTag: nil)
+            }
+            XCTAssertNoThrow(try write())
+            // Not read from a file, so there are no source bytes to fall back on.
+            dataSet.set(DicomDataElement(tag: tag, vr: .DS, value: .strings(["0.36784741144414168"])))
+            XCTAssertThrowsError(try write(), String(tag, radix: 16))
+        }
     }
 
     /// Issue #3043 (DICOM_Example corpus): text that encodes alone but not under the declared ISO 2022 character set,
@@ -75,6 +135,29 @@ final class DicomSingleFrameMetadataToleranceTests: XCTestCase {
         let frame = try await session.frame(at: 0)
         await session.close()
         XCTAssertEqual(frame.metadata.rescaleType, "US")
+    }
+
+    /// Issue #4420: an empty text is what does not encode under that declaration when it is read from a file, and here
+    /// only the functional groups have one, which are written apart from the header the frames share.
+    func test_unsupportedCharacterSetWithEmptyTextInTheFrameGroups_decodesTheCompressedFrame() async throws {
+        let charset = Self.element(0x0008, 0x0005, "CS", Data("ISO_2022_IR_6\0".utf8))
+        let content = Self.sequence(0x0020, 0x9111, items: [Self.element(0x0020, 0x9158, "LT", Data())])
+        let transformation = Self.sequence(0x0028, 0x9145, items: [
+            Self.element(0x0028, 0x1052, "DS", Data("-10 ".utf8)) + Self.element(0x0028, 0x1053, "DS", Data("2 ".utf8))
+                + Self.element(0x0028, 0x1054, "LO", Data("HU".utf8))
+        ])
+        let samples = Data([1, 0, 2, 0, 44, 1, 64, 156])
+        let codestream = try DicomRLECodec.encodeFrame(samples, width: 2, height: 2, samplesPerPixel: 1, bytesPerSample: 2)
+        let file = Self.part10(pixelData: Self.encapsulated(fragment: codestream),
+                               extra: Self.sequence(0x5200, 0x9230, items: [content + transformation]),
+                               syntax: "1.2.840.10008.1.2.5", instanceUID: Data("2.25.1".utf8), leading: charset)
+        let session = try await DicomSourceFrameSession.open(source: DicomByteSource(data: file))
+        let frame = try await session.frame(at: 0)
+        await session.close()
+        XCTAssertEqual(frame.storedSampleData(), samples)
+        XCTAssertEqual(frame.metadata.rescaleParameters.slope, 2)
+        XCTAssertEqual(frame.metadata.rescaleParameters.intercept, -10)
+        XCTAssertEqual(frame.metadata.rescaleType, "HU")
     }
 
     // MARK: - Explicit VR Little Endian by hand

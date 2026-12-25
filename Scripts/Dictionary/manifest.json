@@ -43,5 +43,14 @@
         }
       ]
     }
-  ]
+  ],
+  "terminology": {
+    "generator": "Scripts/Dictionary/generate_terminology.py",
+    "output": "Sources/DicomData/Generated/DicomTerminologyTables.swift",
+    "docbook": {
+      "file": "part16.xml",
+      "edition": "PS3.16 2026e",
+      "sha256": "45b902865063ed86cdfbb23490ffb2eb18a3cadeda7b62a2aa1287b3f7e145f4"
+    }
+  }
 }

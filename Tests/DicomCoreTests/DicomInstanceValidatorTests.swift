@@ -89,6 +89,43 @@ final class DicomInstanceValidatorTests: XCTestCase {
         XCTAssertTrue(unqualified.diagnostics.contains { $0.code == .moduleRuleUnavailable && $0.path == [.tag(0x00080016)] })
     }
 
+    /// Isis issue #3392: SOP Classes outside the qualified catalog go through the generated PS3.3 tables.
+    func test_sopClassOutsideCatalog_usesGeneratedTablesAndSaysSo() throws {
+        let rawData = "1.2.840.10008.5.1.4.1.1.66"
+        XCTAssertFalse(DicomInstanceValidator.qualifiedProfiles.contains(rawData))
+        let complete = DicomDataSet(elements: [text(0x00080016, rawData, .UI), text(0x00080018, "2.25.33921", .UI),
+            text(0x00100010, "", .PN), text(0x00100020, "", .LO), text(0x00100030, "", .DA), text(0x00100040, "", .CS),
+            text(0x0020000D, "2.25.33922", .UI), text(0x00080020, "", .DA), text(0x00080030, "", .TM),
+            text(0x00080090, "", .PN), text(0x00200010, "", .SH), text(0x00080050, "", .SH),
+            text(0x00080060, "OT", .CS), text(0x0020000E, "2.25.33923", .UI), text(0x00200011, "", .IS),
+            text(0x00080070, "", .LO), .init(tag: 0x00400555, vr: .SQ, value: .sequence([])),
+            text(0x00200013, "", .IS), text(0x00080023, "20261207", .DA), text(0x00080033, "120000", .TM),
+            text(0x00089123, "2.25.33924", .UI)])
+        let report = try DicomInstanceValidator.validate(DicomDataSetWriter.part10Data(from: complete))
+        let marker = try XCTUnwrap(report.diagnostics.first { $0.code == .generatedModuleRule })
+        XCTAssertEqual(marker.path, [.tag(0x00080016)])
+        XCTAssertEqual(marker.severity, .limitation)
+        XCTAssertEqual(marker.detail?.hasPrefix("generated from PS3.3 2026e, A.37.3 Raw Data IOD Module Table"), true)
+        XCTAssertFalse(report.diagnostics.contains { $0.code == .moduleRuleUnavailable })
+        XCTAssertFalse(report.diagnostics.contains { $0.severity == .error }, "\(report.diagnostics)")
+        // Generated rules never complete the layer: conditions and optional modules stay unevaluated.
+        XCTAssertEqual(report[.attributes], .incomplete)
+
+        let broken = try DicomInstanceValidator.validate(DicomDataSetWriter.part10Data(from: complete.removing(0x00089123)))
+        XCTAssertEqual(broken[.attributes], .failed)
+        let missing = try XCTUnwrap(broken.diagnostics.first { $0.path == [.tag(0x00089123)] })
+        XCTAssertEqual(missing.code, .requiredAttributeMissing)
+        XCTAssertEqual(missing.detail, "generated from PS3.3 2026e, Table C.19-1 (Raw Data Module)")
+
+        // Hand-written profiles keep their own rules and carry no generated marker or detail.
+        let qualified = try DicomInstanceValidator.validate(fixture())
+        XCTAssertFalse(qualified.diagnostics.contains { $0.code == .generatedModuleRule || $0.detail?.hasPrefix("generated") == true })
+        // A SOP Class the tables do not know keeps the global limitation.
+        let unknown = try DicomInstanceValidator.validate(fixture(sop: "2.25.2321699"))
+        XCTAssertFalse(unknown.diagnostics.contains { $0.code == .generatedModuleRule })
+        XCTAssertTrue(unknown.diagnostics.contains { $0.code == .moduleRuleUnavailable && $0.path == [.tag(0x00080016)] })
+    }
+
     func test_uidMismatchDuplicatesAndFileMetaLength_areNotRepairedByDecoder() throws {
         let good = try fixture()
         var wrongLength = good; wrongLength[140] ^= 1
@@ -102,6 +139,29 @@ final class DicomInstanceValidatorTests: XCTestCase {
         let declared = try XCTUnwrap(mismatch.range(of: Data("2.25.23212401".utf8), in: meta.dataSetOffset..<mismatch.count))
         mismatch[declared.upperBound - 1] = UInt8(ascii: "2")
         XCTAssertTrue(try DicomInstanceValidator.validate(mismatch).diagnostics.contains { $0.code == .referenceIdentityContradiction })
+    }
+
+    /// Isis issue #4191: a new object has to repeat the UIDs of its source, a leading zero included.
+    func test_inheritedUIDWithALeadingZero_isAWarningOncePerTag() throws {
+        let inherited = "1.2.840.0604.1"
+        let data = try DicomDataSetWriter.part10Data(from: DicomDataSet(elements: [
+            text(0x00080016, "2.25.4191", .UI), text(0x00080018, "2.25.4191.1", .UI), text(0x0020000D, inherited, .UI),
+            .init(tag: 0x00081199, vr: .SQ, value: .sequence((0..<200).map { _ in
+                .init(dataSet: .init(elements: [text(0x00081155, inherited, .UI)]))
+            }))
+        ]))
+        func invalid(_ inheritedUIDs: Set<String>) throws -> [DicomValidationReport.Diagnostic] {
+            try DicomInstanceValidator.validate(data, inheritedUIDs: inheritedUIDs).diagnostics.filter { $0.code == .invalidTextValue }
+        }
+
+        let accepted = try invalid([inherited])
+        XCTAssertEqual(accepted.map(\.severity), [.warning, .warning])
+        XCTAssertEqual(accepted.map(\.path), [[.tag(0x00081199), .item(0), .tag(0x00081155)], [.tag(0x0020000D)]])
+        for others: Set<String> in [[], ["1.2.840.0604.2"], ["1.2.840.604.1"]] {
+            let refused = try invalid(others)
+            XCTAssertFalse(refused.isEmpty)
+            XCTAssertTrue(refused.allSatisfy { $0.severity == .error })
+        }
     }
 
     func test_invalidFrameCountAndExtendedLengths_areExplicit() throws {

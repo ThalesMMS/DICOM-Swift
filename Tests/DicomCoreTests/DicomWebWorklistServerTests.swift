@@ -179,6 +179,13 @@ final class DicomWebWorklistServerTests: XCTestCase {
         for row in DicomUnifiedProcedureStepAttribute.table where row.path.count == 1 && row.returned == "2" {
             XCTAssertNotNil(data[row.tag], row.name)
         }
+        // The worklist search matches literally: the other two matching switches are declared unsupported.
+        let empty = try await request(server, .get, "/workitems?emptyvaluematching=true&multiplevaluematching=false")
+        XCTAssertEqual(empty.statusCode, 200)
+        warning(empty, "The emptyvaluematching parameter is not supported. Empty Value Matching has not been performed.")
+        let multiple = try await request(server, .get, "/workitems?multiplevaluematching=true")
+        XCTAssertEqual(multiple.statusCode, 200)
+        warning(multiple, "The multiplevaluematching parameter is not supported. Multiple Value Matching has not been performed.")
         for query in ["ProcedureStepState=SCHEDULED", "offset=1", "limit=0"] {
             let response = try await request(server, .get, "/workitems?" + query)
             XCTAssertEqual(response.statusCode, 200)
