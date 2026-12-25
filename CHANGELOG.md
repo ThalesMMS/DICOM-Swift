@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.1] - 2026-12-25
+
+Patch release of 4.2.0. Among the products it changes only `DicomWebOIDC`, the OpenID Connect sign-in.
+
+### Added
+
+- `DicomWebOIDCError.tokenRenewalFailed` and `DicomWebOIDCError.providerUnavailable(statusCode:)`, for a renewal of the access token that failed. A `switch` over `DicomWebOIDCError` without a `default` needs the two cases
+
+### Changed
+
+- A renewal of the access token no longer throws `tokenExchangeFailed`, which is left to the exchange of the authorization code:
+  - `signInRequired` when the provider refuses the refresh token with `invalid_grant` (HTTP 400, 401 or 403); its tokens are deleted
+  - `providerUnavailable(statusCode:)` when the provider answers the renewal, or its discovery, with 408, 429 or 5xx; the tokens are kept, and a later attempt may pass
+  - `tokenRenewalFailed` for any other answer of the token endpoint without tokens; the tokens are kept
+
+### Fixed
+
+- `DicomWebOIDCProvider` signs in at a provider that publishes its issuer with a trailing slash, typed with or without it; the ID token must carry the issuer exactly as published
+- `DicomWebOIDCProvider` signs in at a provider whose discovery document omits the optional `code_challenge_methods_supported`, still with PKCE S256; one that publishes the methods without S256 is refused with `providerDoesNotSupportPKCE`
+- A token response without `expires_in`, which is only recommended, is valid for 5 minutes, and one that writes it as a string is read
+- A token refresh in flight no longer undoes a sign-out or a new sign-in, whether made through `DicomWebOIDCProvider` or at its token store: the refreshed tokens are not stored, and the callers waiting on the refresh get the tokens of the new sign-in or `signInRequired`. A cancelled `completeLogin` stores no tokens
+- A `jwks_uri` that answers something other than a key set fails that sign-in alone; the answer was kept, and every later sign-in failed until the provider was created again
+- The FHIR interoperability test server (`Scripts/interop/fhir_oracle.py`) no longer allows HTTP response splitting. It is a test tool that no product uses
+
 ## [4.2.0] - 2026-12-10
 
 Minor release of 4.1.1 that adds the `DicomJPEGXLCodec` product and the JPEG XL fixes made since.

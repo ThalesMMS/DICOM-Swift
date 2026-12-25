@@ -1,3 +1,46 @@
+# 4.2.1
+
+This patch release of 4.2.0 changes only `DicomWebOIDC` among the products:
+the OpenID Connect sign-in of a DICOMweb client. Swift tools 6.2, Swift 6
+language mode, the platform minimums (iOS and visionOS 26.0, macOS 15.0) and
+the products are unchanged. No public declaration is removed or renamed.
+
+## Source compatibility
+
+`DicomWebOIDCError` has two new cases, `tokenRenewalFailed` and
+`providerUnavailable(statusCode:)`. A `switch` over it without a `default`
+stops compiling until it handles them. A host that caught
+`tokenExchangeFailed` from `accessToken` or `renewAccessToken` now gets one of
+the errors below. A network failure is still thrown as the `URLError` it is,
+and a discovery document that cannot be used as `discoveryFailed`.
+
+## Fixed
+
+- Sign-in at a provider that publishes its issuer with a trailing slash. The
+  address may be typed with or without it, stored settings and tokens stay
+  valid, and the ID token must carry the issuer exactly as published.
+- Sign-in at a provider that leaves `code_challenge_methods_supported` out of
+  its discovery document. PKCE with S256 is used all the same.
+- A token response without `expires_in`, or with it written as a string.
+- An expired or revoked session: when the provider refuses the refresh token
+  with `invalid_grant`, the tokens are deleted and the caller gets
+  `signInRequired`. It got `tokenExchangeFailed` on every request.
+- A provider that is busy or down during a renewal (HTTP 408, 429 or 5xx)
+  gives `providerUnavailable(statusCode:)`; any other answer of the token
+  endpoint without tokens gives `tokenRenewalFailed`. The tokens are kept in
+  both.
+- A refresh in flight no longer restores the tokens of a key that was signed
+  out, or replaces those of a new sign-in.
+- An answer of the key endpoint that is no key set is not kept for the next
+  sign-ins.
+- The FHIR interoperability test server, a test tool that no product uses, no
+  longer allows HTTP response splitting.
+
+## Tested
+
+Focused `DicomWebOIDCProviderTests`, against a simulated identity provider,
+and the minimal consumer of the export. No real identity provider was used.
+
 # 4.2.0
 
 This minor release of 4.1.1 adds the `DicomJPEGXLCodec` product and the JPEG XL

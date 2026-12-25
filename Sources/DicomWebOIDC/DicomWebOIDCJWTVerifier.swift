@@ -102,11 +102,15 @@ enum DicomWebOIDCJWTVerifier {
         }
     }
 
+    static func isKeySet(_ data: Data) -> Bool { (try? JSONDecoder().decode(JWKSet.self, from: data)) != nil }
+
+    /// - Parameter issuer: the issuer as the provider publishes it, which the token must carry unchanged.
     static func verify(
         idToken: String,
         accessToken: String,
         jwksData: Data,
         configuration: DicomWebOIDCConfiguration,
+        issuer: String,
         nonce: String,
         now: Date = Date()
     ) throws {
@@ -122,7 +126,7 @@ enum DicomWebOIDCJWTVerifier {
         }
 
         guard ["RS256", "ES256"].contains(header.alg),
-              claims.issuer == configuration.issuerURL,
+              claims.issuer == issuer,
               claims.audience.contains(configuration.clientID),
               !claims.subject.isEmpty,
               claims.expiration > now.timeIntervalSince1970,

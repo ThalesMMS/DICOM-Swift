@@ -26,6 +26,13 @@ import Security
 /// - Discovery documents are kept for `discoveryLifetime` seconds, then fetched again.
 /// - An access token is used until 60 seconds before it expires; then, or after a 401, it is refreshed. Concurrent
 ///   refreshes of one key share a single token request.
+/// - Signing out or in again, here or at the token store, ends a refresh of the key in flight, whose tokens are never
+///   stored: its callers get the tokens of the new sign-in, or `signInRequired`.
+/// - A refresh token the provider refuses with `invalid_grant` is deleted with its access token, and the callers get
+///   `signInRequired`. Any other failed refresh keeps the tokens for a later attempt; one the provider answers with
+///   408, 429 or 5xx throws `providerUnavailable`.
+/// - Use one provider for a key: two that share a token store each refresh it, and the one whose refresh token the
+///   identity provider no longer accepts signs the key out.
 public actor DicomWebOIDCProvider {
     private struct PendingLogin: Sendable {
         let key: String
@@ -40,8 +47,11 @@ public actor DicomWebOIDCProvider {
         let accessToken: String
         let refreshToken: String?
         let tokenType: String
-        let expiresIn: TimeInterval
+        /// Only recommended (RFC 6749): nil when the provider does not say how long the access token lasts.
+        let expiresIn: TimeInterval?
         let idToken: String?
+
+        var lifetime: TimeInterval { expiresIn ?? DicomWebOIDCProvider.defaultTokenLifetime }
 
         private enum CodingKeys: String, CodingKey {
             case accessToken = "access_token"
@@ -50,6 +60,26 @@ public actor DicomWebOIDCProvider {
             case expiresIn = "expires_in"
             case idToken = "id_token"
         }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            accessToken = try container.decode(String.self, forKey: .accessToken)
+            refreshToken = try container.decodeIfPresent(String.self, forKey: .refreshToken)
+            tokenType = try container.decode(String.self, forKey: .tokenType)
+            idToken = try container.decodeIfPresent(String.self, forKey: .idToken)
+            // Azure AD B2C, among others, writes the number as a string.
+            if let text = try? container.decode(String.self, forKey: .expiresIn), let seconds = TimeInterval(text),
+               seconds.isFinite {
+                expiresIn = seconds
+            } else {
+                expiresIn = try container.decodeIfPresent(TimeInterval.self, forKey: .expiresIn)
+            }
+        }
+    }
+
+    /// The error body of a token endpoint (RFC 6749 section 5.2).
+    private struct TokenErrorResponse: Decodable {
+        let error: String
     }
 
     private struct CachedMetadata: Sendable {
@@ -59,6 +89,8 @@ public actor DicomWebOIDCProvider {
 
     private static let maximumResponseBytes = 1_048_576
     private static let refreshLeeway: TimeInterval = 60
+    /// How long an access token is used when the provider does not say, in seconds. A 401 renews it sooner.
+    private static let defaultTokenLifetime: TimeInterval = 300
 
     private let tokenStore: any DicomWebOIDCTokenStore
     private let session: URLSession
@@ -166,17 +198,22 @@ public actor DicomWebOIDCProvider {
             "redirect_uri": pending.configuration.redirectURI,
             "client_id": pending.configuration.clientID,
             "code_verifier": pending.codeVerifier
-        ])
+        ], failure: .tokenExchangeFailed, invalidGrant: .tokenExchangeFailed)
         guard response.tokenType.caseInsensitiveCompare("Bearer") == .orderedSame, !response.accessToken.isEmpty,
-              response.expiresIn > 0, let idToken = response.idToken else {
+              response.lifetime > 0, let idToken = response.idToken else {
             throw DicomWebOIDCError.tokenExchangeFailed
         }
         try await verify(idToken: idToken, accessToken: response.accessToken, pending: pending)
         let tokens = DicomWebOIDCTokenSet(accessToken: response.accessToken, refreshToken: response.refreshToken,
                                           tokenType: response.tokenType,
-                                          expiresAt: now().addingTimeInterval(response.expiresIn),
+                                          expiresAt: now().addingTimeInterval(response.lifetime),
                                           configuration: pending.configuration)
+        // A sign-in the caller cancelled after its last response arrived leaves no tokens.
+        try Task.checkCancellation()
+        // Stored first: when the store fails, the refresh goes on for the tokens still there. Nothing else runs on the
+        // actor between the two.
         try tokenStore.store(tokens, forKey: pending.key)
+        refreshTasksByKey.removeValue(forKey: pending.key)?.cancel()
     }
 
     /// Forgets the sign-in `id`.
@@ -195,13 +232,13 @@ public actor DicomWebOIDCProvider {
 
     /// Stops any refresh of `key` and deletes its tokens.
     public func signOut(key: String) throws {
-        refreshTasksByKey[key]?.cancel()
-        refreshTasksByKey[key] = nil
+        // Deleted first: when the store fails, the refresh goes on for the tokens still there.
         try tokenStore.deleteTokens(forKey: key)
+        refreshTasksByKey.removeValue(forKey: key)?.cancel()
     }
 
     /// The access token of `key`, refreshed first when it expires within 60 seconds. Throws `signInRequired` when
-    /// there are no tokens for `configuration` or they expired without a refresh token.
+    /// there are no tokens for `configuration`, they expired without a refresh token, or the provider refused it.
     public func accessToken(key: String, configuration: DicomWebOIDCConfiguration) async throws -> String {
         let configuration = try configuration.validated()
         let stored = try storedTokens(key: key, configuration: configuration)
@@ -246,7 +283,7 @@ public actor DicomWebOIDCProvider {
     private func refresh(key: String, configuration: DicomWebOIDCConfiguration,
                          stored: DicomWebOIDCTokenSet) async throws -> DicomWebOIDCTokenSet {
         if let refreshTask = refreshTasksByKey[key] {
-            return try await refreshTask.value
+            return try await tokens(from: refreshTask, key: key, configuration: configuration)
         }
         guard let refreshToken = stored.refreshToken, !refreshToken.isEmpty else {
             throw DicomWebOIDCError.signInRequired
@@ -255,28 +292,58 @@ public actor DicomWebOIDCProvider {
             try await refreshTokenSet(refreshToken: refreshToken, configuration: configuration, key: key)
         }
         refreshTasksByKey[key] = refreshTask
-        defer { refreshTasksByKey[key] = nil }
-        return try await refreshTask.value
+        // After a sign-out or a new sign-in the entry may be a newer refresh.
+        defer { if refreshTasksByKey[key] == refreshTask { refreshTasksByKey[key] = nil } }
+        return try await tokens(from: refreshTask, key: key, configuration: configuration)
+    }
+
+    /// The tokens `refreshTask` obtains. When a sign-out or a new sign-in ended it, those now stored for `key`.
+    private func tokens(from refreshTask: Task<DicomWebOIDCTokenSet, any Error>, key: String,
+                        configuration: DicomWebOIDCConfiguration) async throws -> DicomWebOIDCTokenSet {
+        do {
+            return try await refreshTask.value
+        } catch where refreshTask.isCancelled {
+            return try storedTokens(key: key, configuration: configuration)
+        }
     }
 
     private func refreshTokenSet(refreshToken: String, configuration: DicomWebOIDCConfiguration,
                                  key: String) async throws -> DicomWebOIDCTokenSet {
-        let metadata = try await discover(configuration: configuration)
-        let response = try await requestTokens(endpoint: metadata.tokenEndpoint, form: [
-            "grant_type": "refresh_token",
-            "refresh_token": refreshToken,
-            "client_id": configuration.clientID,
-            "scope": configuration.scopes
-        ])
+        let metadata = try await discover(configuration: configuration, renewing: true)
+        let response: TokenResponse
+        do {
+            response = try await requestTokens(endpoint: metadata.tokenEndpoint, form: [
+                "grant_type": "refresh_token",
+                "refresh_token": refreshToken,
+                "client_id": configuration.clientID,
+                "scope": configuration.scopes
+            ], failure: .tokenRenewalFailed, invalidGrant: .signInRequired, renewing: true)
+        } catch DicomWebOIDCError.signInRequired {
+            try Task.checkCancellation()
+            // Tokens stored since the request left belong to a newer sign-in, which the refusal says nothing about.
+            guard try tokenStore.tokens(forKey: key)?.refreshToken == refreshToken else {
+                return try storedTokens(key: key, configuration: configuration)
+            }
+            // The user has to sign in again whether or not the store can delete them.
+            try? tokenStore.deleteTokens(forKey: key)
+            throw DicomWebOIDCError.signInRequired
+        }
         guard response.tokenType.caseInsensitiveCompare("Bearer") == .orderedSame, !response.accessToken.isEmpty,
-              response.expiresIn > 0 else {
-            throw DicomWebOIDCError.tokenExchangeFailed
+              response.lifetime > 0 else {
+            throw DicomWebOIDCError.tokenRenewalFailed
         }
         let refreshed = DicomWebOIDCTokenSet(accessToken: response.accessToken,
                                              refreshToken: response.refreshToken ?? refreshToken,
                                              tokenType: response.tokenType,
-                                             expiresAt: now().addingTimeInterval(response.expiresIn),
+                                             expiresAt: now().addingTimeInterval(response.lifetime),
                                              configuration: configuration)
+        // The response may have arrived before a sign-out or a new sign-in cancelled this task. Nothing else runs on
+        // the actor between this check and the store.
+        try Task.checkCancellation()
+        // A host that signs out at the token store, or another provider on it, does not cancel this task.
+        guard try tokenStore.tokens(forKey: key)?.refreshToken == refreshToken else {
+            return try storedTokens(key: key, configuration: configuration)
+        }
         try tokenStore.store(refreshed, forKey: key)
         return refreshed
     }
@@ -288,8 +355,8 @@ public actor DicomWebOIDCProvider {
         while true {
             do {
                 try DicomWebOIDCJWTVerifier.verify(idToken: idToken, accessToken: accessToken, jwksData: jwks,
-                                                   configuration: pending.configuration, nonce: pending.nonce,
-                                                   now: now())
+                                                   configuration: pending.configuration,
+                                                   issuer: pending.metadata.issuer, nonce: pending.nonce, now: now())
                 return
             } catch is DicomWebOIDCJWTVerifier.UnknownKeyID {
                 guard !reloaded else { throw DicomWebOIDCError.invalidIDToken }
@@ -299,7 +366,10 @@ public actor DicomWebOIDCProvider {
         }
     }
 
-    private func discover(configuration: DicomWebOIDCConfiguration) async throws -> DicomWebOIDCProviderMetadata {
+    /// `renewing` is true for the token renewal of a signed-in key, where a status that may pass throws
+    /// `providerUnavailable`.
+    private func discover(configuration: DicomWebOIDCConfiguration,
+                          renewing: Bool = false) async throws -> DicomWebOIDCProviderMetadata {
         if let cached = metadataByIssuer[configuration.issuerURL], cached.expiresAt > now() {
             return cached.metadata
         }
@@ -308,17 +378,18 @@ public actor DicomWebOIDCProvider {
         }
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let data = try await responseData(for: request, error: .discoveryFailed)
+        let data = try await responseData(for: request, error: .discoveryFailed, renewing: renewing)
         guard let metadata = try? JSONDecoder().decode(DicomWebOIDCProviderMetadata.self, from: data),
-              metadata.issuer == configuration.issuerURL,
+              metadata.isIssued(for: configuration),
               secureEndpoint(metadata.authorizationEndpoint),
               secureEndpoint(metadata.tokenEndpoint),
               secureEndpoint(metadata.jwksURI) else {
             throw DicomWebOIDCError.discoveryFailed
         }
-        guard metadata.codeChallengeMethodsSupported.contains(where: {
-            $0.caseInsensitiveCompare("S256") == .orderedSame
-        }) else {
+        // A provider that publishes no methods is sent S256 all the same; one that ignores it still checks the state
+        // and the nonce.
+        if let methods = metadata.codeChallengeMethodsSupported,
+           !methods.contains(where: { $0.caseInsensitiveCompare("S256") == .orderedSame }) {
             throw DicomWebOIDCError.providerDoesNotSupportPKCE
         }
         if !metadata.idTokenSigningAlgValuesSupported.isEmpty,
@@ -335,30 +406,55 @@ public actor DicomWebOIDCProvider {
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let data = try await responseData(for: request, error: .invalidIDToken)
-        jwksByURL[url] = data
+        // An answer that is no key set, as a gateway's page, is not kept: the next sign-in asks again.
+        if DicomWebOIDCJWTVerifier.isKeySet(data) { jwksByURL[url] = data }
         return data
     }
 
-    private func requestTokens(endpoint: URL, form: [String: String]) async throws -> TokenResponse {
+    /// Throws `invalidGrant` when the provider refuses the code or refresh token itself, and `failure` for any other
+    /// answer without tokens, except that a renewal (`renewing`) throws `providerUnavailable` for a status that may pass.
+    private func requestTokens(endpoint: URL, form: [String: String], failure: DicomWebOIDCError,
+                               invalidGrant: DicomWebOIDCError,
+                               renewing: Bool = false) async throws -> TokenResponse {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = formURLEncoded(form)
-        let data = try await responseData(for: request, error: .tokenExchangeFailed)
-        guard let response = try? JSONDecoder().decode(TokenResponse.self, from: data) else {
-            throw DicomWebOIDCError.tokenExchangeFailed
+        let (data, statusCode) = try await statusAndBody(for: request, error: failure)
+        // RFC 6749 asks for 400; Auth0 answers 403.
+        if [400, 401, 403].contains(statusCode),
+           let refusal = try? JSONDecoder().decode(TokenErrorResponse.self, from: data),
+           refusal.error == "invalid_grant" {
+            throw invalidGrant
+        }
+        if renewing { try Self.checkAvailable(statusCode) }
+        guard 200..<300 ~= statusCode,
+              let response = try? JSONDecoder().decode(TokenResponse.self, from: data) else {
+            throw failure
         }
         return response
     }
 
-    private func responseData(for request: URLRequest, error: DicomWebOIDCError) async throws -> Data {
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode,
-              data.count <= Self.maximumResponseBytes else {
-            throw error
-        }
+    private func responseData(for request: URLRequest, error: DicomWebOIDCError,
+                              renewing: Bool = false) async throws -> Data {
+        let (data, statusCode) = try await statusAndBody(for: request, error: error)
+        if renewing { try Self.checkAvailable(statusCode) }
+        guard 200..<300 ~= statusCode else { throw error }
         return data
+    }
+
+    /// Throws `providerUnavailable` for a status that says nothing about the settings or the tokens, and may pass.
+    private static func checkAvailable(_ statusCode: Int) throws {
+        guard statusCode == 408 || statusCode == 429 || 500..<600 ~= statusCode else { return }
+        throw DicomWebOIDCError.providerUnavailable(statusCode: statusCode)
+    }
+
+    private func statusAndBody(for request: URLRequest,
+                               error: DicomWebOIDCError) async throws -> (data: Data, statusCode: Int) {
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, data.count <= Self.maximumResponseBytes else { throw error }
+        return (data, http.statusCode)
     }
 
     private func callbackMatches(_ callback: URL, redirectURI: String) -> Bool {
